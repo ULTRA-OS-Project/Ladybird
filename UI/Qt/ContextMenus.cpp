@@ -1,0 +1,398 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <LibURL/Parser.h>
+#include <LibWebView/SearchEngine.h>
+#include <LibWebView/Settings.h>
+#include <LibWebView/URL.h>
+#include <UI/Qt/Application.h>
+#include <UI/Qt/ContextMenus.h>
+#include <UI/Qt/HubConnection.h>
+#include <UI/Qt/Menu.h>
+#include <UI/Qt/StringUtils.h>
+#include <UI/Qt/Tab.h>
+#include <UI/Qt/WebContentView.h>
+
+#include <QMenu>
+
+namespace Ladybird {
+
+using WebView::ContextMenuKind;
+using WebView::ContextMenuMediaAction;
+using WebView::ContextMenuRequest;
+
+// NB: A shown menu can outlive its view, so its actions find the view again when the user picks them.
+template<typename Callback>
+static Function<void()> on_view(u64 view_id, Callback callback)
+{
+    return [view_id, callback = move(callback)]() mutable {
+        if (auto* view = RemoteView::find(view_id))
+            callback(*view);
+    };
+}
+
+// The application actions follow keyboard focus or the active tab. The popup's commands follow the view that opened it.
+template<typename Callback>
+static QAction& add_view_action(QMenu& menu, QAction const& application_action, u64 view_id, Callback callback)
+{
+    auto* action = menu.addAction(application_action.text(), &menu, on_view(view_id, move(callback)));
+    action->setShortcutVisibleInContextMenu(application_action.isShortcutVisibleInContextMenu());
+    set_shortcut_hint(*action, application_action);
+    return *action;
+}
+
+static void copy_text(ByteString const& text)
+{
+    if (!text.is_empty())
+        Application::the().set_clipboard_text(MUST(String::from_byte_string(text)));
+}
+
+static void add_copy_url_action(QMenu& menu, StringView text, URL::URL const& url)
+{
+    add_menu_action(menu, text, [url]() {
+        copy_text(WebView::url_text_to_copy(url));
+    });
+}
+
+// A URL from the context menu is the page's, a link's or an image's, so it's navigated to from the page, unless the
+// user selected it as text.
+static void add_open_in_new_tab_action(QMenu& menu, u64 view_id, StringView text, URL::URL const& url, Optional<Web::HTML::PreparedNavigationDescriptor> const& navigation)
+{
+    add_menu_action(menu, text, on_view(view_id, [url, navigation](RemoteView& view) {
+        if (navigation.has_value())
+            view.open_navigation_in_new_tab(*navigation, Web::HTML::ActivateTab::No);
+        else
+            view.open_url_in_new_tab(url, Web::HTML::ActivateTab::No);
+    }));
+}
+
+static void add_open_url_actions(QMenu& menu, RemoteView& view, URL::URL const& url, Optional<Web::HTML::PreparedNavigationDescriptor> const& navigation)
+{
+    auto view_id = view.view_id();
+    add_open_in_new_tab_action(menu, view_id, "Open Link in New Tab"sv, url, navigation);
+    if (view.is_private() == WebView::IsPrivate::No) {
+        add_menu_action(menu, "Open Link in New Window"sv, on_view(view_id, [url, navigation](RemoteView& view) {
+            if (navigation.has_value())
+                view.open_navigation_in_new_window(*navigation, WebView::IsPrivate::No);
+            else
+                view.open_url_in_new_window(url, WebView::IsPrivate::No);
+        }));
+    }
+    if (Application::the().supports_private_browsing_windows()) {
+        add_menu_action(menu, "Open Link in Private Window"sv, on_view(view_id, [url, navigation](RemoteView& view) {
+            if (!navigation.has_value()) {
+                view.open_url_in_new_window(url, WebView::IsPrivate::Yes);
+                return;
+            }
+            // A private window still gets the page as the navigation's initiator, but never the page's URL as its
+            // referrer.
+            auto private_navigation = *navigation;
+            private_navigation.referrer_policy = Web::ReferrerPolicy::ReferrerPolicy::NoReferrer;
+            view.open_navigation_in_new_window(move(private_navigation), WebView::IsPrivate::Yes);
+        }));
+    }
+}
+
+static void add_link_actions(QMenu& menu, RemoteView& view, Web::HTML::PreparedNavigationDescriptor const& navigation)
+{
+    auto url = navigation.url;
+    auto copy_url_text = [&] {
+        switch (WebView::url_type(url)) {
+        case WebView::URLType::Email:
+            return "Copy Email Address"sv;
+        case WebView::URLType::Telephone:
+            return "Copy Phone Number"sv;
+        case WebView::URLType::Other:
+            return "Copy Link"sv;
+        }
+        VERIFY_NOT_REACHED();
+    }();
+
+    add_open_url_actions(menu, view, url, navigation);
+    menu.addSeparator();
+    add_copy_url_action(menu, copy_url_text, url);
+    add_menu_action(menu, "Download Linked File"sv, on_view(view.view_id(), [url](RemoteView& view) {
+        view.download_url(url, RemoteView::PromptForPath::No);
+    }));
+    add_menu_action(menu, "Save Link As…"sv, on_view(view.view_id(), [url](RemoteView& view) {
+        view.download_url(url, RemoteView::PromptForPath::Yes);
+    }));
+}
+
+// Text can be edited only in a field, and copied only where there is some.
+static void add_text_edit_actions(QMenu& menu, u64 view_id, bool is_editable, bool has_selected_text)
+{
+    auto& application = Application::the();
+    if (is_editable)
+        add_view_action(menu, *application.cut_selection_action(), view_id, [](RemoteView& view) { view.cut_selection(); });
+    if (is_editable || has_selected_text)
+        add_view_action(menu, *application.copy_selection_action(), view_id, [](RemoteView& view) { view.copy_selection(); });
+    if (is_editable) {
+        add_view_action(menu, *application.paste_action(), view_id, [](RemoteView& view) { view.paste(Web::Clipboard::PasteMode::AllMimeTypes); });
+        add_view_action(menu, *application.paste_and_match_style_action(), view_id, [](RemoteView& view) { view.paste(Web::Clipboard::PasteMode::PlainTextOnly); });
+        add_view_action(menu, *application.select_all_action(), view_id, [](RemoteView& view) { view.select_all(); });
+    }
+}
+
+static void add_look_up_action(QMenu& menu, u64 view_id, ContextMenuRequest const& request)
+{
+    if (!request.dictionary_lookup.has_value())
+        return;
+
+    add_menu_action(menu, "Look Up"sv, on_view(view_id, [lookup = *request.dictionary_lookup, position = request.dictionary_lookup_position](RemoteView& view) {
+        if (view.on_request_dictionary_lookup)
+            view.on_request_dictionary_lookup(lookup, position);
+    }));
+}
+
+static void add_search_action(QMenu& menu, u64 view_id, Optional<String> const& selected_text)
+{
+    auto const& search_engine = Application::settings().search_engine_settings().engine;
+    if (!search_engine.has_value() || !selected_text.has_value())
+        return;
+
+    auto url = URL::Parser::basic_parse(search_engine->format_search_query_for_navigation(*selected_text));
+    VERIFY(url.has_value());
+
+    auto* action = add_menu_action(menu, search_engine->format_search_query_for_display(*selected_text), on_view(view_id, [url = url.release_value()](RemoteView& view) {
+        view.open_url_in_new_tab(url, Web::HTML::ActivateTab::Yes);
+    }));
+    action->setText(escape_ampersands(action->text()));
+}
+
+static void add_spelling_actions(QMenu& menu, u64 view_id, ContextMenuRequest const& request)
+{
+    if (!request.misspelled_word.has_value())
+        return;
+
+    for (auto const& guess : request.spelling_guesses) {
+        add_menu_action(menu, MUST(guess.utf16_view().to_utf8()), [view_id, guess]() {
+            HubConnection::the().async_view_replace_context_menu_misspelling(view_id, guess);
+        });
+    }
+    if (request.spelling_guesses.is_empty()) {
+        auto* no_guesses_action = add_menu_action(menu, "No Guesses Found"sv);
+        no_guesses_action->setEnabled(false);
+    }
+    menu.addSeparator();
+    add_menu_action(menu, "Ignore Spelling"sv, [view_id, word = *request.misspelled_word]() {
+        HubConnection::the().async_view_ignore_misspelling(view_id, word);
+    });
+    add_menu_action(menu, "Learn Spelling"sv, [view_id, word = *request.misspelled_word]() {
+        HubConnection::the().async_view_learn_misspelling(view_id, word);
+    });
+}
+
+static void add_copy_link_to_highlight_action(QMenu& menu, RemoteView& view, ContextMenuRequest const& request)
+{
+    if (request.makes_link_to_highlight)
+        menu.addAction(&view.copy_link_to_highlight_action());
+}
+
+// The element is the one under the cursor when the context menu opened, so a page that changes while the menu is open
+// still has the element the user clicked on.
+static void add_inspect_element_action(QMenu& menu, u64 view_id, ContextMenuRequest const& request)
+{
+    if (!request.can_inspect_element)
+        return;
+    menu.addSeparator();
+    add_menu_action(menu, "Inspect Element"sv, [view_id]() {
+        HubConnection::the().async_view_inspect_context_menu_element(view_id);
+    });
+}
+
+static QMenu& create_page_context_menu(WebContentView& view, ContextMenuRequest const& request)
+{
+    auto& application = Application::the();
+    auto view_id = view.view_id();
+
+    // The page's own items are left out where the menu is about the text.
+    auto is_about_page = !request.is_editable && !request.selected_text.has_value();
+
+    auto* menu = new QMenu("Page Context Menu", &view);
+    add_spelling_actions(*menu, view_id, request);
+    menu->addSeparator();
+    add_look_up_action(*menu, view_id, request);
+    if (is_about_page) {
+        menu->addAction(&view.navigate_back_action());
+        menu->addAction(&view.navigate_forward_action());
+        add_view_action(*menu, *application.reload_action(), view_id, [](RemoteView& view) {
+            view.reload();
+            if (auto* active_tab = Application::the().active_tab())
+                active_tab->view().setFocus();
+        });
+    }
+    menu->addSeparator();
+    add_text_edit_actions(*menu, view_id, request.is_editable, request.selected_text.has_value());
+    menu->addSeparator();
+    add_search_action(*menu, view_id, request.selected_text);
+    add_copy_link_to_highlight_action(*menu, view, request);
+    menu->addSeparator();
+    if (is_about_page) {
+        auto& view_source_action = add_view_action(*menu, *application.view_source_action(), view_id, [](RemoteView& view) { view.view_source(); });
+        view_source_action.setEnabled(view.can_view_source());
+    }
+    auto& report_website_issue_action = add_view_action(*menu, *application.report_website_issue_action(), view_id, [](RemoteView& view) { view.report_website_issue(); });
+    report_website_issue_action.setEnabled(view.can_report_website_issue());
+    menu->addSeparator();
+    if (is_about_page) {
+        add_menu_action(*menu, "Take Screenshot..."sv, on_view(view_id, [](RemoteView& view) {
+            if (view.on_request_screenshot)
+                view.on_request_screenshot();
+        }));
+    }
+    add_inspect_element_action(*menu, view_id, request);
+    return *menu;
+}
+
+static QMenu& create_selected_text_link_context_menu(WebContentView& view, ContextMenuRequest const& request, URL::URL const& url)
+{
+    auto view_id = view.view_id();
+
+    auto* menu = new QMenu("Selected Text Link Context Menu", &view);
+    add_look_up_action(*menu, view_id, request);
+    add_open_url_actions(*menu, view, url, {});
+    menu->addSeparator();
+    add_text_edit_actions(*menu, view_id, request.is_editable, true);
+    menu->addSeparator();
+    add_search_action(*menu, view_id, request.selected_text);
+    add_copy_link_to_highlight_action(*menu, view, request);
+    add_inspect_element_action(*menu, view_id, request);
+    return *menu;
+}
+
+static QMenu& create_link_context_menu(WebContentView& view, ContextMenuRequest const& request)
+{
+    auto* menu = new QMenu("Link Context Menu", &view);
+    add_link_actions(*menu, view, *request.link_navigation);
+    add_copy_link_to_highlight_action(*menu, view, request);
+    add_inspect_element_action(*menu, view.view_id(), request);
+    return *menu;
+}
+
+static QMenu& create_image_context_menu(WebContentView& view, ContextMenuRequest const& request)
+{
+    auto view_id = view.view_id();
+    auto const& navigation = *request.navigation;
+    auto url = navigation.url;
+
+    auto* menu = new QMenu("Image Context Menu", &view);
+    auto* copy_image_action = create_action(*menu, "Copy Image"sv, [view_id]() {
+        HubConnection::the().async_view_copy_context_menu_image(view_id);
+    });
+    copy_image_action->setEnabled(request.image_can_be_copied);
+
+    if (request.link_navigation.has_value()) {
+        add_link_actions(*menu, view, *request.link_navigation);
+        menu->addSeparator();
+    }
+    add_open_in_new_tab_action(*menu, view_id, "Open Image in New Tab"sv, url, navigation);
+    add_menu_action(*menu, "Open Image"sv, on_view(view_id, [navigation](RemoteView& view) {
+        view.load(navigation);
+    }));
+    menu->addSeparator();
+    menu->addAction(copy_image_action);
+    add_copy_url_action(*menu, "Copy Image Address"sv, url);
+    add_menu_action(*menu, "Save Image As…"sv, on_view(view_id, [url, image_mime_type = request.image_mime_type](RemoteView& view) {
+        view.download_url(url, RemoteView::PromptForPath::Yes, image_mime_type);
+    }));
+    add_inspect_element_action(*menu, view_id, request);
+    return *menu;
+}
+
+static QMenu& create_media_context_menu(WebContentView& view, ContextMenuRequest const& request)
+{
+    auto view_id = view.view_id();
+    auto const& media = *request.media;
+
+    auto send = [view_id](ContextMenuMediaAction action) {
+        return [view_id, action]() {
+            HubConnection::the().async_view_do_context_menu_media_action(view_id, action);
+        };
+    };
+
+    auto* menu = new QMenu("Media Context Menu", &view);
+    if (media.is_playing)
+        add_menu_action(*menu, "Pause"sv, send(ContextMenuMediaAction::TogglePlay));
+    else
+        add_menu_action(*menu, "Play"sv, send(ContextMenuMediaAction::TogglePlay));
+    if (media.is_muted)
+        add_menu_action(*menu, "Unmute"sv, send(ContextMenuMediaAction::ToggleMute));
+    else
+        add_menu_action(*menu, "Mute"sv, send(ContextMenuMediaAction::ToggleMute));
+    if (media.has_user_agent_controls)
+        add_menu_action(*menu, "Hide Controls"sv, send(ContextMenuMediaAction::ToggleControls));
+    else
+        add_menu_action(*menu, "Show Controls"sv, send(ContextMenuMediaAction::ToggleControls));
+    auto* loop_action = add_checkable_menu_action(*menu, "Loop"sv, [toggle_loop = send(ContextMenuMediaAction::ToggleLoop)](bool) { toggle_loop(); });
+    loop_action->setChecked(media.is_looping);
+    if (media.playback_rate.has_value()) {
+        auto set_playback_rate = [view_id] {
+            return [view_id](double playback_rate) {
+                HubConnection::the().async_view_set_context_menu_media_playback_rate(view_id, playback_rate);
+            };
+        };
+        auto* speed_row = new MenuPlaybackSpeedRow(*menu, media.playback_rate.value(), set_playback_rate());
+        menu->addAction(speed_row);
+#if defined(AK_OS_MACOS)
+        use_native_playback_speed_view(*menu, *speed_row, media.playback_rate.value(), set_playback_rate());
+#endif
+    }
+    if (media.is_video && Application::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowAdvancedDebugMenu)) {
+        auto* statistics_action = add_checkable_menu_action(*menu, "Statistics"sv, [toggle_statistics = send(ContextMenuMediaAction::ToggleStatistics)](bool) { toggle_statistics(); });
+        statistics_action->setChecked(media.is_showing_statistics);
+    }
+    menu->addSeparator();
+    if (media.is_picture_in_picture)
+        add_menu_action(*menu, "Exit Picture in Picture"sv, send(ContextMenuMediaAction::TogglePictureInPicture));
+    else if (media.can_enter_picture_in_picture)
+        add_menu_action(*menu, "Picture in Picture"sv, send(ContextMenuMediaAction::TogglePictureInPicture));
+    if (media.is_video && media.is_fullscreen)
+        add_menu_action(*menu, "Exit Full Screen"sv, send(ContextMenuMediaAction::ToggleFullscreen));
+    else if (media.is_video)
+        add_menu_action(*menu, "Full Screen"sv, send(ContextMenuMediaAction::ToggleFullscreen));
+    menu->addSeparator();
+    if (media.media_url.has_value()) {
+        auto url = *media.media_url;
+        // NB: The page controls the media URL, so it's opened only as a navigation from the page.
+        if (request.navigation.has_value()) {
+            add_open_in_new_tab_action(*menu, view_id, media.is_video ? "Open Video in New Tab"sv : "Open Audio in New Tab"sv, url, request.navigation);
+            add_menu_action(*menu, media.is_video ? "Open Video"sv : "Open Audio"sv, on_view(view_id, [navigation = *request.navigation](RemoteView& view) {
+                view.load(navigation);
+            }));
+        }
+        add_copy_url_action(*menu, media.is_video ? "Copy Video Address"sv : "Copy Audio Address"sv, url);
+    }
+    add_inspect_element_action(*menu, view_id, request);
+    return *menu;
+}
+
+QMenu& create_context_menu(WebContentView& view, ContextMenuRequest const& request)
+{
+    switch (request.kind) {
+    case ContextMenuKind::Page:
+        if (request.selected_text.has_value()) {
+            if (auto url = WebView::url_from_text(*request.selected_text); url.has_value())
+                return create_selected_text_link_context_menu(view, request, *url);
+        }
+        return create_page_context_menu(view, request);
+    case ContextMenuKind::Link:
+        if (request.link_navigation.has_value())
+            return create_link_context_menu(view, request);
+        break;
+    case ContextMenuKind::Image:
+        if (request.navigation.has_value())
+            return create_image_context_menu(view, request);
+        break;
+    case ContextMenuKind::Media:
+        if (request.media.has_value())
+            return create_media_context_menu(view, request);
+        break;
+    }
+    return create_page_context_menu(view, request);
+}
+
+}

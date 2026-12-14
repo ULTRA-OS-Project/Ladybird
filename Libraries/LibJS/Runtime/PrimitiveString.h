@@ -7,123 +7,48 @@
 
 #pragma once
 
-#include <AK/Optional.h>
-#include <AK/String.h>
-#include <AK/StringView.h>
+#include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
-#include <LibGC/CellAllocator.h>
+#include <AK/Utf16View.h>
+#include <LibGC/Ptr.h>
+#include <LibJS/Embedding/Layout.h>
 #include <LibJS/Export.h>
 #include <LibJS/Forward.h>
-#include <LibJS/Heap/Cell.h>
+#include <LibJS/Heap/EngineCell.h>
 #include <LibJS/Runtime/Completion.h>
 #include <LibJS/Runtime/Value.h>
 
 namespace JS {
 
-class JS_API PrimitiveString : public Cell {
-    GC_CELL(PrimitiveString, Cell);
-    GC_DECLARE_ALLOCATOR(PrimitiveString);
-
+class JS_API PrimitiveString : public EngineCell {
 public:
-    static constexpr bool OVERRIDES_FINALIZE = true;
-
     [[nodiscard]] static GC::Ref<PrimitiveString> create(VM&, Utf16String const&);
     [[nodiscard]] static GC::Ref<PrimitiveString> create(VM&, Utf16View const&);
     [[nodiscard]] static GC::Ref<PrimitiveString> create(VM&, Utf16FlyString const&);
 
-    [[nodiscard]] static GC::Ref<PrimitiveString> create(VM&, PrimitiveString&, PrimitiveString&);
-    [[nodiscard]] static GC::Ref<PrimitiveString> create(VM&, PrimitiveString const&, size_t code_unit_offset, size_t code_unit_length);
-
     [[nodiscard]] static GC::Ref<PrimitiveString> create_from_unsigned_integer(VM&, u64);
 
-    virtual ~PrimitiveString() override;
-
-    PrimitiveString(PrimitiveString const&) = delete;
-    PrimitiveString& operator=(PrimitiveString const&) = delete;
-
-    bool is_empty() const;
-
-    [[nodiscard]] Utf16String utf16_string() const;
+    // The string that holds the code units, which stays where it is, unchanged, as long as this string lives.
+    [[nodiscard]] ALWAYS_INLINE Utf16String const& utf16_string() const
+    {
+        // OPTIMIZATION: A string that is not deferred holds the string of its code units, which is read where it is.
+        auto deferred_kind = *(reinterpret_cast<u8 const*>(this) + JS_LAYOUT_PRIMITIVE_STRING_DEFERRED_KIND_AND_FLAGS_OFFSET) & JS_LAYOUT_PRIMITIVE_STRING_DEFERRED_KIND_MASK;
+        if (deferred_kind == JS_LAYOUT_PRIMITIVE_STRING_DEFERRED_KIND_NONE) [[likely]]
+            return *reinterpret_cast<Utf16String const*>(reinterpret_cast<u8 const*>(this) + JS_LAYOUT_PRIMITIVE_STRING_UTF16_STRING_OFFSET);
+        return resolved_utf16_string();
+    }
+    // The code units stay valid as long as the string does.
     [[nodiscard]] Utf16View utf16_string_view() const;
-    bool has_utf16_string() const { return m_utf16_string.has_value(); }
-
-    size_t length_in_utf16_code_units() const;
-
-    ThrowCompletionOr<Optional<Value>> get(VM&, PropertyKey const&) const;
 
     [[nodiscard]] bool operator==(PrimitiveString const&) const;
 
-protected:
-    enum class DeferredKind : u8 {
-        None,
-        Rope,
-        Substring,
-    };
-
-    explicit PrimitiveString(DeferredKind deferred_kind)
-        : m_deferred_kind(deferred_kind)
-    {
-    }
-
-    mutable DeferredKind m_deferred_kind { DeferredKind::None };
-
-    mutable Optional<Utf16String> m_utf16_string;
-
-    bool m_utf16_string_is_in_cache { false };
-
 private:
-    friend class RopeString;
-    friend class Substring;
+    static_assert(JS_LAYOUT_PRIMITIVE_STRING_DEFERRED_KIND_AND_FLAGS_SIZE == sizeof(u8));
+    static_assert(JS_LAYOUT_PRIMITIVE_STRING_UTF16_STRING_SIZE == sizeof(Utf16String));
+    static_assert(JS_LAYOUT_PRIMITIVE_STRING_UTF16_STRING_OFFSET % alignof(Utf16String) == 0);
 
-    virtual void finalize() override;
-    virtual size_t external_memory_size() const override;
-
-    explicit PrimitiveString(Utf16String);
-
-    void resolve_if_needed() const;
-    Optional<StringView> short_flat_string_storage_view() const;
-    static GC::Ptr<PrimitiveString> try_create_short_flat_concatenated_string(VM&, PrimitiveString const& lhs, PrimitiveString const& rhs);
-};
-
-class RopeString final : public PrimitiveString {
-    GC_CELL(RopeString, PrimitiveString);
-    GC_DECLARE_ALLOCATOR(RopeString);
-
-public:
-    virtual ~RopeString() override;
-
-private:
-    friend class PrimitiveString;
-
-    explicit RopeString(GC::Ref<PrimitiveString>, GC::Ref<PrimitiveString>);
-
-    virtual void visit_edges(Visitor&) override;
-
-    void resolve() const;
-
-    mutable GC::Ptr<PrimitiveString> m_lhs;
-    mutable GC::Ptr<PrimitiveString> m_rhs;
-};
-
-class Substring final : public PrimitiveString {
-    GC_CELL(Substring, PrimitiveString);
-    GC_DECLARE_ALLOCATOR(Substring);
-
-public:
-    virtual ~Substring() override;
-
-private:
-    friend class PrimitiveString;
-
-    explicit Substring(GC::Ref<PrimitiveString>, size_t code_unit_offset, size_t code_unit_length);
-
-    virtual void visit_edges(Visitor&) override;
-
-    void resolve() const;
-
-    mutable GC::Ptr<PrimitiveString> m_source_string;
-    size_t m_code_unit_offset { 0 };
-    size_t m_code_unit_length { 0 };
+    // The string that holds the code units, after resolving a string the VM built lazily.
+    [[nodiscard]] Utf16String const& resolved_utf16_string() const;
 };
 
 }

@@ -3,7 +3,7 @@
 <script>
     // These selections and their expected replacement seams were recorded from Chromium using the SCEditor-derived
     // fixture. They cover the distinction between the original replacement position and the inserted content range.
-    asyncTest(async done => {
+    promiseTest(async () => {
         const platformControl = internals.MOD_CTRL | internals.MOD_SUPER;
         const platformControlShift = platformControl | internals.MOD_SHIFT;
         const selection = getSelection();
@@ -56,8 +56,7 @@
             internals.sendKey(host, "C", platformControl);
 
             // Synchronize the renderer-to-UI-process clipboard write without relying on timing.
-            internals.dispatchUserActivatedEvent(host, new Event("mousedown"));
-            await navigator.clipboard.read();
+            await readClipboardFromPaste(host);
 
             selection.collapse(nodeAt(target[0]), target[1]);
             const pasteInput = new Promise(resolve => host.addEventListener("input", event => {
@@ -156,6 +155,5 @@
             println(`FAIL: ${failures.length}/${assertionCount} replacement-boundary paste assertions failed\n${failures.join("\n")}`);
         else
             println(`PASS: ${assertionCount} replacement-boundary paste assertions match Chromium`);
-        done();
     });
 </script>

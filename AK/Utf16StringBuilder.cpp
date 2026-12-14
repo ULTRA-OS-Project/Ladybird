@@ -12,6 +12,8 @@
 #include <AK/Utf16StringData.h>
 #include <AK/kmalloc.h>
 
+#include <simdutf.h>
+
 namespace AK {
 
 Utf16StringBuilder::Buffer::~Buffer()
@@ -126,7 +128,6 @@ void Utf16StringBuilder::Buffer::ensure_capacity_slowpath(size_t new_capacity)
     VERIFY(!grown_capacity.has_overflow());
 
     new_capacity = max(new_capacity, grown_capacity.value() / 2);
-    new_capacity = kmalloc_good_size(new_capacity);
 
     if (m_inline) {
         auto* new_buffer = static_cast<u8*>(kmalloc(HeapPartition::String, new_capacity));
@@ -141,7 +142,7 @@ void Utf16StringBuilder::Buffer::ensure_capacity_slowpath(size_t new_capacity)
         m_outline_buffer = new_buffer;
     }
 
-    m_outline_capacity = new_capacity;
+    m_outline_capacity = kmalloc_usable_size(m_outline_buffer);
     m_inline = false;
 }
 
@@ -201,20 +202,20 @@ void Utf16StringBuilder::will_append(size_t size_in_bytes)
 
 void Utf16StringBuilder::ensure_storage_is_utf16()
 {
-    if (!m_is_ascii)
+    if (!m_has_latin1_storage)
         return;
 
-    auto ascii_length = length_in_bytes();
-    m_is_ascii = false;
-    if (ascii_length == 0)
+    auto latin1_length = length_in_bytes();
+    m_has_latin1_storage = false;
+    if (latin1_length == 0)
         return;
 
-    m_buffer.resize(m_buffer.size() + ascii_length);
+    m_buffer.resize(m_buffer.size() + latin1_length);
 
-    Bytes source { data(), ascii_length };
-    Span<char16_t> target { reinterpret_cast<char16_t*>(data()), ascii_length };
+    Bytes source { data(), latin1_length };
+    Span<char16_t> target { reinterpret_cast<char16_t*>(data()), latin1_length };
 
-    for (size_t i = ascii_length; i > 0; --i) {
+    for (size_t i = latin1_length; i > 0; --i) {
         auto index = i - 1;
 
         auto code_unit = static_cast<char16_t>(source[index]);
@@ -227,26 +228,22 @@ void Utf16StringBuilder::append(Utf16View const& view)
     if (view.is_empty())
         return;
 
-    if (m_is_ascii && view.is_ascii()) {
+    if (m_has_latin1_storage && view.has_latin1_storage()) {
         will_append(view.length_in_code_units());
-
-        if (view.has_ascii_storage()) {
-            m_buffer.append(view.ascii_span().data(), view.length_in_code_units());
-        } else {
-            for (auto code_unit : view.utf16_span()) {
-                auto ascii_code_unit = static_cast<char>(code_unit);
-                m_buffer.append(&ascii_code_unit, sizeof(ascii_code_unit));
-            }
-        }
-
+        m_buffer.append(view.latin1_span().data(), view.length_in_code_units());
+        if (!view.has_ascii_storage())
+            m_contains_non_ascii = true;
         return;
     }
+
+    if (m_has_latin1_storage && try_append_as_latin1(view.utf16_span()))
+        return;
 
     ensure_storage_is_utf16();
     will_append(utf16_byte_count(view.length_in_code_units()));
 
-    if (view.has_ascii_storage()) {
-        for (auto code_unit : view.ascii_span()) {
+    if (view.has_latin1_storage()) {
+        for (auto code_unit : view.latin1_span()) {
             auto utf16_code_unit = static_cast<char16_t>(code_unit);
             m_buffer.append(&utf16_code_unit, sizeof(utf16_code_unit));
         }
@@ -255,11 +252,29 @@ void Utf16StringBuilder::append(Utf16View const& view)
     }
 }
 
+bool Utf16StringBuilder::try_append_as_latin1(ReadonlySpan<char16_t> code_units)
+{
+    will_append(code_units.size());
+
+    auto original_size = m_buffer.size();
+    m_buffer.resize(original_size + code_units.size());
+
+    auto* destination = reinterpret_cast<char*>(m_buffer.data() + original_size);
+    if (simdutf::convert_utf16_to_latin1(code_units.data(), code_units.size(), destination) != code_units.size()) {
+        m_buffer.resize(original_size);
+        return false;
+    }
+
+    if (!m_contains_non_ascii && !simdutf::validate_ascii(destination, code_units.size()))
+        m_contains_non_ascii = true;
+    return true;
+}
+
 void Utf16StringBuilder::append_ascii(char code_unit)
 {
     VERIFY(is_ascii(code_unit));
 
-    if (m_is_ascii) {
+    if (m_has_latin1_storage) {
         will_append(1);
         m_buffer.append(&code_unit, sizeof(code_unit));
     } else {
@@ -272,26 +287,107 @@ void Utf16StringBuilder::append_ascii(char code_unit)
 void Utf16StringBuilder::append_ascii(StringView string)
 {
     VERIFY(string.is_ascii());
+    append_ascii_without_validation(string.bytes());
+}
+
+void Utf16StringBuilder::append_ascii_without_validation(ReadonlyBytes string)
+{
     if (string.is_empty())
         return;
 
-    if (m_is_ascii) {
-        will_append(string.length());
-        m_buffer.append(string.characters_without_null_termination(), string.length());
+    if (m_has_latin1_storage) {
+        will_append(string.size());
+        m_buffer.append(string.data(), string.size());
         return;
     }
 
-    will_append(utf16_byte_count(string.length()));
+    will_append(utf16_byte_count(string.size()));
     for (auto code_unit : string) {
         auto utf16_code_unit = static_cast<char16_t>(code_unit);
         m_buffer.append(&utf16_code_unit, sizeof(utf16_code_unit));
     }
 }
 
+void Utf16StringBuilder::append_quoted_escaped_for_json(StringView string)
+{
+    if (string.is_ascii()) {
+        append_quoted_escaped_for_json(Utf16View::from_ascii(string));
+        return;
+    }
+    auto utf16_string = Utf16String::from_wtf8_with_replacement_character(string);
+    append_quoted_escaped_for_json(utf16_string.utf16_view());
+}
+
+void Utf16StringBuilder::append_quoted_escaped_for_json(Utf16View const& string)
+{
+    if (string.has_ascii_storage()) {
+        auto bytes = string.ascii_bytes();
+        bool needs_escaping = false;
+        for (auto byte : bytes) {
+            if (byte < 0x20 || byte == '"' || byte == '\\') {
+                needs_escaping = true;
+                break;
+            }
+        }
+
+        if (!needs_escaping && m_has_latin1_storage) {
+            Checked<size_t> appended_size = bytes.size();
+            appended_size += 2;
+            VERIFY(!appended_size.has_overflow());
+            will_append(appended_size.value());
+
+            auto original_size = m_buffer.size();
+            m_buffer.resize(original_size + appended_size.value());
+            auto* destination = m_buffer.data() + original_size;
+            destination[0] = '"';
+            __builtin_memcpy(destination + 1, bytes.data(), bytes.size());
+            destination[bytes.size() + 1] = '"';
+            return;
+        }
+    }
+
+    append_ascii('"');
+    for (auto code_point : string) {
+        switch (code_point) {
+        case '\b':
+            append_ascii("\\b"sv);
+            break;
+        case '\t':
+            append_ascii("\\t"sv);
+            break;
+        case '\n':
+            append_ascii("\\n"sv);
+            break;
+        case '\f':
+            append_ascii("\\f"sv);
+            break;
+        case '\r':
+            append_ascii("\\r"sv);
+            break;
+        case '"':
+            append_ascii("\\\""sv);
+            break;
+        case '\\':
+            append_ascii("\\\\"sv);
+            break;
+        default:
+            if (code_point < 0x20 || is_unicode_surrogate(code_point))
+                appendff("\\u{:04x}", code_point);
+            else
+                append_code_point(code_point);
+        }
+    }
+    append_ascii('"');
+}
+
 void Utf16StringBuilder::append_code_unit(char16_t code_unit)
 {
-    if (m_is_ascii && is_ascii(code_unit)) {
-        append_ascii(static_cast<char>(code_unit));
+    if (m_has_latin1_storage && code_unit <= 0xFF) {
+        auto latin1_code_unit = static_cast<u8>(code_unit);
+        will_append(sizeof(latin1_code_unit));
+        m_buffer.append(&latin1_code_unit, sizeof(latin1_code_unit));
+        if (!is_ascii(code_unit))
+            m_contains_non_ascii = true;
         return;
     }
 
@@ -307,8 +403,8 @@ void Utf16StringBuilder::append_code_point(u32 code_point)
         return;
     }
 
-    if (m_is_ascii && is_ascii(code_point)) {
-        append_ascii(static_cast<char>(code_point));
+    if (m_has_latin1_storage && code_point <= 0xFF) {
+        append_code_unit(static_cast<char16_t>(code_point));
         return;
     }
 
@@ -324,7 +420,7 @@ void Utf16StringBuilder::append_repeated_ascii(char code_unit, size_t count)
 {
     VERIFY(is_ascii(code_unit));
 
-    if (m_is_ascii) {
+    if (m_has_latin1_storage) {
         will_append(count);
         for (size_t i = 0; i < count; ++i)
             m_buffer.append(&code_unit, sizeof(code_unit));
@@ -379,7 +475,10 @@ ErrorOr<void> Utf16StringBuilder::try_append(Utf16View const& view)
 
 ErrorOr<void> Utf16StringBuilder::try_append_escaped_for_json(StringView string)
 {
-    return try_append_escaped_for_json(Utf16View { string });
+    if (string.is_ascii())
+        return try_append_escaped_for_json(Utf16View::from_ascii(string));
+    auto utf16_string = Utf16String::from_wtf8_with_replacement_character(string);
+    return try_append_escaped_for_json(utf16_string.utf16_view());
 }
 
 ErrorOr<void> Utf16StringBuilder::try_append_escaped_for_json(Utf16View const& string)
@@ -420,15 +519,15 @@ Utf16View Utf16StringBuilder::view() const
 {
     auto data = m_buffer.span().slice(string_builder_prefix_size());
 
-    if (m_is_ascii)
-        return { reinterpret_cast<char const*>(data.data()), data.size() };
+    if (m_has_latin1_storage)
+        return Utf16View::from_latin1(data, !m_contains_non_ascii);
     return { reinterpret_cast<char16_t const*>(data.data()), data.size() / sizeof(char16_t) };
 }
 
 size_t Utf16StringBuilder::length_in_code_units() const
 {
     auto length = length_in_bytes();
-    if (m_is_ascii)
+    if (m_has_latin1_storage)
         return length;
     return length / sizeof(char16_t);
 }
@@ -436,7 +535,7 @@ size_t Utf16StringBuilder::length_in_code_units() const
 void Utf16StringBuilder::trim(size_t count_in_code_units)
 {
     auto count_in_bytes = count_in_code_units;
-    if (!m_is_ascii)
+    if (!m_has_latin1_storage)
         count_in_bytes = utf16_byte_count(count_in_code_units);
 
     auto decrease_count = min(length_in_bytes(), count_in_bytes);
@@ -446,7 +545,8 @@ void Utf16StringBuilder::trim(size_t count_in_code_units)
 void Utf16StringBuilder::clear()
 {
     m_buffer.resize(string_builder_prefix_size());
-    m_is_ascii = true;
+    m_has_latin1_storage = true;
+    m_contains_non_ascii = false;
 }
 
 auto Utf16StringBuilder::leak_buffer_for_string_construction() -> Optional<Buffer::OutlineBuffer>

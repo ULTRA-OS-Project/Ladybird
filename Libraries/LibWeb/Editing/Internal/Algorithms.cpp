@@ -4,13 +4,20 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ScopeGuard.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibGC/RootVector.h>
 #include <LibGfx/Color.h>
-#include <LibWeb/CSS/CascadedProperties.h>
+#include <LibWeb/Bindings/Document.h>
+#include <LibWeb/CSS/CSSGroupingRule.h>
+#include <LibWeb/CSS/CSSRuleList.h>
+#include <LibWeb/CSS/CSSStyleProperties.h>
+#include <LibWeb/CSS/CSSStyleRule.h>
+#include <LibWeb/CSS/CSSStyleSheet.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
 #include <LibWeb/CSS/StyleComputer.h>
+#include <LibWeb/CSS/StyleSheetList.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
 #include <LibWeb/CSS/StyleValues/StyleValueList.h>
@@ -28,23 +35,27 @@
 #include <LibWeb/Editing/EditCommand.h>
 #include <LibWeb/Editing/Internal/Algorithms.h>
 #include <LibWeb/Editing/MutationTrackedRange.h>
+#include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLBRElement.h>
+#include <LibWeb/HTML/HTMLBodyElement.h>
 #include <LibWeb/HTML/HTMLDivElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HTMLFontElement.h>
+#include <LibWeb/HTML/HTMLHeadElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLLIElement.h>
 #include <LibWeb/HTML/HTMLOListElement.h>
 #include <LibWeb/HTML/HTMLParagraphElement.h>
+#include <LibWeb/HTML/HTMLSelectElement.h>
 #include <LibWeb/HTML/HTMLTableCellElement.h>
 #include <LibWeb/HTML/HTMLTableRowElement.h>
 #include <LibWeb/HTML/HTMLTableSectionElement.h>
 #include <LibWeb/HTML/HTMLUListElement.h>
-#include <LibWeb/Infra/CharacterTypes.h>
 #include <LibWeb/Layout/Node.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Selection/CaretNavigation.h>
+#include <LibWebCommon/Infra/CharacterTypes.h>
 
 namespace Web::Editing {
 
@@ -99,14 +110,19 @@ JustifyAlignment alignment_value_of_node(GC::Ptr<DOM::Node> node)
         return element->directionality() == DOM::Element::Directionality::Ltr ? JustifyAlignment::Right : JustifyAlignment::Left;
 
     // 5. If node's "text-align" property has resolved value "center", "justify", "left", or "right", return that value.
+    // INTEROP: The align attribute maps to the internal "text-align" values that also align block-level descendants.
+    //          Browsers give these the alignment value of the matching regular "text-align" value.
     switch (text_align_value.value()) {
     case CSS::Keyword::Center:
+    case CSS::Keyword::WebkitCenter:
         return JustifyAlignment::Center;
     case CSS::Keyword::Justify:
         return JustifyAlignment::Justify;
     case CSS::Keyword::Left:
+    case CSS::Keyword::WebkitLeft:
         return JustifyAlignment::Left;
     case CSS::Keyword::Right:
+    case CSS::Keyword::WebkitRight:
         return JustifyAlignment::Right;
     default:
         // 6. Return "left".
@@ -392,8 +408,28 @@ void canonicalize_collapsed_selection_for_editing(Selection& selection)
 
     Web::Selection::CaretNavigator navigator(selection.document());
     auto canonical_location = navigator.canonical_location_for_editing({ range->start_container(), range->start_offset(), selection.focus_affinity() });
-    if (canonical_location.node != range->start_container() || canonical_location.offset != range->start_offset())
-        MUST(selection.collapse(canonical_location.node, canonical_location.offset));
+    if (canonical_location.node == range->start_container() && canonical_location.offset == range->start_offset())
+        return;
+
+    // NB: Moving the caret unsets the overrides, but the canonical point is equivalent to the old one. Keep the
+    //     overrides that add formatting, such as the ones that deleting the selection set to keep the formatting of
+    //     deleted content.
+    auto& document = *selection.document();
+    auto overrides = record_current_overrides(document);
+    MUST(selection.collapse(canonical_location.node, canonical_location.offset));
+    restore_overrides_that_add_formatting(document, overrides);
+}
+
+void restore_overrides_that_add_formatting(DOM::Document& document, Vector<RecordedOverride> const& overrides)
+{
+    for (auto const& override : overrides) {
+        override.value.visit(
+            [&](bool value) {
+                if (value)
+                    document.set_command_state_override(override.command, value);
+            },
+            [&](Utf16String const& value) { document.set_command_value_override(override.command, value); });
+    }
 }
 
 enum class PreserveLeadingSpaceAcrossNodeBoundary {
@@ -401,17 +437,25 @@ enum class PreserveLeadingSpaceAcrossNodeBoundary {
     Yes,
 };
 
-enum class AtomicContentTraversal {
-    Cross,
-    Stop,
-};
-
 // https://w3c.github.io/editing/docs/execCommand/#canonicalize-whitespace
 static void canonicalize_whitespace_impl(DOM::BoundaryPoint boundary, bool fix_collapsed_space,
-    PreserveLeadingSpaceAcrossNodeBoundary preserve_leading_space, AtomicContentTraversal atomic_content_traversal)
+    PreserveLeadingSpaceAcrossNodeBoundary preserve_leading_space)
 {
     auto node = boundary.node;
     auto offset = boundary.offset;
+
+    // INTEROP: Removing whitespace must not leave an invisible text node that can trap subsequent caret navigation.
+    //          Defer removing exhausted nodes until the boundary walkers have finished using them.
+    GC::RootVector<GC::Ref<DOM::Text>> emptied_text_nodes;
+    ScopeGuard remove_emptied_text_nodes = [&] {
+        for (auto text : emptied_text_nodes) {
+            if (text->parent() && text->length() == 0)
+                remove_node(*text);
+        }
+    };
+
+    // INTEROP: Images separate whitespace runs, and links keep their own boundary whitespace. Editing on one side
+    //          must not strip a space on the other side, or rewrite an untouched separator outside a link.
 
     // 1. If node is neither editable nor an editing host, abort these steps.
     if (!node->is_editable_or_editing_host())
@@ -427,7 +471,7 @@ static void canonicalize_whitespace_impl(DOM::BoundaryPoint boundary, bool fix_c
         //    set start node to that child, then set start offset to start node's length.
         auto* offset_minus_one_child = start_node->child_at_index(start_offset - 1);
         if (offset_minus_one_child && is_in_same_editing_host(*start_node, *offset_minus_one_child)) {
-            if (atomic_content_traversal == AtomicContentTraversal::Stop && editing_ignores_content(*offset_minus_one_child))
+            if (editing_ignores_content(*offset_minus_one_child) || is<HTML::HTMLAnchorElement>(*offset_minus_one_child))
                 break;
             start_node = *offset_minus_one_child;
             start_offset = start_node->length();
@@ -437,6 +481,8 @@ static void canonicalize_whitespace_impl(DOM::BoundaryPoint boundary, bool fix_c
         // 2. Otherwise, if start offset is zero and start node does not follow a line break and
         //    start node's parent is in the same editing host, set start offset to start node's
         //    index, then set start node to its parent.
+        if (is<HTML::HTMLAnchorElement>(*start_node) && start_offset == 0)
+            break;
         if (start_offset == 0 && !follows_a_line_break(start_node) && is_in_same_editing_host(*start_node, *start_node->parent())) {
             start_offset = start_node->index();
             start_node = *start_node->parent();
@@ -447,14 +493,13 @@ static void canonicalize_whitespace_impl(DOM::BoundaryPoint boundary, bool fix_c
         //    "white-space" is neither "pre" nor "pre-wrap" and start offset is not zero and the
         //    (start offset − 1)st code unit of start node's data is a space (0x0020) or
         //    non-breaking space (0x00A0), subtract one from start offset.
-        // AD-HOC: Use the white-space-collapse longhand instead of "white-space" shorthand: https://github.com/w3c/editing/issues/486.
+        // AD-HOC: Use the white-space-collapse longhand instead of "white-space" shorthand, so that "break-spaces"
+        //         preserves spaces too: https://github.com/w3c/editing/issues/486.
         if (is<DOM::Text>(*start_node) && start_offset != 0) {
-            auto parent_white_space_collapse = resolved_keyword(*start_node->parent(), CSS::PropertyID::WhiteSpaceCollapse);
-
             auto start_node_data = start_node->text_content().release_value();
             auto offset_minus_one_code_unit = start_node_data.code_unit_at(start_offset - 1);
 
-            if (parent_white_space_collapse != CSS::Keyword::Preserve && (offset_minus_one_code_unit == 0x20 || offset_minus_one_code_unit == 0xA0)) {
+            if (!text_preserves_spaces(as<DOM::Text>(*start_node)) && (offset_minus_one_code_unit == 0x20 || offset_minus_one_code_unit == 0xA0)) {
                 --start_offset;
                 continue;
             }
@@ -481,7 +526,7 @@ static void canonicalize_whitespace_impl(DOM::BoundaryPoint boundary, bool fix_c
         //    to that child, then set end offset to zero.
         auto* offset_child = end_node->child_at_index(end_offset);
         if (offset_child && is_in_same_editing_host(*end_node, *offset_child)) {
-            if (atomic_content_traversal == AtomicContentTraversal::Stop && editing_ignores_content(*offset_child))
+            if (editing_ignores_content(*offset_child) || is<HTML::HTMLAnchorElement>(*offset_child))
                 break;
             end_node = *offset_child;
             end_offset = 0;
@@ -491,6 +536,8 @@ static void canonicalize_whitespace_impl(DOM::BoundaryPoint boundary, bool fix_c
         // 2. Otherwise, if end offset is end node's length and end node does not precede a line
         //    break and end node's parent is in the same editing host, set end offset to one plus
         //    end node's index, then set end node to its parent.
+        if (is<HTML::HTMLAnchorElement>(*end_node) && end_offset == end_node->length())
+            break;
         if (end_offset == end_node->length() && !precedes_a_line_break(end_node) && is_in_same_editing_host(*end_node, *end_node->parent())) {
             end_offset = end_node->index() + 1;
             end_node = *end_node->parent();
@@ -501,19 +548,20 @@ static void canonicalize_whitespace_impl(DOM::BoundaryPoint boundary, bool fix_c
         //    "white-space" is neither "pre" nor "pre-wrap" and end offset is not end node's length
         //    and the end offsetth code unit of end node's data is a space (0x0020) or non-breaking
         //    space (0x00A0):
-        // AD-HOC: Use the white-space-collapse longhand instead of "white-space" shorthand: https://github.com/w3c/editing/issues/486.
+        // AD-HOC: Use the white-space-collapse longhand instead of "white-space" shorthand, so that "break-spaces"
+        //         preserves spaces too: https://github.com/w3c/editing/issues/486.
         if (is<DOM::Text>(*end_node) && end_offset != end_node->length()) {
-            auto parent_white_space_collapse = resolved_keyword(*end_node->parent(), CSS::PropertyID::WhiteSpaceCollapse);
-
             auto end_node_data = end_node->text_content().release_value();
             auto offset_code_unit = end_node_data.code_unit_at(end_offset);
 
-            if (parent_white_space_collapse != CSS::Keyword::Preserve && (offset_code_unit == 0x20 || offset_code_unit == 0xA0)) {
+            if (!text_preserves_spaces(as<DOM::Text>(*end_node)) && (offset_code_unit == 0x20 || offset_code_unit == 0xA0)) {
                 // 1. If fix collapsed space is true, and collapse spaces is true, and the end offsetth
                 //    code unit of end node's data is a space (0x0020): call deleteData(end offset, 1)
                 //    on end node, then continue this loop from the beginning.
                 if (fix_collapsed_space && collapse_spaces && offset_code_unit == 0x20) {
                     MUST(delete_data(static_cast<DOM::CharacterData&>(*end_node), end_offset, 1));
+                    if (end_node->length() == 0)
+                        emptied_text_nodes.append(as<DOM::Text>(*end_node));
                     continue;
                 }
 
@@ -565,10 +613,10 @@ static void canonicalize_whitespace_impl(DOM::BoundaryPoint boundary, bool fix_c
             //    "white-space" is neither "pre" nor "pre-wrap" and end offset is end node's length and
             //    the last code unit of end node's data is a space (0x0020) and end node precedes a line
             //    break:
-            // AD-HOC: Use the white-space-collapse longhand instead of "white-space" shorthand: https://github.com/w3c/editing/issues/486.
+            // AD-HOC: Use the white-space-collapse longhand instead of "white-space" shorthand, so that "break-spaces"
+            //         preserves spaces too: https://github.com/w3c/editing/issues/486.
             if (is<DOM::Text>(*end_node) && end_offset == end_node->length() && precedes_a_line_break(end_node)) {
-                auto parent_white_space_collapse = resolved_keyword(*end_node->parent(), CSS::PropertyID::WhiteSpaceCollapse);
-                if (parent_white_space_collapse != CSS::Keyword::Preserve && end_node->text_content()->ends_with(' ')) {
+                if (!text_preserves_spaces(as<DOM::Text>(*end_node)) && end_node->text_content()->ends_with(' ')) {
                     // 1. Subtract one from end offset.
                     --end_offset;
 
@@ -577,6 +625,8 @@ static void canonicalize_whitespace_impl(DOM::BoundaryPoint boundary, bool fix_c
 
                     // 3. Call deleteData(end offset, 1) on end node.
                     MUST(delete_data(static_cast<DOM::CharacterData&>(*end_node), end_offset, 1));
+                    if (end_node->length() == 0)
+                        emptied_text_nodes.append(as<DOM::Text>(*end_node));
 
                     // NOTE: We continue the loop here since we matched every condition from step 8.3
                     continue;
@@ -597,7 +647,13 @@ static void canonicalize_whitespace_impl(DOM::BoundaryPoint boundary, bool fix_c
     // INTEROP: After deleting a selection, Chromium preserves a whitespace run that crosses an inline node boundary.
     // This matters when replacing content across wrappers or atomic inline content, where an ordinary leading space
     // would otherwise collapse against the preceding run. Ordinary insertion across the same boundary keeps the space.
-    auto non_breaking_start = (start_offset == 0 && follows_a_line_break(start_node))
+    // INTEROP: A non-breaking space already separating a link from following text remains non-breaking when typing.
+    auto* preceding_child = start_offset > 0 ? start_node->child_at_index(start_offset - 1) : nullptr;
+    auto* following_text = as_if<DOM::Text>(start_node->child_at_index(start_offset));
+    auto preserves_link_separator = is<HTML::HTMLAnchorElement>(preceding_child)
+        && following_text && following_text->data().starts_with(u'\u00a0');
+    auto follows_atomic_content = !fix_collapsed_space && preceding_child && editing_ignores_content(*preceding_child);
+    auto non_breaking_start = (start_offset == 0 && follows_a_line_break(start_node)) || preserves_link_separator || follows_atomic_content
         || (preserve_leading_space == PreserveLeadingSpaceAcrossNodeBoundary::Yes && start_node != end_node);
     auto replacement_whitespace = canonical_space_sequence(
         length,
@@ -653,14 +709,14 @@ static void canonicalize_whitespace_impl(DOM::BoundaryPoint boundary, bool fix_c
 
 void canonicalize_whitespace(DOM::BoundaryPoint boundary, bool fix_collapsed_space)
 {
-    canonicalize_whitespace_impl(boundary, fix_collapsed_space, PreserveLeadingSpaceAcrossNodeBoundary::No, AtomicContentTraversal::Cross);
+    canonicalize_whitespace_impl(boundary, fix_collapsed_space, PreserveLeadingSpaceAcrossNodeBoundary::No);
 }
 
 void canonicalize_whitespace_after_selection_replacement(DOM::BoundaryPoint boundary)
 {
     // INTEROP: Chromium preserves a leading collapsible space when replacing a selection exposes it across an
     //          inline node boundary. The execCommand draft does not distinguish this case from ordinary insertion.
-    canonicalize_whitespace_impl(boundary, false, PreserveLeadingSpaceAcrossNodeBoundary::Yes, AtomicContentTraversal::Cross);
+    canonicalize_whitespace_impl(boundary, false, PreserveLeadingSpaceAcrossNodeBoundary::Yes);
 }
 
 void canonicalize_whitespace_after_node_insertion(DOM::BoundaryPoint boundary)
@@ -669,11 +725,154 @@ void canonicalize_whitespace_after_node_insertion(DOM::BoundaryPoint boundary)
     //          that space with the same non-breaking-space canonicalization used after replacing a selection.
     // Clipboard serialization has already protected whitespace adjacent to atomic content. Normalize the insertion
     // seam up to that content, but do not rewrite a separate whitespace seam on its other side.
-    canonicalize_whitespace_impl(boundary, false, PreserveLeadingSpaceAcrossNodeBoundary::Yes, AtomicContentTraversal::Stop);
+    canonicalize_whitespace_impl(boundary, false, PreserveLeadingSpaceAcrossNodeBoundary::Yes);
+}
+
+// Whether the spaces in text are preserved, so that they do not collapse.
+bool text_preserves_spaces(DOM::Text& text)
+{
+    if (!text.parent())
+        return false;
+    auto white_space_collapse = resolved_keyword(*text.parent(), CSS::PropertyID::WhiteSpaceCollapse);
+    return white_space_collapse.has_value()
+        && first_is_one_of(*white_space_collapse, CSS::Keyword::Preserve, CSS::Keyword::PreserveSpaces, CSS::Keyword::BreakSpaces);
+}
+
+// INTEROP: Before inserting or deleting text, browsers remove the collapsible spaces around the caret that are not
+//          rendered: the spaces that follow another space, and the spaces at the start or the end of a line. This does
+//          this for the whitespace sequence around offset in text, and returns the offsets of the removed spaces.
+Vector<size_t> remove_collapsed_spaces_in_text_node(DOM::Text& text, size_t offset)
+{
+    if (!text.is_editable() || !text.parent() || text_preserves_spaces(text))
+        return {};
+
+    auto is_whitespace = [](char16_t code_unit) { return code_unit == ' ' || code_unit == u'\u00A0'; };
+    auto data = text.data();
+    auto length = data.length_in_code_units();
+    if (offset > length)
+        return {};
+
+    auto upstream = offset;
+    while (upstream > 0 && is_whitespace(data.code_unit_at(upstream - 1)))
+        --upstream;
+    auto downstream = offset;
+    while (downstream < length && is_whitespace(data.code_unit_at(downstream)))
+        ++downstream;
+    if (upstream == downstream)
+        return {};
+
+    // Whether the sequence follows a collapsible space in a preceding Text node of the same line.
+    auto follows_collapsible_space = [&] {
+        auto block = block_node_of_node(text);
+        for (auto* node = text.previous_in_pre_order(); node && node != block.ptr(); node = node->previous_in_pre_order()) {
+            if (node->is_inclusive_ancestor_of(text))
+                continue;
+            if (auto* previous_text = as_if<DOM::Text>(*node)) {
+                if (previous_text->length() == 0)
+                    continue;
+                return !text_preserves_spaces(*previous_text) && previous_text->data().code_unit_at(previous_text->length() - 1) == ' ';
+            }
+            if (!is<DOM::Element>(*node) || !is_inline_node(*node) || editing_ignores_content(*node))
+                return false;
+        }
+        return false;
+    };
+
+    // NB: The trailing spaces of the sequence collapse if it is at the end of a line.
+    auto trailing_spaces_start = downstream;
+    if (downstream == length && precedes_a_line_break(text)) {
+        while (trailing_spaces_start > upstream && data.code_unit_at(trailing_spaces_start - 1) == ' ')
+            --trailing_spaces_start;
+    }
+
+    Vector<size_t> collapsed_offsets;
+    auto previous_collapses = upstream == 0 && (follows_a_line_break(text) || follows_collapsible_space());
+    for (auto index = upstream; index < downstream; ++index) {
+        auto code_unit = data.code_unit_at(index);
+        if (code_unit == ' ' && (previous_collapses || index >= trailing_spaces_start)) {
+            collapsed_offsets.append(index);
+            continue;
+        }
+        previous_collapses = code_unit == ' ';
+    }
+
+    // NB: Delete each run of adjacent collapsed spaces at once, from the end, so that the offsets stay valid.
+    for (size_t run_end = collapsed_offsets.size(); run_end > 0;) {
+        auto run_start = run_end - 1;
+        while (run_start > 0 && collapsed_offsets[run_start - 1] + 1 == collapsed_offsets[run_start])
+            --run_start;
+        MUST(delete_data(text, collapsed_offsets[run_start], run_end - run_start));
+        run_end = run_start;
+    }
+    return collapsed_offsets;
+}
+
+size_t offset_after_removing(Vector<size_t> const& removed_offsets, size_t offset)
+{
+    size_t removed_before_offset = 0;
+    for (auto removed_offset : removed_offsets) {
+        if (removed_offset < offset)
+            ++removed_before_offset;
+    }
+    return offset - removed_before_offset;
+}
+
+// INTEROP: After inserting or deleting text, browsers do not canonicalize a whitespace sequence across node boundaries.
+//          They rebalance the whitespace around offset within its Text node only. The sequence alternates between
+//          non-breaking spaces and spaces, a sequence of two or more starts with a non-breaking space, and there is a
+//          non-breaking space at the start of the Text node and at its end, unless a sibling Text node that starts with
+//          visible text follows it.
+void rebalance_whitespace_in_text_node(DOM::Text& text, size_t offset)
+{
+    if (!text.is_editable() || !text.parent() || text_preserves_spaces(text))
+        return;
+
+    auto is_whitespace = [](char16_t code_unit) { return code_unit == ' ' || code_unit == u'\u00A0'; };
+    auto data = text.data();
+    auto length = data.length_in_code_units();
+    if (offset > length)
+        return;
+
+    auto upstream = offset;
+    while (upstream > 0 && is_whitespace(data.code_unit_at(upstream - 1)))
+        --upstream;
+    auto downstream = offset;
+    while (downstream < length && is_whitespace(data.code_unit_at(downstream)))
+        ++downstream;
+    if (upstream == downstream)
+        return;
+
+    auto* next_text = as_if<DOM::Text>(text.next_sibling());
+    auto next_text_starts_with_visible_text = next_text && next_text->length() > 0 && !is_whitespace(next_text->data().code_unit_at(0));
+    auto starts_with_non_breaking_space = upstream == 0;
+    auto ends_with_non_breaking_space = downstream == length && !next_text_starts_with_visible_text;
+
+    char16_t previous = 0;
+    for (auto index = upstream; index < downstream; ++index) {
+        char16_t replacement;
+        if (index == upstream && starts_with_non_breaking_space)
+            replacement = u'\u00A0';
+        else if (index + 1 == downstream && ends_with_non_breaking_space)
+            replacement = u'\u00A0';
+        else if (previous == ' ')
+            replacement = u'\u00A0';
+        else if (previous == u'\u00A0')
+            replacement = ' ';
+        else if (index + 1 < downstream)
+            replacement = u'\u00A0';
+        else
+            replacement = ' ';
+        previous = replacement;
+
+        if (text.data().code_unit_at(index) == replacement)
+            continue;
+        MUST(insert_data(text, index, Utf16String::from_code_point(replacement)));
+        MUST(delete_data(text, index + 1, 1));
+    }
 }
 
 // https://w3c.github.io/editing/docs/execCommand/#clear-the-value
-Vector<GC::Ref<DOM::Node>> clear_the_value(Utf16FlyString const& command, GC::Ref<DOM::Element> element)
+GC::RootVector<GC::Ref<DOM::Node>> clear_the_value(Utf16FlyString const& command, GC::Ref<DOM::Element> element)
 {
     // 1. Let command be the current command.
 
@@ -688,7 +887,7 @@ Vector<GC::Ref<DOM::Node>> clear_the_value(Utf16FlyString const& command, GC::Re
     // 4. If element is a simple modifiable element:
     if (is_simple_modifiable_element(element)) {
         // 1. Let children be the children of element.
-        Vector<GC::Ref<DOM::Node>> children;
+        GC::RootVector<GC::Ref<DOM::Node>> children;
         element->for_each_child([&children](DOM::Node& child) {
             children.append(child);
             return IterationDecision::Continue;
@@ -709,17 +908,21 @@ Vector<GC::Ref<DOM::Node>> clear_the_value(Utf16FlyString const& command, GC::Re
 
     // 5. If command is "strikethrough", and element has a style attribute that sets "text-decoration" to some value
     //    containing "line-through", delete "line-through" from the value.
+    // AD-HOC: The style attribute stores expanded longhands, so the line keywords live in the
+    //         `text-decoration-line` longhand rather than in a shorthand value list.
     auto remove_text_decoration_value = [&element](CSS::Keyword keyword_to_delete) {
         auto inline_style = element->inline_style();
         if (!inline_style)
             return;
 
-        auto style_value = inline_style->get_property_style_value(CSS::PropertyID::TextDecoration);
+        auto style_value = inline_style->get_property_style_value(CSS::PropertyID::TextDecorationLine);
         if (!style_value)
             return;
-        VERIFY(style_value->is_value_list());
-        auto const& value_list = style_value->as_value_list();
-        CSS::StyleValueVector new_values { value_list.values() };
+        CSS::StyleValueVector new_values;
+        if (style_value->is_value_list())
+            new_values = style_value->as_value_list().values();
+        else
+            new_values.append(*style_value);
         auto was_removed = new_values.remove_all_matching([&](ValueComparingNonnullRefPtr<CSS::StyleValue const> const& value) {
             return value->is_keyword() && value->as_keyword().keyword() == keyword_to_delete;
         });
@@ -731,9 +934,9 @@ Vector<GC::Ref<DOM::Node>> clear_the_value(Utf16FlyString const& command, GC::Re
             return;
         }
 
-        auto new_style_value = CSS::StyleValueList::create(move(new_values), value_list.separator());
+        auto new_style_value = CSS::StyleValueList::create(move(new_values), CSS::StyleValueList::Separator::Space);
         MUST(inline_style->set_property(
-            CSS::PropertyID::TextDecoration,
+            CSS::PropertyID::TextDecorationLine,
             new_style_value->to_utf16_string(CSS::SerializationMode::Normal),
             {}));
     };
@@ -782,6 +985,312 @@ Vector<GC::Ref<DOM::Node>> clear_the_value(Utf16FlyString const& command, GC::Re
     return { set_the_tag_name(element, HTML::TagNames::span) };
 }
 
+namespace {
+
+struct ResolvedWhiteSpace {
+    Optional<CSS::Keyword> collapse;
+    Optional<CSS::Keyword> wrap_mode;
+
+    bool operator==(ResolvedWhiteSpace const&) const = default;
+
+    bool preserves_line_breaks() const
+    {
+        return collapse.has_value()
+            && first_is_one_of(*collapse, CSS::Keyword::Preserve, CSS::Keyword::PreserveBreaks, CSS::Keyword::BreakSpaces);
+    }
+
+    Optional<Utf16View> white_space_value() const
+    {
+        if (!collapse.has_value() || !wrap_mode.has_value())
+            return {};
+        auto nowrap = *wrap_mode == CSS::Keyword::Nowrap;
+        switch (*collapse) {
+        case CSS::Keyword::Collapse:
+            return nowrap ? u"nowrap"sv : u"normal"sv;
+        case CSS::Keyword::Preserve:
+            return nowrap ? u"pre"sv : u"pre-wrap"sv;
+        case CSS::Keyword::PreserveBreaks:
+            return nowrap ? OptionalNone {} : Optional<Utf16View> { u"pre-line"sv };
+        case CSS::Keyword::BreakSpaces:
+            return nowrap ? OptionalNone {} : Optional<Utf16View> { u"break-spaces"sv };
+        default:
+            return {};
+        }
+    }
+};
+
+struct RecordedWhiteSpace {
+    GC::Ref<DOM::Node> node;
+    ResolvedWhiteSpace white_space;
+
+    void visit_edges(GC::Cell::Visitor& visitor) { visitor.visit(node); }
+};
+
+}
+
+static ResolvedWhiteSpace resolved_white_space(GC::Ref<DOM::Node> node)
+{
+    return {
+        resolved_keyword(node, CSS::PropertyID::WhiteSpaceCollapse),
+        resolved_keyword(node, CSS::PropertyID::TextWrapMode),
+    };
+}
+
+// INTEROP: When joining a paragraph into a preceding one, browsers only move its first line: the content up to the
+//          first line break, which is a br, a preserved newline or the start of a block. The line break itself is
+//          removed. This splits the inline run that starts at first, a child of container, so that the line ends at a
+//          child boundary of container, removes the line break and returns the children of container in the line.
+static GC::RootVector<GC::Ref<DOM::Node>> isolate_first_line_of_inline_run(GC::Ref<DOM::Node> container, GC::Ref<DOM::Node> first)
+{
+    Optional<DOM::BoundaryPoint> line_end;
+    GC::Ptr<DOM::Node> child = first;
+    for (; child && !line_end.has_value(); child = child->next_sibling()) {
+        if (!is_inline_node(*child))
+            break;
+
+        for (GC::Ptr<DOM::Node> node = child; node; node = node->next_in_pre_order(child.ptr())) {
+            if (is<HTML::HTMLBRElement>(*node) && node->is_editable()) {
+                line_end = DOM::BoundaryPoint { *node->parent(), static_cast<WebIDL::UnsignedLong>(node->index()) };
+                remove_node(*node);
+                break;
+            }
+
+            auto* text = as_if<DOM::Text>(*node);
+            if (!text || !text->is_editable() || !resolved_white_space(*text).preserves_line_breaks())
+                continue;
+            auto newline_offset = text->data().utf16_view().find_code_unit_offset(u'\n');
+            if (!newline_offset.has_value())
+                continue;
+
+            MUST(delete_data(*text, *newline_offset, 1));
+            if (text->length() == 0) {
+                line_end = DOM::BoundaryPoint { *text->parent(), static_cast<WebIDL::UnsignedLong>(text->index()) };
+                remove_node(*text);
+            } else {
+                line_end = DOM::BoundaryPoint { *text, static_cast<WebIDL::UnsignedLong>(*newline_offset) };
+            }
+            break;
+        }
+    }
+
+    // Split the inline ancestors of the line end, so that the line ends at a child boundary of container.
+    if (line_end.has_value()) {
+        while (line_end->node != container) {
+            auto node = line_end->node;
+            auto parent = GC::Ref { *node->parent() };
+            auto index = static_cast<WebIDL::UnsignedLong>(node->index());
+            if (line_end->offset == 0) {
+                line_end = DOM::BoundaryPoint { parent, index };
+            } else if (line_end->offset >= node->length()) {
+                line_end = DOM::BoundaryPoint { parent, index + 1 };
+            } else if (auto* text = as_if<DOM::Text>(*node)) {
+                MUST(split_text(*text, line_end->offset));
+                line_end = DOM::BoundaryPoint { parent, index + 1 };
+            } else {
+                auto clone = MUST(clone_node_for_editing(node, false));
+                insert_node_before(clone, parent, node->next_sibling());
+                while (node->child_count() > line_end->offset)
+                    move_node_preserving_ranges(*node->child_at_index(line_end->offset), clone, clone->child_count());
+                line_end = DOM::BoundaryPoint { parent, index + 1 };
+            }
+        }
+    }
+
+    GC::RootVector<GC::Ref<DOM::Node>> line;
+    for (GC::Ptr<DOM::Node> node = first->is_connected() ? first.ptr() : nullptr; node; node = node->next_sibling()) {
+        if (line_end.has_value() ? node->index() >= line_end->offset : !is_inline_node(*node))
+            break;
+        line.append(*node);
+    }
+    return line;
+}
+
+static bool sets_white_space_in_style_attribute(DOM::Node& node)
+{
+    auto* element = as_if<DOM::Element>(node);
+    return element && property_in_style_attribute(*element, CSS::PropertyID::WhiteSpaceCollapse);
+}
+
+// Find the element that establishes the white-space style of node: its furthest inclusive ancestor element with the
+// same white-space style, without crossing an element whose style attribute sets white-space.
+static GC::Ptr<DOM::Element> element_establishing_white_space(GC::Ref<DOM::Node> node)
+{
+    auto white_space = resolved_white_space(node);
+    GC::Ptr<DOM::Node> establishing_node = is<DOM::Element>(*node) ? node.ptr() : node->parent();
+    while (establishing_node && !sets_white_space_in_style_attribute(*establishing_node)
+        && is<DOM::Element>(establishing_node->parent()) && resolved_white_space(*establishing_node->parent()) == white_space)
+        establishing_node = establishing_node->parent();
+    return as_if<DOM::Element>(establishing_node.ptr());
+}
+
+// Whether a style rule in one of the author style sheets of element's document sets its white-space style.
+// NB: This looks at the rules that match element, and not at the cascade, so it also finds rules that are overridden.
+static bool author_style_sheet_sets_white_space(DOM::Element& element)
+{
+    auto rule_list_sets_white_space = [&](auto& self, CSS::CSSRuleList& rules) -> bool {
+        for (size_t index = 0; index < rules.length(); ++index) {
+            auto* rule = rules.item(index);
+            if (auto* style_rule = as_if<CSS::CSSStyleRule>(rule); style_rule
+                && style_rule->style()->has_property(CSS::PropertyID::WhiteSpaceCollapse)) {
+                auto matches = element.matches(style_rule->selector_text());
+                if (!matches.is_error() && matches.value())
+                    return true;
+            }
+            if (auto* grouping_rule = as_if<CSS::CSSGroupingRule>(rule); grouping_rule && self(self, grouping_rule->css_rules()))
+                return true;
+        }
+        return false;
+    };
+
+    for (auto const& style_sheet : element.document().style_scope().style_sheets()) {
+        if (style_sheet->disabled() || !style_sheet->is_origin_clean())
+            continue;
+        if (rule_list_sets_white_space(rule_list_sets_white_space, style_sheet->rules()))
+            return true;
+    }
+    return false;
+}
+
+// INTEROP: Browsers do not keep white-space styles that come from the default style of elements such as pre, and do not
+//          add white-space styles to content that is joined into such an element. They do keep white-space styles that
+//          the style attribute or author style sheets set on such elements.
+bool white_space_is_from_default_style(GC::Ref<DOM::Node> node)
+{
+    auto element = element_establishing_white_space(node);
+    return element
+        && element->local_name().is_one_of(HTML::TagNames::pre, HTML::TagNames::listing, HTML::TagNames::xmp, HTML::TagNames::plaintext)
+        && !sets_white_space_in_style_attribute(*element) && !author_style_sheet_sets_white_space(*element);
+}
+
+// Whether element gives its children formatting that its parent does not, as one of the command values that are
+// recorded by "record the values of nodes".
+bool element_changes_formatting(DOM::Element& element)
+{
+    Array const commands = { CommandNames::subscript, CommandNames::bold, CommandNames::fontName,
+        CommandNames::fontSize, CommandNames::foreColor, CommandNames::hiliteColor, CommandNames::italic,
+        CommandNames::strikethrough, CommandNames::underline };
+    return any_of(commands, [&](auto const& command) {
+        return !values_are_equivalent(command, optional_utf16_view(effective_command_value(element, command)),
+            optional_utf16_view(effective_command_value(element.parent(), command)));
+    });
+}
+
+// Record the white-space style of nodes, which are about to be joined into another block.
+static GC::RootVector<RecordedWhiteSpace> record_white_space_of_nodes(GC::RootVector<GC::Ref<DOM::Node>>& nodes)
+{
+    GC::RootVector<RecordedWhiteSpace> recorded;
+    GC::RootVector<GC::Ref<DOM::Node>> new_nodes;
+    for (auto node : nodes) {
+        auto white_space = resolved_white_space(node);
+
+        if (white_space_is_from_default_style(node)) {
+            new_nodes.append(node);
+            continue;
+        }
+
+        // INTEROP: A span that gets its white-space style from a style sheet is not moved itself. Browsers move its
+        //          children, and keep their white-space style in a style attribute. A span that also changes other
+        //          formatting, such as the color, is moved instead, so that its children keep that formatting.
+        auto* span = as_if<HTML::HTMLElement>(*node);
+        if (span && element_establishing_white_space(*span).ptr() == span && span->local_name() == HTML::TagNames::span && span->is_editable()
+            && span->has_children() && !property_in_style_attribute(*span, CSS::PropertyID::WhiteSpaceCollapse)) {
+            bool has_only_style_attributes = true;
+            span->for_each_attribute([&](DOM::Attr const& attribute) {
+                if (attribute.namespace_uri().has_value() || !attribute.local_name().is_one_of(HTML::AttributeNames::class_, HTML::AttributeNames::style))
+                    has_only_style_attributes = false;
+            });
+            if (has_only_style_attributes && !element_changes_formatting(*span)) {
+                for (auto* child = span->first_child(); child; child = child->next_sibling()) {
+                    recorded.append({ *child, resolved_white_space(*child) });
+                    new_nodes.append(*child);
+                }
+                unwrap_node_preserving_ranges(*span);
+                continue;
+            }
+        }
+
+        recorded.append({ node, white_space });
+        new_nodes.append(node);
+    }
+    nodes = move(new_nodes);
+    return recorded;
+}
+
+// INTEROP: Browsers keep the white-space style of content that is joined into a block with another white-space style,
+//          by setting it on the moved inline element, or on a new span that wraps the moved nodes.
+static void restore_white_space_of_nodes(Vector<RecordedWhiteSpace> const& recorded)
+{
+    auto& document = recorded.first().node->document();
+    for (size_t index = 0; index < recorded.size();) {
+        auto const& first = recorded[index];
+        auto value = first.white_space.white_space_value();
+        if (!first.node->parent() || !value.has_value() || !first.node->is_editable() || resolved_white_space(first.node) == first.white_space
+            || white_space_is_from_default_style(*first.node->parent())) {
+            ++index;
+            continue;
+        }
+
+        // Collect the following siblings which need the same white-space style.
+        GC::RootVector<GC::Ref<DOM::Node>> group;
+        group.append(first.node);
+        for (++index; index < recorded.size(); ++index) {
+            auto const& next = recorded[index];
+            if (next.node.ptr() != group.last()->next_sibling() || next.white_space != first.white_space
+                || resolved_white_space(next.node) == next.white_space)
+                break;
+            group.append(next.node);
+        }
+
+        if (group.size() == 1 && is<HTML::HTMLElement>(*first.node) && !is<HTML::HTMLBRElement>(*first.node)) {
+            MUST(static_cast<HTML::HTMLElement&>(*first.node).style()->set_property(CSS::PropertyID::WhiteSpace, *value));
+            continue;
+        }
+
+        auto span = MUST(DOM::create_element(document, HTML::TagNames::span, Namespace::HTML));
+        insert_node_before(span, *first.node->parent(), first.node);
+        MUST(static_cast<HTML::HTMLElement&>(*span).style()->set_property(CSS::PropertyID::WhiteSpace, *value));
+        for (auto node : group)
+            move_node_preserving_ranges(node, span, span->child_count());
+    }
+}
+
+// Whether nothing visible precedes point on its line, i.e. whether point is at the start of a block, or follows a br or a
+// preserved newline.
+static bool is_at_start_of_line(DOM::BoundaryPoint point)
+{
+    auto ends_with_preserved_newline = [](DOM::Node const& node) {
+        auto* text = as_if<DOM::Text>(node);
+        return text && text->length() > 0 && text->data().code_unit_at(text->length() - 1) == u'\n'
+            && resolved_white_space(const_cast<DOM::Text&>(*text)).preserves_line_breaks();
+    };
+
+    GC::Ptr<DOM::Node> node = point.node;
+    auto offset = point.offset;
+    if (auto* text = as_if<DOM::Text>(*node)) {
+        if (offset > 0)
+            return text->data().code_unit_at(offset - 1) == u'\n' && resolved_white_space(*text).preserves_line_breaks();
+        offset = text->index();
+        node = text->parent();
+    }
+
+    while (node && !is_block_start_point({ *node, offset })) {
+        auto* child = node->child_at_index(offset - 1);
+        // NB: A visible inline element such as a span can end with a br or a preserved newline, so look into it.
+        if (child && is_visible_node(*child) && !child->has_children())
+            return ends_with_preserved_newline(*child);
+        if (offset == 0 || !child) {
+            if (is_block_node(*node) || node->is_editing_host())
+                return true;
+            offset = node->index();
+            node = node->parent();
+        } else {
+            node = child;
+            offset = child->length();
+        }
+    }
+    return true;
+}
+
 // https://w3c.github.io/editing/docs/execCommand/#delete-the-selection
 void delete_the_selection(Selection& selection, bool block_merging, bool strip_wrappers, Selection::Direction direction)
 {
@@ -791,6 +1300,46 @@ void delete_the_selection(Selection& selection, bool block_merging, bool strip_w
     // NOTE: The selection is collapsed often in this algorithm, so we shouldn't store the active range in a variable.
     if (!active_range(document))
         return;
+
+    // INTEROP: A collapsed selection has no content to delete. In particular, insertion must not first strip
+    //          collapsed whitespace from adjacent content that is outside the insertion point.
+    if (selection.is_collapsed())
+        return;
+
+    // INTEROP: Selecting all of an editor's content retains its first paragraph as the insertion container.
+    auto initial_range = active_range(document);
+    if (initial_range->start_container()->is_editing_host() && initial_range->start_offset() == 0) {
+        auto* first = initial_range->start_container()->first_child();
+        if (first && is_non_list_single_line_container(*first))
+            MUST(initial_range->set_start(*first, 0));
+    }
+
+    GC::RootVector<GC::Ref<HTML::HTMLAnchorElement>> links;
+    for (auto endpoint : { initial_range->start_container(), initial_range->end_container() }) {
+        for (auto* ancestor = endpoint.ptr(); ancestor && ancestor->is_editable(); ancestor = ancestor->parent()) {
+            if (auto* anchor = as_if<HTML::HTMLAnchorElement>(*ancestor); anchor && !links.contains_slow(GC::Ref { *anchor }))
+                links.append(*anchor);
+        }
+    }
+    initial_range->for_each_contained([&](GC::Ref<DOM::Node> node) {
+        if (auto* anchor = as_if<HTML::HTMLAnchorElement>(*node); anchor && anchor->is_editable() && !links.contains_slow(GC::Ref { *anchor }))
+            links.append(*anchor);
+        return IterationDecision::Continue;
+    });
+    // INTEROP: Deleting the last linked content removes the empty anchor and its inherited link style. Keep
+    //          detached subtrees intact so undo can restore the original nodes.
+    ScopeGuard prune_empty_links = [&] {
+        for (auto link : links) {
+            if (link->is_connected()) {
+                if (has_visible_children(*link))
+                    continue;
+                remove_node(*link);
+            }
+            document.clear_command_value_override(CommandNames::createLink);
+            document.clear_command_state_override(CommandNames::underline);
+            document.clear_command_value_override(CommandNames::foreColor);
+        }
+    };
 
     // 2. Canonicalize whitespace at the active range's start.
     canonicalize_whitespace(active_range(document)->start());
@@ -845,6 +1394,9 @@ void delete_the_selection(Selection& selection, bool block_merging, bool strip_w
     // 10. Call extend(end node, end offset) on the context object's selection.
     MUST(selection.extend(end.node, end.offset));
 
+    // NB: See the INTEROP note at step 30.
+    auto starts_at_start_of_line = is_at_start_of_line(start);
+
     // 12. Let start block be the active range's start node.
     GC::Ptr<DOM::Node> start_block = active_range(document)->start_container();
 
@@ -878,6 +1430,17 @@ void delete_the_selection(Selection& selection, bool block_merging, bool strip_w
     // 19. Record current states and values, and let overrides be the result.
     auto overrides = record_current_states_and_values(document);
 
+    // INTEROP: Browsers keep the formatting of the deleted content for the text that is inserted next only if the
+    //          selection starts with text. They do not keep it if it starts with an image or an empty element.
+    GC::Ptr<DOM::Node> first_leaf = start.node;
+    if (!is<DOM::Text>(*start.node) || start.offset == start.node->length()) {
+        first_leaf = start.node->child_at_index(start.offset);
+        while (first_leaf && first_leaf->first_child())
+            first_leaf = first_leaf->first_child();
+    }
+    if (first_leaf && !is<DOM::Text>(*first_leaf))
+        overrides.clear();
+
     // 21. If start node and end node are the same, and start node is an editable Text node:
     if (start.node == end.node && is<DOM::Text>(*start.node) && start.node->is_editable()) {
         // 1. Call deleteData(start offset, end offset − start offset) on start node.
@@ -903,13 +1466,18 @@ void delete_the_selection(Selection& selection, bool block_merging, bool strip_w
         return;
     }
 
+    // NB: See the INTEROP note at step 30. Record whether the selection contains anything to delete before the steps
+    //     below delete it.
+    bool selection_has_content = (is<DOM::Text>(*start.node) && start.node->is_editable() && start.offset < start.node->length())
+        || (is<DOM::Text>(*end.node) && end.node->is_editable() && end.offset > 0);
+
     // 22. If start node is an editable Text node, call deleteData() on it, with start offset as the first argument and
     //     (length of start node − start offset) as the second argument.
     if (is<DOM::Text>(*start.node) && start.node->is_editable())
         MUST(delete_data(static_cast<DOM::Text&>(*start.node), start.offset, start.node->length() - start.offset));
 
     // 23. Let node list be a list of nodes, initially empty.
-    Vector<GC::Ref<DOM::Node>> node_list;
+    GC::RootVector<GC::Ref<DOM::Node>> node_list;
 
     // 24. For each node contained in the active range, append node to node list if the last member of node list (if
     //     any) is not an ancestor of node; node is editable; and node is not a thead, tbody, tfoot, tr, th, or td.
@@ -920,11 +1488,18 @@ void delete_the_selection(Selection& selection, bool block_merging, bool strip_w
         if (!node->is_editable())
             return IterationDecision::Continue;
 
+        // INTEROP: Browsers do not delete the body or the head element, or the content of the head element, in an
+        //          editable html element. They delete the children of the body element instead.
+        if (is<HTML::HTMLBodyElement>(*node) || node->first_ancestor_of_type<HTML::HTMLHeadElement>() || is<HTML::HTMLHeadElement>(*node))
+            return IterationDecision::Continue;
+
         if (!is<HTML::HTMLTableSectionElement>(*node) && !is<HTML::HTMLTableRowElement>(*node) && !is<HTML::HTMLTableCellElement>(*node))
             node_list.append(node);
 
         return IterationDecision::Continue;
     });
+    if (!node_list.is_empty())
+        selection_has_content = true;
 
     // 25. For each node in node list:
     for (auto node : node_list) {
@@ -935,22 +1510,37 @@ void delete_the_selection(Selection& selection, bool block_merging, bool strip_w
         // 2. Remove node from parent.
         remove_node(*node);
 
+        // INTEROP: Browsers remove the inline elements that the deletion leaves empty before they add a line break to
+        //          an empty block, so that the line break is not inside them. The overrides keep their formatting for
+        //          the text that is inserted next. So if the block node of parent has no visible children, do step 4
+        //          before step 3 as well.
+        auto strip_empty_wrappers = [&] {
+            // 4. If strip wrappers is true or parent is not an inclusive ancestor of start node, while parent is an
+            //    editable inline node with length 0, let grandparent be the parent of parent, then remove parent from
+            //    grandparent, then set parent to grandparent.
+            if (strip_wrappers || !parent->is_inclusive_ancestor_of(start.node)) {
+                while (parent->parent() && parent->is_editable() && is_inline_node(*parent) && parent->length() == 0) {
+                    auto grandparent = parent->parent();
+                    remove_node(*parent);
+                    parent = grandparent;
+                }
+            }
+        };
+        // NB: Keep a font element, and put the line break in it as the spec does. The overrides would create a new
+        //     font element for the text that is inserted next, but with the resolved values instead of the attributes
+        //     of the old one, such as color="#0000ff" instead of color="blue". The editing tests expect the old font
+        //     element to be kept, for example when typing after deleting all of <font color=blue>[foo]</font>.
+        auto block_node_of_parent = block_node_of_node(*parent);
+        if (block_node_of_parent && !has_visible_children(*block_node_of_parent) && !is<HTML::HTMLFontElement>(*parent))
+            strip_empty_wrappers();
+
         // 3. If the block node of parent has no visible children, and parent is editable or an editing host, call
         //    createElement("br") on the context object and append the result as the last child of parent.
-        auto block_node_of_parent = block_node_of_node(*parent);
+        block_node_of_parent = block_node_of_node(*parent);
         if (block_node_of_parent && !has_visible_children(*block_node_of_parent) && parent->is_editable_or_editing_host())
             MUST(append_node(MUST(DOM::create_element(document, HTML::TagNames::br, Namespace::HTML)), *parent));
 
-        // 4. If strip wrappers is true or parent is not an inclusive ancestor of start node, while parent is an
-        //    editable inline node with length 0, let grandparent be the parent of parent, then remove parent from
-        //    grandparent, then set parent to grandparent.
-        if (strip_wrappers || !parent->is_inclusive_ancestor_of(start.node)) {
-            while (parent->parent() && parent->is_editable() && is_inline_node(*parent) && parent->length() == 0) {
-                auto grandparent = parent->parent();
-                remove_node(*parent);
-                parent = grandparent;
-            }
-        }
+        strip_empty_wrappers();
     }
 
     // 26. If end node is an editable Text node, call deleteData(0, end offset) on it.
@@ -983,12 +1573,23 @@ void delete_the_selection(Selection& selection, bool block_merging, bool strip_w
         return;
     }
 
+    // INTEROP: If the selection started at the start of a line and ended in a descendant block of start block, browsers
+    //          only delete the selected content and the preceding lines, without moving the first line of end block
+    //          out of it. The caret then goes to where the selection ended. If the selection contained nothing, the
+    //          steps below are what deletes the line break before end block, so this does not apply.
+    if (starts_at_start_of_line && selection_has_content && start_block->is_ancestor_of(*end_block)) {
+        MUST(selection.collapse_to_end());
+        restore_states_and_values(document, overrides);
+        return;
+    }
+
     // 31. If start block has one child, which is a collapsed block prop, remove its child from it.
     if (start_block->child_count() == 1 && is_collapsed_block_prop(*start_block->first_child()))
         remove_node(*start_block->first_child());
 
     // 32. If start block is an ancestor of end block:
-    Vector<RecordedNodeValue> values;
+    GC::RootVector<RecordedNodeValue> values;
+    GC::RootVector<RecordedWhiteSpace> recorded_white_space;
     if (start_block->is_ancestor_of(*end_block)) {
         // 1. Let reference node be end block.
         auto reference_node = end_block;
@@ -1041,25 +1642,25 @@ void delete_the_selection(Selection& selection, bool block_merging, bool strip_w
         }
 
         // 6. Let children be a list of nodes, initially empty.
-        Vector<GC::Ref<DOM::Node>> children;
-
         // 7. Append the first child of end block to children.
-        children.append(*end_block->first_child());
-
         // 8. While children's last member is not a br, and children's last member's nextSibling is an inline node,
         //    append children's last member's nextSibling to children.
-        while (!is<HTML::HTMLBRElement>(*children.last()) && children.last()->next_sibling()) {
-            GC::Ref<DOM::Node> next_sibling = *children.last()->next_sibling();
-            if (!is_inline_node(next_sibling))
-                break;
-            children.append(next_sibling);
+        // INTEROP: Only the first line is moved, and its line break is removed. See
+        //          isolate_first_line_of_inline_run().
+        auto children = isolate_first_line_of_inline_run(*end_block, *end_block->first_child());
+        if (children.is_empty()) {
+            if (!end_block->has_children() && end_block->is_editable())
+                remove_node(*end_block);
+            restore_states_and_values(document, overrides);
+            return;
         }
 
         // 9. Record the values of children, and let values be the result.
+        recorded_white_space = record_white_space_of_nodes(children);
         values = record_the_values_of_nodes(children);
 
         // 10. While children's first member's parent is not start block, split the parent of children.
-        while (children.first()->parent() != start_block)
+        while (children.first()->parent() != start_block.ptr())
             split_the_parent_of_nodes(children);
 
         // 11. If children's first member's previousSibling is an editable br, remove that br from its parent.
@@ -1077,7 +1678,7 @@ void delete_the_selection(Selection& selection, bool block_merging, bool strip_w
         auto reference_node = start_block;
 
         // 3. While reference node is not a child of end block, set reference node to its parent.
-        while (reference_node->parent() && reference_node->parent() != end_block)
+        while (reference_node->parent() && reference_node->parent() != end_block.ptr())
             reference_node = reference_node->parent();
 
         // 4. If reference node's nextSibling is an inline node and start block's lastChild is a br, remove start
@@ -1087,19 +1688,18 @@ void delete_the_selection(Selection& selection, bool block_merging, bool strip_w
             remove_node(*start_block->last_child());
 
         // 5. Let nodes to move be a list of nodes, initially empty.
-        Vector<GC::Ref<DOM::Node>> nodes_to_move;
+        GC::RootVector<GC::Ref<DOM::Node>> nodes_to_move;
 
         // 6. If reference node's nextSibling is neither null nor a block node, append it to nodes to move.
-        if (reference_node->next_sibling() && !is_block_node(*reference_node->next_sibling()))
-            nodes_to_move.append(*reference_node->next_sibling());
-
         // 7. While nodes to move is nonempty and its last member isn't a br and its last member's nextSibling is
         //    neither null nor a block node, append its last member's nextSibling to nodes to move.
-        while (!nodes_to_move.is_empty() && !is<HTML::HTMLBRElement>(*nodes_to_move.last())
-            && nodes_to_move.last()->next_sibling() && !is_block_node(*nodes_to_move.last()->next_sibling()))
-            nodes_to_move.append(*nodes_to_move.last()->next_sibling());
+        // INTEROP: Only the first line is moved, and its line break is removed. See
+        //          isolate_first_line_of_inline_run().
+        if (reference_node->next_sibling() && !is_block_node(*reference_node->next_sibling()))
+            nodes_to_move = isolate_first_line_of_inline_run(*end_block, *reference_node->next_sibling());
 
         // 8. Record the values of nodes to move, and let values be the result.
+        recorded_white_space = record_white_space_of_nodes(nodes_to_move);
         values = record_the_values_of_nodes(nodes_to_move);
 
         // 9. For each node in nodes to move, append node as the last child of start block, preserving ranges.
@@ -1121,18 +1721,27 @@ void delete_the_selection(Selection& selection, bool block_merging, bool strip_w
             remove_node(*start_block->last_child());
 
         // 3. Record the values of end block's children, and let values be the result.
-        Vector<GC::Ref<DOM::Node>> end_block_children;
-        end_block_children.ensure_capacity(end_block->child_count());
-        end_block->for_each_child([&end_block_children](auto& child) {
-            end_block_children.append(child);
-            return IterationDecision::Continue;
-        });
+        // INTEROP: If end block starts with an inline node and has another white-space style than start block, only
+        //          its first line is moved, and its line break is removed. The other lines keep their white-space
+        //          style in end block. See isolate_first_line_of_inline_run().
+        GC::RootVector<GC::Ref<DOM::Node>> end_block_children;
+        if (end_block->first_child() && is_inline_node(*end_block->first_child())
+            && resolved_white_space(*start_block) != resolved_white_space(*end_block)) {
+            end_block_children = isolate_first_line_of_inline_run(*end_block, *end_block->first_child());
+        } else {
+            end_block_children.ensure_capacity(end_block->child_count());
+            end_block->for_each_child([&end_block_children](auto& child) {
+                end_block_children.append(child);
+                return IterationDecision::Continue;
+            });
+        }
+        recorded_white_space = record_white_space_of_nodes(end_block_children);
         values = record_the_values_of_nodes(end_block_children);
 
         // 4. While end block has children, append the first child of end block to start block, preserving ranges.
         auto new_position = start_block->length();
-        while (end_block->has_children())
-            move_node_preserving_ranges(*end_block->first_child(), *start_block, new_position++);
+        for (auto child : end_block_children)
+            move_node_preserving_ranges(child, *start_block, new_position++);
 
         // 5. While end block has no children, let parent be the parent of end block, then remove end block from parent,
         //    then set end block to parent.
@@ -1188,6 +1797,8 @@ void delete_the_selection(Selection& selection, bool block_merging, bool strip_w
 
     // 38. Restore the values from values.
     restore_the_values_of_nodes(values);
+    if (!recorded_white_space.is_empty())
+        restore_white_space_of_nodes(recorded_white_space);
 
     // 39. If start block has no children, call createElement("br") on the context object and append the result as the
     //     last child of start block.
@@ -1238,7 +1849,7 @@ Optional<Utf16String> effective_command_value(GC::Ptr<DOM::Node> node, Utf16FlyS
             auto background_color = resolved_background_color();
             if (!background_color)
                 return NumericLimits<u8>::max();
-            return background_color->to_color(CSS::ColorResolutionContext::for_element({ node_as_element() })).value().alpha();
+            return background_color->to_color(CSS::ColorResolutionStyle::for_element({ node_as_element() })).value().alpha();
         };
         while (resolved_background_alpha() == 0 && node->parent() && is<DOM::Element>(*node->parent()))
             node = node->parent();
@@ -1291,9 +1902,9 @@ Optional<Utf16String> effective_command_value(GC::Ptr<DOM::Node> node, Utf16FlyS
     // 6. If command is "strikethrough", and the "text-decoration" property of node or any of its ancestors has resolved
     //    value containing "line-through", return "line-through". Otherwise, return null.
     if (command == CommandNames::strikethrough) {
-        auto inclusive_ancestor = node;
+        GC::Ptr<DOM::Node> inclusive_ancestor = node;
         do {
-            auto text_decoration_line = resolved_value(*node, CSS::PropertyID::TextDecorationLine);
+            auto text_decoration_line = resolved_value(*inclusive_ancestor, CSS::PropertyID::TextDecorationLine);
             if (text_decoration_line && value_contains_keyword(*text_decoration_line, CSS::Keyword::LineThrough))
                 return "line-through"_utf16;
             inclusive_ancestor = inclusive_ancestor->parent();
@@ -1305,9 +1916,9 @@ Optional<Utf16String> effective_command_value(GC::Ptr<DOM::Node> node, Utf16FlyS
     // 7. If command is "underline", and the "text-decoration" property of node or any of its ancestors has resolved
     //    value containing "underline", return "underline". Otherwise, return null.
     if (command == CommandNames::underline) {
-        auto inclusive_ancestor = node;
+        GC::Ptr<DOM::Node> inclusive_ancestor = node;
         do {
-            auto text_decoration_line = resolved_value(*node, CSS::PropertyID::TextDecorationLine);
+            auto text_decoration_line = resolved_value(*inclusive_ancestor, CSS::PropertyID::TextDecorationLine);
             if (text_decoration_line && value_contains_keyword(*text_decoration_line, CSS::Keyword::Underline))
                 return "underline"_utf16;
             inclusive_ancestor = inclusive_ancestor->parent();
@@ -1485,7 +2096,7 @@ void force_the_value(GC::Ref<DOM::Node> node, Utf16FlyString const& command, Opt
             [&](GC::Ref<DOM::Node> sibling) {
                 return is_simple_modifiable_element(sibling)
                     && values_are_equivalent(command, optional_utf16_view(specified_command_value(as<DOM::Element>(*sibling), command)), new_value)
-                    && values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(sibling, command)), new_value);
+                    && values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(sibling, command)), new_value, *sibling);
             },
             [] -> GC::Ptr<DOM::Node> { return {}; });
     }
@@ -1495,14 +2106,14 @@ void force_the_value(GC::Ref<DOM::Node> node, Utf16FlyString const& command, Opt
         return;
 
     // 6. If the effective command value of command is loosely equivalent to new value on node, abort this algorithm.
-    if (values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(node, command)), new_value))
+    if (values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(node, command)), new_value, *node))
         return;
 
     // 7. If node is not an allowed child of "span":
     if (!is_allowed_child_of_node(node, HTML::TagNames::span)) {
         // 1. Let children be all children of node, omitting any that are Elements whose specified command value for
         //    command is neither null nor equivalent to new value.
-        Vector<GC::Ref<DOM::Node>> children;
+        GC::RootVector<GC::Ref<DOM::Node>> children;
         node->for_each_child([&](GC::Ref<DOM::Node> child) {
             if (is<DOM::Element>(*child)) {
                 auto const child_specified_value = specified_command_value(static_cast<DOM::Element&>(*child), command);
@@ -1524,7 +2135,7 @@ void force_the_value(GC::Ref<DOM::Node> node, Utf16FlyString const& command, Opt
     }
 
     // 8. If the effective command value of command is loosely equivalent to new value on node, abort this algorithm.
-    if (values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(node, command)), new_value))
+    if (values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(node, command)), new_value, *node))
         return;
 
     // 9. Let new parent be null.
@@ -1638,7 +2249,7 @@ void force_the_value(GC::Ref<DOM::Node> node, Utf16FlyString const& command, Opt
     // 17. If the effective command value of command for new parent is not loosely equivalent to new value, and the
     //     relevant CSS property for command is not null, set that CSS property of new parent to new value (if the new
     //     value would be valid).
-    if (!values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(new_parent, command)), new_value)) {
+    if (!values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(new_parent, command)), new_value, *new_parent)) {
         auto const& command_definition = find_command_definition(command);
         if (command_definition->relevant_css_property.has_value()) {
             auto inline_style = new_parent->style();
@@ -1669,7 +2280,7 @@ void force_the_value(GC::Ref<DOM::Node> node, Utf16FlyString const& command, Opt
     // 21. If node is an Element and the effective command value of command for node is not loosely equivalent to new
     //     value:
     if (is<DOM::Element>(*node)
-        && !values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(node, command)), new_value)) {
+        && !values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(node, command)), new_value, *node)) {
         // 1. Insert node into the parent of new parent before new parent, preserving ranges.
         move_node_preserving_ranges(node, *new_parent->parent(), new_parent->index());
 
@@ -1678,7 +2289,7 @@ void force_the_value(GC::Ref<DOM::Node> node, Utf16FlyString const& command, Opt
 
         // 3. Let children be all children of node, omitting any that are Elements whose specified command value for
         //    command is neither null nor equivalent to new value.
-        Vector<GC::Ref<DOM::Node>> children;
+        GC::RootVector<GC::Ref<DOM::Node>> children;
         node->for_each_child([&](GC::Ref<DOM::Node> child) {
             if (is<DOM::Element>(*child)) {
                 auto child_value = specified_command_value(static_cast<DOM::Element&>(*child), command);
@@ -1698,7 +2309,7 @@ void force_the_value(GC::Ref<DOM::Node> node, Utf16FlyString const& command, Opt
 }
 
 // https://w3c.github.io/editing/docs/execCommand/#indent
-void indent(Vector<GC::Ref<DOM::Node>> node_list)
+void indent(GC::RootVector<GC::Ref<DOM::Node>> node_list)
 {
     // 1. If node list is empty, do nothing and abort these steps.
     if (node_list.is_empty())
@@ -1964,8 +2575,19 @@ bool is_block_end_point(DOM::BoundaryPoint boundary_point)
         return true;
 
     // or node has a child with index offset, and that child is a visible block node.
+    // AD-HOC: Test block-ness first. Both conditions are side-effect free, and is_visible_node() resolves style for
+    //         every inclusive ancestor, while is_block_node() rejects a non-Element outright.
     auto offset_child = boundary_point.node->child_at_index(boundary_point.offset);
-    return offset_child && is_visible_node(*offset_child) && is_block_node(*offset_child);
+    return offset_child && is_block_node(*offset_child) && is_visible_node(*offset_child);
+}
+
+// Whether a resolved display qualifies an Element as a block node; see is_block_node() below.
+static bool is_block_display(Optional<CSS::Display> const& display)
+{
+    if (!display.has_value())
+        return true;
+    return !(display->is_inline_outside() && (display->is_flow_inside() || display->is_flow_root_inside() || display->is_table_inside()))
+        && !display->is_none();
 }
 
 // https://w3c.github.io/editing/docs/execCommand/#block-node
@@ -1979,11 +2601,7 @@ bool is_block_node(GC::Ref<DOM::Node> node)
     if (!is<DOM::Element>(*node))
         return false;
 
-    auto display = resolved_display(node);
-    if (!display.has_value())
-        return true;
-    return !(display->is_inline_outside() && (display->is_flow_inside() || display->is_flow_root_inside() || display->is_table_inside()))
-        && !display->is_none();
+    return is_block_display(resolved_display(node));
 }
 
 // https://w3c.github.io/editing/docs/execCommand/#block-start-point
@@ -1994,9 +2612,11 @@ bool is_block_start_point(DOM::BoundaryPoint boundary_point)
         return true;
 
     // or node has a child with index offset − 1, and that child is either a visible block node or a visible br.
+    // AD-HOC: Test block-ness first, as in is_block_end_point().
     auto offset_minus_one_child = boundary_point.node->child_at_index(boundary_point.offset - 1);
-    return offset_minus_one_child && is_visible_node(*offset_minus_one_child)
-        && (is_block_node(*offset_minus_one_child) || is<HTML::HTMLBRElement>(*offset_minus_one_child));
+    return offset_minus_one_child
+        && (is_block_node(*offset_minus_one_child) || is<HTML::HTMLBRElement>(*offset_minus_one_child))
+        && is_visible_node(*offset_minus_one_child);
 }
 
 // https://w3c.github.io/editing/docs/execCommand/#collapsed-block-prop
@@ -2039,9 +2659,26 @@ bool is_collapsed_line_break(GC::Ref<DOM::Node> node)
 
     // that begins a line box which has nothing else in it, and therefore has zero height.
     // AD-HOC: We check this on the DOM level by seeing if the next node is neither a non-empty text node nor a <br>.
-    if (auto text_node = as_if<DOM::Text>(node->next_sibling()))
-        return text_node->text_content().value_or({}).is_empty();
-    return !is<HTML::HTMLBRElement>(node->next_sibling());
+    //         The line box can continue after the end of the inline ancestors of the br, so look at the nodes that
+    //         follow it in tree order within its block.
+    //         The line box ends at the end of an inline editing host.
+    auto block = block_node_of_node(node);
+    if (auto editing_host = node->editing_host(); editing_host && (!block || block->is_inclusive_ancestor_of(*editing_host)))
+        block = editing_host;
+    for (auto* following = node->next_in_pre_order(block.ptr()); following; following = following->next_in_pre_order(block.ptr())) {
+        if (auto text_node = as_if<DOM::Text>(*following)) {
+            if (is_whitespace_node(*text_node))
+                continue;
+            return false;
+        }
+        if (!is<DOM::Element>(*following))
+            continue;
+        if (!is_inline_node(*following))
+            return true;
+        if (editing_ignores_content(*following))
+            return false;
+    }
+    return true;
 }
 
 // https://w3c.github.io/editing/docs/execCommand/#collapsed-whitespace-node
@@ -2226,6 +2863,14 @@ Optional<Utf16FlyString const&> formattable_block_name_from_utf16(Utf16View loca
         return HTML::TagNames::p;
     if (local_name == "pre"sv)
         return HTML::TagNames::pre;
+
+    // NB: See the INTEROP note at is_formattable_block_name().
+    for (auto const* name : { &HTML::TagNames::article, &HTML::TagNames::aside, &HTML::TagNames::blockquote,
+             &HTML::TagNames::footer, &HTML::TagNames::header, &HTML::TagNames::hgroup, &HTML::TagNames::main,
+             &HTML::TagNames::nav, &HTML::TagNames::section }) {
+        if (local_name == name->view())
+            return *name;
+    }
     return {};
 }
 
@@ -2233,9 +2878,20 @@ Optional<Utf16FlyString const&> formattable_block_name_from_utf16(Utf16View loca
 bool is_formattable_block_name(Utf16FlyString const& local_name)
 {
     // A formattable block name is "address", "dd", "div", "dt", "h1", "h2", "h3", "h4", "h5", "h6", "p", or "pre".
-    return local_name.is_one_of(HTML::TagNames::address, HTML::TagNames::dd, HTML::TagNames::div, HTML::TagNames::dt,
-        HTML::TagNames::h1, HTML::TagNames::h2, HTML::TagNames::h3, HTML::TagNames::h4, HTML::TagNames::h5,
-        HTML::TagNames::h6, HTML::TagNames::p, HTML::TagNames::pre);
+    if (local_name.is_one_of(HTML::TagNames::address, HTML::TagNames::dd, HTML::TagNames::div, HTML::TagNames::dt,
+            HTML::TagNames::h1, HTML::TagNames::h2, HTML::TagNames::h3, HTML::TagNames::h4, HTML::TagNames::h5,
+            HTML::TagNames::h6, HTML::TagNames::p, HTML::TagNames::pre))
+        return true;
+
+    // INTEROP: Browsers also support the formatBlock command with these sectioning and grouping elements.
+    return is_additional_formattable_block_name(local_name);
+}
+
+bool is_additional_formattable_block_name(Utf16FlyString const& local_name)
+{
+    return local_name.is_one_of(HTML::TagNames::article, HTML::TagNames::aside, HTML::TagNames::blockquote,
+        HTML::TagNames::footer, HTML::TagNames::header, HTML::TagNames::hgroup, HTML::TagNames::main,
+        HTML::TagNames::nav, HTML::TagNames::section);
 }
 
 // https://w3c.github.io/editing/docs/execCommand/#formattable-node
@@ -2645,9 +3301,18 @@ bool is_visible_node(GC::Ref<DOM::Node> node)
 {
     // excluding any node with an inclusive ancestor Element whose "display" property has resolved
     // value "none".
+    // NB: Only Elements have a display of their own; on any other node, resolved_display() answers
+    //     with the nearest inclusive ancestor Element's display. So, walking the ancestor Elements
+    //     covers every node in between. The display of node itself also feeds the block-node check
+    //     below. So, it's resolved once here — rather than a second time there.
+    Optional<CSS::Display> node_display;
     bool has_display_none = false;
-    node->for_each_inclusive_ancestor([&has_display_none](GC::Ref<DOM::Node> ancestor) {
+    node->for_each_inclusive_ancestor([&](GC::Ref<DOM::Node> ancestor) {
+        if (!is<DOM::Element>(*ancestor))
+            return IterationDecision::Continue;
         auto display = resolved_display(ancestor);
+        if (ancestor.ptr() == node.ptr())
+            node_display = display;
         if (display.has_value() && display->is_none()) {
             has_display_none = true;
             return IterationDecision::Break;
@@ -2658,7 +3323,7 @@ bool is_visible_node(GC::Ref<DOM::Node> node)
         return false;
 
     // Something is visible if it is a node that either is a block node,
-    if (is_block_node(node))
+    if (is<DOM::Element>(*node) ? is_block_display(node_display) : is_block_node(node))
         return true;
 
     // or a Text node that is not a collapsed whitespace node,
@@ -2738,13 +3403,14 @@ void justify_the_selection(DOM::Document& document, JustifyAlignment alignment)
 
     // 2. Let element list be a list of all editable Elements contained in new range that either has an attribute in the
     //    HTML namespace whose local name is "align", or has a style attribute that sets "text-align", or is a center.
-    Vector<GC::Ref<DOM::Element>> element_list;
+    GC::RootVector<GC::Ref<DOM::Element>> element_list;
     new_range->for_each_contained([&element_list](GC::Ref<DOM::Node> node) {
         if (!node->is_editable() || !is<DOM::Element>(*node))
             return IterationDecision::Continue;
 
+        // AD-HOC: The align attribute of HTML elements is not in the HTML namespace, but in no namespace.
         auto& element = static_cast<DOM::Element&>(*node);
-        if (element.has_attribute_ns(Namespace::HTML, HTML::AttributeNames::align)
+        if (element.has_attribute(HTML::AttributeNames::align)
             || property_in_style_attribute(element, CSS::PropertyID::TextAlign)
             || element.local_name() == HTML::TagNames::center)
             element_list.append(element);
@@ -2755,8 +3421,9 @@ void justify_the_selection(DOM::Document& document, JustifyAlignment alignment)
     // 3. For each element in element list:
     for (auto element : element_list) {
         // 1. If element has an attribute in the HTML namespace whose local name is "align", remove that attribute.
-        if (element->has_attribute_ns(Namespace::HTML, HTML::AttributeNames::align))
-            remove_attribute_ns(*element, Namespace::HTML, HTML::AttributeNames::align);
+        // AD-HOC: See the note at step 2.
+        if (element->has_attribute(HTML::AttributeNames::align))
+            remove_attribute(*element, HTML::AttributeNames::align);
 
         // 2. Unset the CSS property "text-align" on element, if it's set by a style attribute.
         auto inline_style = element->style();
@@ -2777,7 +3444,7 @@ void justify_the_selection(DOM::Document& document, JustifyAlignment alignment)
     new_range = block_extend_a_range(*active_range(document));
 
     // 5. Let node list be a list of nodes, initially empty.
-    Vector<GC::Ref<DOM::Node>> node_list;
+    GC::RootVector<GC::Ref<DOM::Node>> node_list;
 
     // 6. For each node node contained in new range, append node to node list if the last member of node list (if any)
     //    is not an ancestor of node; node is editable; node is an allowed child of "div"; and node's alignment value is
@@ -2794,7 +3461,7 @@ void justify_the_selection(DOM::Document& document, JustifyAlignment alignment)
     // 7. While node list is not empty:
     while (!node_list.is_empty()) {
         // 1. Let sublist be a list of nodes, initially empty.
-        Vector<GC::Ref<DOM::Node>> sublist;
+        GC::RootVector<GC::Ref<DOM::Node>> sublist;
 
         // 2. Remove the first member of node list and append it to sublist.
         sublist.append(node_list.take_first());
@@ -2871,7 +3538,7 @@ DOM::BoundaryPoint last_equivalent_point(DOM::BoundaryPoint boundary_point)
 }
 
 // https://w3c.github.io/editing/docs/execCommand/#legacy-font-size-for
-Utf16String legacy_font_size(int pixel_size)
+Utf16String legacy_font_size(int pixel_size, CSSPixels medium_font_size)
 {
     // 1. Let returned size be 1.
     int returned_size = 1;
@@ -2880,11 +3547,11 @@ Utf16String legacy_font_size(int pixel_size)
     while (returned_size < 7) {
         // 1. Let lower bound be the resolved value of "font-size" in pixels of a font element whose size attribute is
         //    set to returned size.
-        auto lower_bound = font_size_to_pixel_size(Utf16String::number(returned_size)).to_float();
+        auto lower_bound = font_size_to_pixel_size(Utf16String::number(returned_size), medium_font_size).to_float();
 
         // 2. Let upper bound be the resolved value of "font-size" in pixels of a font element whose size attribute is
         //    set to one plus returned size.
-        auto upper_bound = font_size_to_pixel_size(Utf16String::number(returned_size + 1)).to_float();
+        auto upper_bound = font_size_to_pixel_size(Utf16String::number(returned_size + 1), medium_font_size).to_float();
 
         // 3. Let average be the average of upper bound and lower bound.
         auto average = (lower_bound + upper_bound) / 2;
@@ -2965,14 +3632,14 @@ void move_node_preserving_ranges(GC::Ref<DOM::Node> node, GC::Ref<DOM::Node> new
 
             // 4. If a boundary point's node is old parent and its offset is old index or old index + 1, set its node
             //    to new parent and preserve its position relative to the moved node.
-            if (boundary.node == old_parent && (boundary.offset == old_index || boundary.offset == old_index + 1)) {
+            if (boundary.node.ptr() == old_parent && (boundary.offset == old_index || boundary.offset == old_index + 1)) {
                 boundary.node = new_parent;
                 boundary.offset = new_index + (boundary.offset - old_index);
             }
 
             // 5. If a boundary point's node is old parent and its offset is greater than old index + 1, subtract one
             //    from its offset.
-            if (boundary.node == old_parent && boundary.offset > old_index + 1)
+            if (boundary.node.ptr() == old_parent && boundary.offset > old_index + 1)
                 --boundary.offset;
         };
         adjust_boundary(start);
@@ -3007,8 +3674,11 @@ Optional<DOM::BoundaryPoint> next_equivalent_point(DOM::BoundaryPoint boundary_p
 
     // 5. If node has a child with index offset, and that child's length is not zero, and that child is an inline node,
     //    return (that child, 0).
+    // INTEROP: Positions in a select element, whose content is not editable, are not equivalent to positions outside
+    //          of it.
     auto child_at_offset = node->child_at_index(boundary_point.offset);
-    if (child_at_offset && child_at_offset->length() != 0 && is_inline_node(*child_at_offset))
+    if (child_at_offset && child_at_offset->length() != 0 && is_inline_node(*child_at_offset)
+        && !is<HTML::HTMLSelectElement>(*child_at_offset))
         return DOM::BoundaryPoint { *child_at_offset, 0 };
 
     // 7. Return null.
@@ -3043,7 +3713,7 @@ void normalize_sublists_in_node(GC::Ref<DOM::Node> item)
 
             // 2. Insert child into the parent of item immediately following item, preserving
             //    ranges.
-            move_node_preserving_ranges(child, *item->parent(), item->index());
+            move_node_preserving_ranges(child, *item->parent(), item->index() + 1);
         }
 
         // 3. Otherwise:
@@ -3102,7 +3772,7 @@ void outdent(GC::Ref<DOM::Node> node)
     GC::Ptr<DOM::Node> current_ancestor = node->parent();
 
     // 5. Let ancestor list be a list of nodes, initially empty.
-    Vector<GC::Ref<DOM::Node>> ancestor_list;
+    GC::RootVector<GC::Ref<DOM::Node>> ancestor_list;
 
     // 6. While current ancestor is an editable Element that is neither a simple indentation element nor an ol nor a ul,
     //    append current ancestor to ancestor list and then set current ancestor to its parent.
@@ -3145,7 +3815,7 @@ void outdent(GC::Ref<DOM::Node> node)
         remove_attribute(node_element, HTML::AttributeNames::type);
 
         // 2. Let children be the children of node.
-        Vector<GC::Ref<DOM::Node>> children;
+        GC::RootVector<GC::Ref<DOM::Node>> children;
         for (auto* child = node->first_child(); child; child = child->next_sibling())
             children.append(*child);
 
@@ -3209,10 +3879,12 @@ void outdent(GC::Ref<DOM::Node> node)
 
         // 5. Let preceding siblings be the precedings siblings of target, and let following siblings be the followings
         //    siblings of target.
-        Vector<GC::Ref<DOM::Node>> preceding_siblings;
-        for (auto* sibling = target->previous_sibling(); sibling; sibling = sibling->previous_sibling())
+        // NB: Both lists are in tree order, like in the spec's reference implementation. Indenting a list relies on
+        //     this, since it looks for a new parent next to the first and last members of the list.
+        GC::RootVector<GC::Ref<DOM::Node>> preceding_siblings;
+        for (auto* sibling = current_ancestor->first_child(); sibling != target.ptr(); sibling = sibling->next_sibling())
             preceding_siblings.append(*sibling);
-        Vector<GC::Ref<DOM::Node>> following_siblings;
+        GC::RootVector<GC::Ref<DOM::Node>> following_siblings;
         for (auto* sibling = target->next_sibling(); sibling; sibling = sibling->next_sibling())
             following_siblings.append(*sibling);
 
@@ -3274,8 +3946,11 @@ Optional<DOM::BoundaryPoint> previous_equivalent_point(DOM::BoundaryPoint bounda
 
     // 3. If node has a child with index offset − 1, and that child's length is not zero, and that child is an inline
     //    node, return (that child, that child's length).
+    // INTEROP: Positions in a select element, whose content is not editable, are not equivalent to positions outside
+    //          of it.
     auto child_at_offset = node->child_at_index(boundary_point.offset - 1);
-    if (child_at_offset && child_at_offset->length() != 0 && is_inline_node(*child_at_offset))
+    if (child_at_offset && child_at_offset->length() != 0 && is_inline_node(*child_at_offset)
+        && !is<HTML::HTMLSelectElement>(*child_at_offset))
         return DOM::BoundaryPoint { *child_at_offset, static_cast<WebIDL::UnsignedLong>(child_at_offset->length()) };
 
     // 4. Return null.
@@ -3292,20 +3967,20 @@ void push_down_values(Utf16FlyString const& command, GC::Ref<DOM::Node> node, Op
         return;
 
     // 3. If the effective command value of command is loosely equivalent to new value on node, abort this algorithm.
-    if (values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(node, command)), new_value))
+    if (values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(node, command)), new_value, *node))
         return;
 
     // 4. Let current ancestor be node's parent.
     auto current_ancestor = GC::Ptr { node->parent() };
 
     // 5. Let ancestor list be a list of nodes, initially empty.
-    Vector<GC::Ref<DOM::Node>> ancestor_list;
+    GC::RootVector<GC::Ref<DOM::Node>> ancestor_list;
 
     // 6. While current ancestor is an editable Element and the effective command value of command is not loosely
     //    equivalent to new value on it, append current ancestor to ancestor list, then set current ancestor to its
     //    parent.
     while (is<DOM::Element>(current_ancestor.ptr()) && current_ancestor->is_editable()
-        && !values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(current_ancestor, command)), new_value)) {
+        && !values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(current_ancestor, command)), new_value, *current_ancestor)) {
         ancestor_list.append(*current_ancestor);
         current_ancestor = current_ancestor->parent();
     }
@@ -3323,8 +3998,17 @@ void push_down_values(Utf16FlyString const& command, GC::Ref<DOM::Node> node, Op
 
     // 10. If the effective command value of command is not loosely equivalent to new value on the parent of the last
     //     member of ancestor list, and new value is not null, abort this algorithm.
-    if (new_value.has_value() && ancestor_list.last()->parent()
-        && !values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(ancestor_list.last()->parent(), command)), new_value))
+    // INTEROP: Replace simple inline font size wrappers even when no ancestor already has the requested size.
+    //          Keep container styles intact.
+    auto can_replace_inline_font_size = command == CommandNames::fontSize
+        && all_of(ancestor_list, [](auto const& ancestor) {
+               if (!is_simple_modifiable_element(ancestor))
+                   return false;
+               auto display = resolved_display(ancestor);
+               return display.has_value() && display->is_inline_outside() && display->is_flow_inside();
+           });
+    if (!can_replace_inline_font_size && new_value.has_value() && ancestor_list.last()->parent()
+        && !values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(ancestor_list.last()->parent(), command)), new_value, *ancestor_list.last()->parent()))
         return;
 
     // 11. While ancestor list is not empty:
@@ -3385,11 +4069,9 @@ Vector<RecordedOverride> record_current_overrides(DOM::Document const& document)
 
     // 3. For each command in the list "bold", "italic", "strikethrough", "subscript", "superscript", "underline", in
     //    order: if there is a state override for command, add (command, command's state override) to overrides.
-    for (auto const& command : { CommandNames::bold, CommandNames::italic, CommandNames::strikethrough,
-             CommandNames::subscript, CommandNames::superscript, CommandNames::underline }) {
-        if (auto override = document.command_state_override(command); override.has_value())
-            overrides.empend(command, override.release_value());
-    }
+    // INTEROP: Preserve the order in which inline styles were enabled so reconstructed typing style has the same nesting.
+    for (auto const& entry : document.command_state_overrides())
+        overrides.empend(entry.key, entry.value);
 
     // 4. For each command in the list "fontName", "fontSize", "foreColor", "hiliteColor", in order: if there is a value
     //    override for command, add (command, command's value override) to overrides.
@@ -3446,35 +4128,34 @@ Vector<RecordedOverride> record_current_states_and_values(DOM::Document const& d
 }
 
 // https://w3c.github.io/editing/docs/execCommand/#record-the-values
-GC::ConservativeVector<RecordedNodeValue> record_the_values_of_nodes(Vector<GC::Ref<DOM::Node>> const& node_list)
+GC::RootVector<RecordedNodeValue> record_the_values_of_nodes(Vector<GC::Ref<DOM::Node>> const& node_list)
 {
     // 1. Let values be a list of (node, command, specified command value) triples, initially empty.
-    GC::ConservativeVector<RecordedNodeValue> values;
+    GC::RootVector<RecordedNodeValue> values;
 
     // 2. For each node in node list, for each command in the list "subscript", "bold", "fontName",
     //    "fontSize", "foreColor", "hiliteColor", "italic", "strikethrough", and "underline" in that
     //    order:
-    // AD-HOC: We include "preserveWhitespace" as well.
     Array const commands = { CommandNames::subscript, CommandNames::bold, CommandNames::fontName,
         CommandNames::fontSize, CommandNames::foreColor, CommandNames::hiliteColor, CommandNames::italic,
-        CommandNames::strikethrough, CommandNames::underline, CommandNames::preserveWhitespace };
+        CommandNames::strikethrough, CommandNames::underline };
     for (auto node : node_list) {
         for (auto command : commands) {
             // 1. Let ancestor equal node.
-            auto ancestor = node;
+            GC::Ptr<DOM::Node> ancestor = node;
 
             // 2. If ancestor is not an Element, set it to its parent.
             if (!is<DOM::Element>(*ancestor))
-                ancestor = *ancestor->parent();
+                ancestor = ancestor->parent();
 
             // 3. While ancestor is an Element and its specified command value for command is null, set
             //    it to its parent.
-            while (is<DOM::Element>(*ancestor) && !specified_command_value(static_cast<DOM::Element&>(*ancestor), command).has_value())
-                ancestor = *ancestor->parent();
+            while (is<DOM::Element>(ancestor.ptr()) && !specified_command_value(static_cast<DOM::Element&>(*ancestor), command).has_value())
+                ancestor = ancestor->parent();
 
             // 4. If ancestor is an Element, add (node, command, ancestor's specified command value for
             //    command) to values. Otherwise add (node, command, null) to values.
-            if (is<DOM::Element>(*ancestor))
+            if (is<DOM::Element>(ancestor.ptr()))
                 values.empend(*node, command, specified_command_value(static_cast<DOM::Element&>(*ancestor), command));
             else
                 values.empend(*node, command, OptionalNone {});
@@ -3532,7 +4213,7 @@ void remove_extraneous_line_breaks_before_node(GC::Ref<DOM::Node> node)
     //    parent, set ref to the node before it in tree order.
     while (is_invisible_node(*ref)
         && !is_extraneous_line_break(*ref)
-        && ref != node->parent()) {
+        && ref.ptr() != node->parent()) {
         ref = ref->previous_in_pre_order();
     }
 
@@ -3541,21 +4222,12 @@ void remove_extraneous_line_breaks_before_node(GC::Ref<DOM::Node> node)
         remove_node(*ref);
 }
 
-// https://w3c.github.io/editing/docs/execCommand/#remove-extraneous-line-breaks-from
-void remove_extraneous_line_breaks_from_a_node(GC::Ref<DOM::Node> node)
-{
-    // To remove extraneous line breaks from a node, first remove extraneous line breaks before it,
-    // then remove extraneous line breaks at the end of it.
-    remove_extraneous_line_breaks_before_node(node);
-    remove_extraneous_line_breaks_at_the_end_of_node(node);
-}
-
 // https://w3c.github.io/editing/docs/execCommand/#preserving-its-descendants
 void remove_node_preserving_its_descendants(GC::Ref<DOM::Node> node)
 {
     // To remove a node node while preserving its descendants, split the parent of node's children if it has any.
     if (node->has_children()) {
-        Vector<GC::Ref<DOM::Node>> children;
+        GC::RootVector<GC::Ref<DOM::Node>> children;
         children.ensure_capacity(node->child_count());
         for (auto* child = node->first_child(); child; child = child->next_sibling())
             children.append(*child);
@@ -3588,7 +4260,7 @@ void reorder_modifiable_descendants(GC::Ref<DOM::Node> node, Utf16FlyString cons
     if (candidate == node
         || !is_simple_modifiable_element(*candidate)
         || !values_are_equivalent(command, optional_utf16_view(specified_command_value(static_cast<DOM::Element&>(*candidate), command)), new_value)
-        || !values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(candidate, command)), new_value))
+        || !values_are_loosely_equivalent(command, optional_utf16_view(effective_command_value(candidate, command)), new_value, *candidate))
         return;
 
     // 4. While candidate has children, insert the first child of candidate into candidate's parent immediately before
@@ -3614,8 +4286,20 @@ void restore_states_and_values(DOM::Document& document, Vector<RecordedOverride>
 
     // 2. If node is not null,
     if (node) {
+        // INTEROP: Applying a state wraps the previously styled content. Reconstruct the innermost state first so
+        //          earlier enabled styles remain outside later ones, while font values keep their existing order.
+        Vector<RecordedOverride, 6> state_overrides;
+        for (auto const& override : overrides) {
+            if (override.value.has<bool>())
+                state_overrides.append(override);
+        }
+        auto remaining_state_overrides = state_overrides.size();
+
         // then for each (command, override) pair in overrides, in order:
         for (auto override : overrides) {
+            if (override.value.has<bool>())
+                override = state_overrides[--remaining_state_overrides];
+
             // 1. If override is a boolean, and queryCommandState(command) returns something different from override,
             //    take the action for command, with value equal to the empty string.
             if (override.value.has<bool>() && MUST(document.query_command_state(override.command)) != override.value.get<bool>()) {
@@ -3652,11 +4336,12 @@ void restore_states_and_values(DOM::Document& document, Vector<RecordedOverride>
                         && !values_are_loosely_equivalent(
                             CommandNames::fontSize,
                             optional_utf16_view(effective_command_value(node, CommandNames::fontSize)),
-                            override.value.get<Utf16String>().utf16_view())))) {
+                            override.value.get<Utf16String>().utf16_view(), *node)))) {
                 // 1. Convert override to an integer number of pixels, and set override to the legacy font size for the
                 //    result.
-                auto override_pixel_size = font_size_to_pixel_size(override.value.get<Utf16String>());
-                override.value = legacy_font_size(override_pixel_size.to_int());
+                auto medium_font_size = medium_font_size_at(*node);
+                auto override_pixel_size = font_size_to_pixel_size(override.value.get<Utf16String>(), medium_font_size);
+                override.value = legacy_font_size(override_pixel_size.to_int(), medium_font_size);
 
                 // 2. Take the action for "fontSize", with value equal to override.
                 take_the_action_for_command(document, CommandNames::fontSize, override.value.get<Utf16String>());
@@ -3732,7 +4417,7 @@ SelectionsListState selections_list_state(DOM::Document const& document)
     auto new_range = block_extend_a_range(*range);
 
     // 3. Let node list be a list of nodes, initially empty.
-    Vector<GC::Ref<DOM::Node>> node_list;
+    GC::RootVector<GC::Ref<DOM::Node>> node_list;
 
     // 4. For each node contained in new range, append node to node list if the last member of node list (if any) is not
     //    an ancestor of node; node is editable; node is not an indentation element; and node is either an ol or ul, or
@@ -3897,7 +4582,7 @@ void set_the_selections_value(DOM::Document& document, Utf16FlyString const& com
         MUST(split_text(static_cast<DOM::Text&>(*end.node), end.offset));
 
     // 5. Let element list be all editable Elements effectively contained in the active range.
-    Vector<GC::Ref<DOM::Element>> element_list;
+    GC::RootVector<GC::Ref<DOM::Element>> element_list;
     for_each_node_effectively_contained_in_range(active_range(document), [&](GC::Ref<DOM::Node> descendant) {
         if (descendant->is_editable() && is<DOM::Element>(*descendant))
             element_list.append(static_cast<DOM::Element&>(*descendant));
@@ -3909,7 +4594,7 @@ void set_the_selections_value(DOM::Document& document, Utf16FlyString const& com
         clear_the_value(command, element);
 
     // 7. Let node list be all editable nodes effectively contained in the active range.
-    Vector<GC::Ref<DOM::Node>> node_list;
+    GC::RootVector<GC::Ref<DOM::Node>> node_list;
     for_each_node_effectively_contained_in_range(active_range(document), [&](GC::Ref<DOM::Node> descendant) {
         if (descendant->is_editable())
             node_list.append(descendant);
@@ -3920,6 +4605,12 @@ void set_the_selections_value(DOM::Document& document, Utf16FlyString const& com
     for (auto node : node_list) {
         // 1. Push down values on node.
         push_down_values(command, node, new_value);
+
+        // INTEROP: Browsers do not change the font size of a br that is the only child of a block, which is the line
+        //          break of an empty line.
+        if (command == CommandNames::fontSize && is<HTML::HTMLBRElement>(*node) && node->parent()
+            && node->parent()->child_count() == 1 && is_block_node(*node->parent()))
+            continue;
 
         // 2. If node is an allowed child of "span", force the value of node.
         if (is_allowed_child_of_node(node, HTML::TagNames::span))
@@ -3939,8 +4630,7 @@ GC::Ref<DOM::Element> set_the_tag_name(GC::Ref<DOM::Element> element, Utf16FlySt
         return element;
 
     // 3. Let replacement element be the result of calling createElement(new name) on the ownerDocument of element.
-    auto replacement_name = Utf16String::from_utf16(new_name.view());
-    auto replacement_element = MUST(element->owner_document()->create_element(replacement_name, DOM::Document::ElementCreationOptions {}));
+    auto replacement_element = MUST(element->owner_document()->create_element(new_name, DOM::Document::ElementCreationOptions {}));
 
     // 4. Insert replacement element into element's parent immediately before element.
     insert_node_before(replacement_element, *element->parent(), element);
@@ -3999,8 +4689,10 @@ Optional<Utf16String> specified_command_value(GC::Ref<DOM::Element> element, Utf
 
     // 4. If command is "strikethrough", and element has a style attribute set, and that attribute sets
     //    "text-decoration":
+    // AD-HOC: The style attribute stores expanded longhands, and a reconstructed `text-decoration` shorthand is not
+    //         a value list, so read the `text-decoration-line` longhand the attribute sets.
     if (command == CommandNames::strikethrough) {
-        auto text_decoration_style = property_in_style_attribute(element, CSS::PropertyID::TextDecoration);
+        auto text_decoration_style = property_in_style_attribute(element, CSS::PropertyID::TextDecorationLine);
         if (text_decoration_style) {
             // 1. If element's style attribute sets "text-decoration" to a value containing "line-through", return
             //    "line-through".
@@ -4017,8 +4709,9 @@ Optional<Utf16String> specified_command_value(GC::Ref<DOM::Element> element, Utf
         return "line-through"_utf16;
 
     // 6. If command is "underline", and element has a style attribute set, and that attribute sets "text-decoration":
+    // AD-HOC: Read the `text-decoration-line` longhand, as above.
     if (command == CommandNames::underline) {
-        auto text_decoration_style = property_in_style_attribute(element, CSS::PropertyID::TextDecoration);
+        auto text_decoration_style = property_in_style_attribute(element, CSS::PropertyID::TextDecorationLine);
         if (text_decoration_style) {
             // 1. If element's style attribute sets "text-decoration" to a value containing "underline", return "underline".
             if (value_contains_keyword(*text_decoration_style, CSS::Keyword::Underline))
@@ -4053,11 +4746,10 @@ Optional<Utf16String> specified_command_value(GC::Ref<DOM::Element> element, Utf
     //     property, return the value that the hint sets property to. (For a size of 7, this will be the non-CSS value
     //     "xxx-large".)
     if (is<HTML::HTMLFontElement>(*element)) {
-        auto const& font_element = static_cast<HTML::HTMLFontElement&>(*element);
-        Vector<CSS::StyleProperty> presentational_hint_properties;
-        font_element.apply_presentational_hints(presentational_hint_properties);
-        if (auto hint = presentational_hint_properties.first_matching([&](auto& it) { return it.property_id == property.value(); }); hint.has_value())
-            return hint->value->to_utf16_string(CSS::SerializationMode::Normal);
+        Vector<CSS::PresentationalHint> presentational_hints;
+        element->append_presentational_hints(presentational_hints);
+        if (auto hint = presentational_hints.first_matching([&](auto& it) { return it.property_id == property.value(); }); hint.has_value())
+            return CSS::StyleValue::adopt_rust_style_value_data(CSS::StyleValueFFI::rust_style_value_retain(hint->value.data()))->to_utf16_string(CSS::SerializationMode::Normal);
     }
 
     // 12. If element is in the following list, and property is equal to the CSS property name listed for it, return the
@@ -4164,9 +4856,10 @@ void split_the_parent_of_nodes(Vector<GC::Ref<DOM::Node>> const& node_list)
     // 10. If the last member of node list is an inline node other than a br, and the first child of original parent is
     //     a br, and original parent is not an inline node, remove the first child of original parent from original
     //     parent.
-    if (is_inline_node(last_node) && !is<HTML::HTMLBRElement>(*last_node) && is<HTML::HTMLBRElement>(*first_child)
+    if (auto* original_parent_first_child = original_parent->first_child(); original_parent_first_child
+        && is_inline_node(last_node) && !is<HTML::HTMLBRElement>(*last_node) && is<HTML::HTMLBRElement>(*original_parent_first_child)
         && !is_inline_node(original_parent)) {
-        remove_node(*first_child);
+        remove_node(*original_parent_first_child);
     }
 
     // 11. If original parent has no children:
@@ -4264,7 +4957,7 @@ void toggle_lists(DOM::Document& document, Utf16FlyString const& tag_name)
     auto other_tag_name = tag_name == HTML::TagNames::ul ? HTML::TagNames::ol : HTML::TagNames::ul;
 
     // 3. Let items be a list of all lis that are inclusive ancestors of the active range's start and/or end node.
-    Vector<GC::Ref<DOM::Node>> items;
+    GC::RootVector<GC::Ref<DOM::Node>> items;
     auto add_li_ancestors = [&items](GC::Ref<DOM::Node> node) {
         node->for_each_inclusive_ancestor([&items](GC::Ref<DOM::Node> ancestor) {
             if (is<HTML::HTMLLIElement>(*ancestor) && !items.contains_slow(ancestor))
@@ -4286,7 +4979,7 @@ void toggle_lists(DOM::Document& document, Utf16FlyString const& tag_name)
     // 6. If mode is "enable", then let lists to convert consist of every editable HTML element with local name other
     //    tag name that is contained in new range, and for every list in lists to convert:
     if (mode == ToggleListMode::Enable) {
-        Vector<GC::Ref<DOM::Node>> lists_to_convert;
+        GC::RootVector<GC::Ref<DOM::Node>> lists_to_convert;
         new_range->for_each_contained([&](GC::Ref<DOM::Node> node) {
             if (node->is_editable() && is<HTML::HTMLElement>(*node)
                 && static_cast<DOM::Element&>(*node).local_name() == other_tag_name)
@@ -4300,7 +4993,7 @@ void toggle_lists(DOM::Document& document, Utf16FlyString const& tag_name)
                 || (is<HTML::HTMLElement>(list->next_sibling()) && list->next_sibling()->is_editable()
                     && static_cast<DOM::Element&>(*list->next_sibling()).local_name() == tag_name)) {
                 // 1. Let children be list's children.
-                Vector<GC::Ref<DOM::Node>> children;
+                GC::RootVector<GC::Ref<DOM::Node>> children;
                 list->for_each_child([&children](GC::Ref<DOM::Node> child) {
                     children.append(child);
                     return IterationDecision::Continue;
@@ -4334,7 +5027,7 @@ void toggle_lists(DOM::Document& document, Utf16FlyString const& tag_name)
     }
 
     // 7. Let node list be a list of nodes, initially empty.
-    Vector<GC::Ref<DOM::Node>> node_list;
+    GC::RootVector<GC::Ref<DOM::Node>> node_list;
 
     // 8. For each node node contained in new range, if node is editable; the last member of node list (if any) is not
     //    an ancestor of node; node is not an indentation element; and either node is an ol or ul, or its parent is an
@@ -4362,7 +5055,7 @@ void toggle_lists(DOM::Document& document, Utf16FlyString const& tag_name)
     if (mode == ToggleListMode::Disable) {
         while (!node_list.is_empty()) {
             // 1. Let sublist be an empty list of nodes.
-            Vector<GC::Ref<DOM::Node>> sublist;
+            GC::RootVector<GC::Ref<DOM::Node>> sublist;
 
             // 2. Remove the first member from node list and append it to sublist.
             sublist.append(node_list.take_first());
@@ -4400,7 +5093,7 @@ void toggle_lists(DOM::Document& document, Utf16FlyString const& tag_name)
     else {
         while (!node_list.is_empty()) {
             // 1. Let sublist be an empty list of nodes.
-            Vector<GC::Ref<DOM::Node>> sublist;
+            GC::RootVector<GC::Ref<DOM::Node>> sublist;
 
             // 2. While either sublist is empty, or node list is not empty and its first member is the nextSibling of
             //    sublist's last member:
@@ -4426,7 +5119,7 @@ void toggle_lists(DOM::Document& document, Utf16FlyString const& tag_name)
                 // 3. Otherwise:
                 else {
                     // 1. Let nodes to wrap be a list of nodes, initially empty.
-                    Vector<GC::Ref<DOM::Node>> nodes_to_wrap;
+                    GC::RootVector<GC::Ref<DOM::Node>> nodes_to_wrap;
 
                     // 2. While nodes to wrap is empty, or node list is not empty and its first member is the
                     //    nextSibling of nodes to wrap's last member and the first member of node list is an inline node
@@ -4569,7 +5262,7 @@ bool values_are_equivalent(Utf16FlyString const& command, Optional<Utf16View> a,
 }
 
 // https://w3c.github.io/editing/docs/execCommand/#loosely-equivalent-values
-bool values_are_loosely_equivalent(Utf16FlyString const& command, Optional<Utf16View> a, Optional<Utf16View> b)
+bool values_are_loosely_equivalent(Utf16FlyString const& command, Optional<Utf16View> a, Optional<Utf16View> b, GC::Ref<DOM::Node> context)
 {
     // Two quantities are loosely equivalent values for a command if either they are equivalent values for the command,
     if (values_are_equivalent(command, a, b))
@@ -4588,8 +5281,29 @@ bool values_are_loosely_equivalent(Utf16FlyString const& command, Optional<Utf16
                            .value_or_lazy_evaluated_optional([&] { return size_quantities.first_index_of(a.value()); });
         auto b_index = named_quantities.first_index_of(b.value())
                            .value_or_lazy_evaluated_optional([&] { return size_quantities.first_index_of(b.value()); });
+        if (a_index.has_value() && a_index == b_index)
+            return true;
 
-        return a_index.has_value() && a_index == b_index;
+        // NB: Compare the resolved value of "font-size" with the font sizes of font elements with each size attribute.
+        // NB: The font elements are taken to sit where context does, so they share its font family.
+        auto medium_font_size = medium_font_size_at(context);
+        auto resolved_value_index = [&](Utf16View quantity) -> Optional<size_t> {
+            if (!quantity.ends_with(u"px"sv))
+                return {};
+            auto pixel_size = font_size_to_pixel_size(quantity, medium_font_size).to_float();
+            for (size_t index = 0; index < 7; ++index) {
+                if (fabsf(font_size_to_pixel_size(Utf16String::number(index + 1), medium_font_size).to_float() - pixel_size) < 0.05f)
+                    return index;
+            }
+            return {};
+        };
+        auto a_named_index = named_quantities.first_index_of(a.value());
+        auto b_named_index = named_quantities.first_index_of(b.value());
+        if (a_named_index.has_value() && a_named_index == resolved_value_index(b.value()))
+            return true;
+        if (b_named_index.has_value() && b_named_index == resolved_value_index(a.value()))
+            return true;
+        return false;
     }
 
     return false;
@@ -4597,9 +5311,10 @@ bool values_are_loosely_equivalent(Utf16FlyString const& command, Optional<Utf16
 
 // https://w3c.github.io/editing/docs/execCommand/#wrap
 GC::Ptr<DOM::Node> wrap(
-    Vector<GC::Ref<DOM::Node>> node_list,
+    GC::RootVector<GC::Ref<DOM::Node>> node_list,
     Function<bool(GC::Ref<DOM::Node>)> sibling_criteria,
-    Function<GC::Ptr<DOM::Node>()> new_parent_instructions)
+    Function<GC::Ptr<DOM::Node>()> new_parent_instructions,
+    PreservePrecedingLineBreak preserve_preceding_line_break)
 {
     VERIFY(!node_list.is_empty());
 
@@ -4776,7 +5491,10 @@ GC::Ptr<DOM::Node> wrap(
     }
 
     // 16. Remove extraneous line breaks from new parent.
-    remove_extraneous_line_breaks_from_a_node(*new_parent);
+    // INTEROP: Inserting a paragraph keeps the line break before its newly wrapped content.
+    if (preserve_preceding_line_break == PreservePrecedingLineBreak::No)
+        remove_extraneous_line_breaks_before_node(*new_parent);
+    remove_extraneous_line_breaks_at_the_end_of_node(*new_parent);
 
     // 17. Return new parent.
     return new_parent;
@@ -4795,7 +5513,19 @@ GC::Ptr<DOM::Node> first_formattable_node_effectively_contained(GC::Ptr<DOM::Ran
     return node;
 }
 
-CSSPixels font_size_to_pixel_size(Utf16View const& font_size)
+// The size of medium at node, which absolute-size keywords and legacy font sizes scale: 13px where node's font-family is
+// just monospace, as it is for every font size there, and the default font size otherwise.
+CSSPixels medium_font_size_at(GC::Ref<DOM::Node> node)
+{
+    if (auto font_family = resolved_value(node, CSS::PropertyID::FontFamily); font_family && font_family->is_value_list()) {
+        auto const& values = font_family->as_value_list().values();
+        if (values.size() == 1 && values[0]->is_keyword() && values[0]->to_keyword() == CSS::Keyword::Monospace)
+            return 13;
+    }
+    return CSS::StyleComputer::default_user_font_size();
+}
+
+CSSPixels font_size_to_pixel_size(Utf16View const& font_size, CSSPixels medium_font_size)
 {
     // If the font size ends in 'px', interpret the preceding as a number and return it.
     if (font_size.ends_with(u"px"sv)) {
@@ -4808,23 +5538,24 @@ CSSPixels font_size_to_pixel_size(Utf16View const& font_size)
     auto keyword = CSS::keyword_from_string(font_size);
 
     // If that failed, try to interpret it as a legacy font size (e.g. 1 through 7)
-    if (!keyword.has_value())
-        keyword = HTML::HTMLFontElement::parse_legacy_font_size(font_size);
+    if (!keyword.has_value()) {
+        u16 legacy_font_size = 0;
+        CSS::ComputedValuesFFI::FfiUtf16View view {
+            .latin1 = font_size.has_latin1_storage() ? font_size.latin1_span().data() : nullptr,
+            .utf16 = font_size.has_latin1_storage() ? nullptr : reinterpret_cast<u16 const*>(font_size.utf16_span().data()),
+            .length = font_size.length_in_code_units(),
+        };
+        if (CSS::ComputedValuesFFI::rust_parse_legacy_font_size(view, &legacy_font_size))
+            keyword = static_cast<CSS::Keyword>(legacy_font_size);
+    }
 
     // If that also failed, give up
-    auto pixel_size = CSS::StyleComputer::default_user_font_size();
+    auto pixel_size = medium_font_size;
     if (!keyword.has_value())
         return pixel_size;
 
-    // Convert the keyword to an absolute-size
-    auto absolute_size = CSS::keyword_to_absolute_size(keyword.value());
-
-    // If that failed - give up
-    if (!absolute_size.has_value())
-        return pixel_size;
-
-    // Return scaled pixel size
-    return CSS::StyleComputer::absolute_size_mapping(absolute_size.value(), pixel_size);
+    // Return scaled pixel size, or give up if the keyword is not an absolute-size
+    return CSSPixels::from_raw(CSS::ComputedValuesFFI::rust_absolute_size_font_mapping(to_underlying(keyword.value()), pixel_size.raw_value()));
 }
 
 void for_each_node_effectively_contained_in_range(GC::Ptr<DOM::Range> range, Function<TraversalDecision(GC::Ref<DOM::Node>)> callback)
@@ -4930,9 +5661,15 @@ RefPtr<CSS::StyleValue const> resolved_value(GC::Ref<DOM::Node> node, CSS::Prope
         element = element->parent();
     if (!element)
         return {};
+    DOM::AbstractElement abstract_element { static_cast<DOM::Element&>(*element) };
+
+    // OPTIMIZATION: For properties whose resolved value is the plain computed value, read it straight off the element's
+    // computed style — instead of materializing a whole resolved-style declaration just to extract a single property.
+    if (auto fast_value = CSS::CSSStyleProperties::resolved_value_read_from_computed_style(abstract_element, property_id); fast_value.has_value())
+        return fast_value.release_value();
 
     // Retrieve resolved style value
-    auto resolved_css_style_declaration = CSS::CSSStyleProperties::create_resolved_style(DOM::AbstractElement { static_cast<DOM::Element&>(*element) });
+    auto resolved_css_style_declaration = CSS::CSSStyleProperties::create_resolved_style(abstract_element);
     auto optional_style_property = resolved_css_style_declaration->get_property(property_id);
     if (!optional_style_property.has_value())
         return {};
@@ -4942,7 +5679,21 @@ RefPtr<CSS::StyleValue const> resolved_value(GC::Ref<DOM::Node> node, CSS::Prope
 void take_the_action_for_command(DOM::Document& document, Utf16FlyString const& command, Utf16View value)
 {
     auto const& command_definition = find_command_definition(command);
+
+    // https://w3c.github.io/editing/docs/execCommand/#preserves-overrides
+    // If a command preserves overrides, then before taking its action, the user agent must record current overrides.
+    Vector<RecordedOverride> overrides;
+    if (command_definition->preserves_overrides)
+        overrides = record_current_overrides(document);
+
     command_definition->action(document, value);
+
+    // After taking the action, if the active range is collapsed, it must restore states and values from the recorded
+    // list.
+    if (!overrides.is_empty()) {
+        if (auto range = active_range(document); range && range->collapsed())
+            restore_states_and_values(document, overrides);
+    }
 }
 
 bool value_contains_keyword(CSS::StyleValue const& value, CSS::Keyword keyword)
@@ -4954,6 +5705,78 @@ bool value_contains_keyword(CSS::StyleValue const& value, CSS::Keyword keyword)
         }
     }
     return value.to_keyword() == keyword;
+}
+
+// Where the user's caret is in text: The focused text control's selection end, or else the selection's focus.
+Optional<CaretTextPosition> caret_text_position(DOM::Document& document)
+{
+    auto focused = document.focused_area();
+    if (auto* text_control = as_if<HTML::FormAssociatedTextControlElement>(focused.ptr())) {
+        auto text = text_control->form_associated_element_to_text_node();
+        if (!text)
+            return {};
+        auto offset = min<size_t>(text_control->selection_end(), text->length_in_utf16_code_units());
+        return CaretTextPosition { *text, offset, text_control->selection_start() == text_control->selection_end() };
+    }
+    auto selection = document.get_selection();
+    if (!selection)
+        return {};
+    auto* text = as_if<DOM::Text>(selection->focus_node().ptr());
+    if (!text)
+        return {};
+    return CaretTextPosition { *text, selection->focus_offset(), selection->is_collapsed() };
+}
+
+// The paragraph around a point in a text node, for triple-click selection and spellchecking. A paragraph is delimited
+// by block nodes or <br> elements.
+ParagraphBounds paragraph_bounds_containing(DOM::Text& text_node, WebIDL::UnsignedLong offset)
+{
+    GC::Ptr<DOM::Node> start_node = text_node;
+    WebIDL::UnsignedLong start_offset = offset;
+    GC::Ptr<DOM::Node> end_node = text_node;
+    WebIDL::UnsignedLong end_offset = offset;
+
+    // Walk backwards to find the paragraph start (a block boundary point).
+    if (!is_block_start_point({ *start_node, start_offset })) {
+        do {
+            if (start_offset == 0) {
+                start_offset = start_node->index();
+                start_node = start_node->parent();
+            } else {
+                --start_offset;
+            }
+        } while (start_node && !is_block_boundary_point({ *start_node, start_offset }));
+    }
+
+    // Walk forwards to find the paragraph end (a block boundary point).
+    if (!is_block_end_point({ *end_node, end_offset })) {
+        do {
+            if (end_offset == end_node->length()) {
+                end_offset = end_node->index() + 1;
+                end_node = end_node->parent();
+            } else {
+                ++end_offset;
+            }
+        } while (end_node && !is_block_boundary_point({ *end_node, end_offset }));
+    }
+
+    // Fallback if we couldn't find boundaries.
+    if (!start_node) {
+        start_node = text_node;
+        start_offset = 0;
+    }
+    if (!end_node) {
+        end_node = text_node;
+        end_offset = text_node.length();
+    }
+
+    return { *start_node, start_offset, *end_node, end_offset };
+}
+
+GC::Ref<DOM::Range> paragraph_range_containing(DOM::Text& text_node, WebIDL::UnsignedLong offset)
+{
+    auto bounds = paragraph_bounds_containing(text_node, offset);
+    return DOM::Range::create(bounds.start_node, bounds.start_offset, bounds.end_node, bounds.end_offset);
 }
 
 }

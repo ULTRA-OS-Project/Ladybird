@@ -10,7 +10,7 @@ namespace Web::CSS {
 
 using ColorType = ColorStyleValue::ColorType;
 
-static constexpr size_t color_type_count = to_underlying(ColorType::XYZD65) + 1;
+static constexpr size_t color_type_count = to_underlying(ColorType::Alpha) + 1;
 
 namespace {
 
@@ -135,6 +135,13 @@ Array<ColorFunctionDescriptor, color_type_count> build_color_function_descriptor
             ChannelDescriptor { ChannelKind::Number, 1.0f, {}, {} },
             ChannelDescriptor { ChannelKind::Number, 1.0f, {}, {} } },
     };
+    table[to_underlying(ColorType::Alpha)] = {
+        "alpha"sv,
+        SerializationBehavior::ModernNamed,
+        { ChannelDescriptor { ChannelKind::Number, 1.0f, {}, {} },
+            ChannelDescriptor { ChannelKind::Number, 1.0f, {}, {} },
+            ChannelDescriptor { ChannelKind::Number, 1.0f, {}, {} } },
+    };
 
     return table;
 }
@@ -146,20 +153,6 @@ static auto const s_color_function_descriptors = build_color_function_descriptor
 ColorFunctionDescriptor const& color_function_descriptor_for(ColorType color_type)
 {
     return s_color_function_descriptors[to_underlying(color_type)];
-}
-
-Optional<ColorType> color_type_from_color_function_name(Utf16View name)
-{
-    // "xyz" is an alias for "xyz-d65".
-    if (name.equals_ignoring_ascii_case("xyz"sv))
-        return ColorType::XYZD65;
-
-    for (size_t i = 0; i < s_color_function_descriptors.size(); ++i) {
-        auto const& descriptor = s_color_function_descriptors[i];
-        if (descriptor.serialization_behavior == SerializationBehavior::ColorFunction && name.equals_ignoring_ascii_case(descriptor.function_name))
-            return static_cast<ColorType>(i);
-    }
-    return {};
 }
 
 }

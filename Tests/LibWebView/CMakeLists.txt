@@ -1,62 +1,302 @@
+ladybird_python_test(test-private-window-options.py ARGS $<TARGET_FILE:ladybird>)
+
+if (BUILD_TESTING AND NOT WIN32)
+    if (APPLE OR LINUX)
+        ladybird_python_test(test-devtools-catch-up-layout.py ARGS $<TARGET_FILE:ladybird>)
+        ladybird_python_test(test-devtools-client-follows-the-tab.py ARGS $<TARGET_FILE:ladybird>)
+        ladybird_python_test(test-devtools-network-events.py ARGS $<TARGET_FILE:ladybird>)
+        ladybird_python_test(test-iframe-console.py ARGS $<TARGET_FILE:ladybird>)
+        ladybird_python_test(test-console-previews.py ARGS $<TARGET_FILE:ladybird>)
+        ladybird_python_test(test-console-output-escapes-control-characters.py ARGS $<TARGET_FILE:ladybird>)
+        ladybird_python_test(test-message-port-collection.py ARGS $<TARGET_FILE:WebDriver>)
+        ladybird_python_test(test-shared-stylesheet-memory.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
+        ladybird_python_test(test-stderr-gone.py ARGS $<TARGET_FILE:ladybird>)
+        ladybird_python_test(test-user-agent-preset-reaches-child-frames.py ARGS $<TARGET_FILE:ladybird>)
+        ladybird_python_test(test-webdriver-browser-crash-recovery.py ARGS $<TARGET_FILE:WebDriver>)
+        ladybird_python_test(test-webdriver-compositor-dies-as-a-process-connects.py ARGS $<TARGET_FILE:WebDriver>)
+        ladybird_python_test(test-webdriver-compositor-reconnect.py ARGS $<TARGET_FILE:WebDriver>)
+        ladybird_python_test(test-webdriver-crash-report.py ARGS $<TARGET_FILE:WebDriver>)
+        ladybird_python_test(test-webdriver-worker-terminated-while-starting.py ARGS $<TARGET_FILE:WebDriver>)
+        ladybird_python_test(test-window-size-reaches-every-page.py ARGS $<TARGET_FILE:ladybird>)
+        ladybird_python_test(test-worker-error-console.py ARGS $<TARGET_FILE:ladybird>)
+
+        foreach(helper IN ITEMS Compositor:ladybird-gpu ImageDecoder:ladybird-image RequestServer:ladybird-net)
+            string(REPLACE ":" ";" helper "${helper}")
+            list(GET helper 0 test_name)
+            list(GET helper 1 process_name)
+            ladybird_python_test(test-webdriver-crash-report.py
+                NAME Test${test_name}CrashReport
+                ARGS $<TARGET_FILE:WebDriver> --process ${process_name}
+            )
+        endforeach()
+    endif()
+
+    # The browser's UI runs on Qt's offscreen platform here, with no display. The macOS UI takes every window for an
+    # AppKit view, which only the Cocoa platform makes.
+    if (LINUX)
+        ladybird_python_test(test-webdriver-graphical-pointer-actions.py ARGS $<TARGET_FILE:WebDriver>)
+    endif()
+
+    ladybird_python_test(test-webdriver-bidi.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-click-count-across-commands.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-command-privileges.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-content-blockers.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
+    ladybird_python_test(test-webdriver-default-browser.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-delete-session.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-element-screenshot.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-element-send-keys-files.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-error-keep-alive.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-force-dark.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-network-error-pages.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-permissions-settings.py ARGS $<TARGET_FILE:WebDriver>)
+    if (PDFJS_FOUND)
+        ladybird_python_test(test-webdriver-pdf-viewer-ignores-the-csp-of-its-pdf.py ARGS $<TARGET_FILE:WebDriver>)
+        ladybird_python_test(test-webdriver-pdf-viewer-has-no-storage.py ARGS $<TARGET_FILE:WebDriver>)
+    endif()
+    ladybird_python_test(test-webdriver-rejects-web-page-requests.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-screenshot-with-cross-site-iframe.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-search-engine-settings.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-set-permission.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-settings-changes.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-settings-save-failure.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-site-zoom.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-web-ui-pages-share-a-process.py ARGS $<TARGET_FILE:WebDriver>)
+
+    ladybird_python_test(test-webdriver-session-history.py
+        ARGS $<TARGET_FILE:WebDriver>
+        ENVIRONMENT "XDG_DATA_HOME=${CMAKE_CURRENT_BINARY_DIR}/session-history-data"
+    )
+endif()
+
+if (BUILD_TESTING AND WIN32)
+    ladybird_python_test(test-webdriver-crash-report.py ARGS $<TARGET_FILE:WebDriver>)
+endif()
+
+if (BUILD_BROWSER_TESTS_ONLY)
+    return()
+endif()
+
+ladybird_test_suite(LibWebView)
+# TestHelperProcessPaths looks for these where the browser would.
+add_dependencies(TestLibWebView Compositor ImageDecoder RequestServer SystemProbe WebContent)
+
 set(TEST_SOURCES
+    TestAccessibilityTreeManager.cpp
+    TestAudioServerActivity.cpp
     TestAutocompleteMuxer.cpp
     TestAutocompleteRanker.cpp
+    TestBackgroundNetworking.cpp
+    TestCanonicalBrowsingContextGroup.cpp
     TestCookieJar.cpp
+    TestCrashReportDiagnostics.cpp
     TestDownloadSegmentation.cpp
     TestDownloadStore.cpp
+    TestExternalURLHandler.cpp
+    TestFaviconStore.cpp
+    TestForceDarkSettings.cpp
+    TestHelperProcessEnvironment.cpp
+    TestHelperProcessPaths.cpp
     TestHistoryStore.cpp
     TestHSTSStore.cpp
+    TestIndexedDBStore.cpp
+    TestInternalPageInfo.cpp
+    TestLingeringIndicator.cpp
+    TestMediaSessionCoordinator.cpp
+    TestNavigationLoader.cpp
+    TestNotificationAttribution.cpp
+    TestNotificationFreedesktopArguments.cpp
+    TestNowPlayingInfo.cpp
     TestOmnibox.cpp
+    TestPermissionManager.cpp
+    TestPictureInPictureWindow.cpp
+    TestPlatformFeatures.cpp
     TestProfile.cpp
+    TestRecentLossCounter.cpp
+    TestScrollbarSettings.cpp
     TestSessionHistory.cpp
+    TestSessionHistoryTraversalQueue.cpp
+    TestSiteCompatibilityDataLoading.cpp
+    TestSleepInhibitionReason.cpp
+    TestStartupSettings.cpp
+    TestStorageAreaRegistry.cpp
     TestStorageJar.cpp
+    TestSystemDescription.cpp
+    TestTabIndicators.cpp
+    TestTabPerformanceStats.cpp
+    TestWebDriverBiDiNetwork.cpp
     TestWebViewURL.cpp
 )
 
-foreach(source IN LISTS TEST_SOURCES)
-    set(test_libraries LibDatabase LibWebView LibURL)
-    if (source STREQUAL "TestProfile.cpp" OR source STREQUAL "TestDownloadSegmentation.cpp")
-        list(APPEND test_libraries LibHTTP)
-    endif()
-    ladybird_test("${source}" LibWebView LIBS ${test_libraries})
-endforeach()
+if (LADYBIRD_ENABLE_UPDATE_CHECK)
+    list(APPEND TEST_SOURCES TestUpdateCheck.cpp)
+endif()
+
+if (APPLE OR LINUX)
+    list(APPEND TEST_SOURCES
+        TestCrashReport.cpp
+        TestCrashReportReview.cpp
+        TestCrashReportStore.cpp
+        TestFontService.cpp
+        TestOpenLocalFileForRenderer.cpp
+        TestRendererFontService.cpp
+    )
+endif()
+
+if (APPLE)
+    list(APPEND TEST_SOURCES TestPageBackingStores.cpp TestProcessReaper.cpp)
+endif()
+
+if (LINUX)
+    list(APPEND TEST_SOURCES TestAudioDaemonSocket.cpp TestCameraDaemonSocket.cpp TestDesktopPortals.cpp)
+endif()
+
+if (WIN32)
+    list(APPEND TEST_SOURCES TestCrashReportStore.cpp TestCrashReportWindows.cpp)
+
+    add_dependencies(TestLibWebView TestLibCoreCrashHandlerChild)
+endif()
+
+if ((APPLE AND NOT IOS) OR LINUX)
+    target_link_libraries(TestLibWebView PRIVATE LibWebSocket OpenSSL::Crypto OpenSSL::SSL)
+    target_sources(TestLibWebView PRIVATE
+        TestWebDriverSession.cpp
+        "${LADYBIRD_SOURCE_DIR}/Services/WebDriver/BiDiSession.cpp"
+        "${LADYBIRD_SOURCE_DIR}/Services/WebDriver/BrowserConnection.cpp"
+        "${LADYBIRD_SOURCE_DIR}/Services/WebDriver/Client.cpp"
+        "${LADYBIRD_SOURCE_DIR}/Services/WebDriver/Session.cpp"
+        "${LADYBIRD_SOURCE_DIR}/Services/WebDriver/WebSocket.cpp"
+    )
+    target_include_directories(TestLibWebView PRIVATE "${LADYBIRD_SOURCE_DIR}/Services" "${CMAKE_BINARY_DIR}/Services")
+    set_tests_properties(TestLibWebView PROPERTIES TIMEOUT 120)
+endif()
+
+if (APPLE AND NOT IOS)
+    target_sources(TestLibWebView PRIVATE TestWebDriverMachBootstrap.cpp)
+endif()
 
 if (NOT WIN32)
-    add_executable(TestAutocomplete TestAutocomplete.cpp)
-    add_dependencies(TestAutocomplete ${ladybird_helper_processes})
-    target_link_libraries(TestAutocomplete PRIVATE AK LibCore LibDiff LibFileSystem LibGfx LibImageDecoders LibImageDecoderClient LibIPC LibJS LibMain LibRequests LibURL LibWeb LibWebView)
-    if (APPLE)
-        target_compile_definitions(TestAutocomplete PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
-    endif()
+    set(HEADLESS_TEST_SOURCES
+        TestApplicationDestruction.cpp
+        TestAutocomplete.cpp
+        TestBeforeUnload.cpp
+        TestBrowserHistoryTraversal.cpp
+        TestChildFrameReports.cpp
+        TestCompositorStartup.cpp
+        TestCrashOverlay.cpp
+        TestCrashReportSubmission.cpp
+        TestFavicon.cpp
+        TestFileDownloader.cpp
+        TestFindInPageResults.cpp
+        TestFocusWithoutSystemFocus.cpp
+        TestFormValidationMessage.cpp
+        TestFreshTabNavigatesRemoteFrame.cpp
+        TestFullPageScreenshot.cpp
+        TestGamepadExposure.cpp
+        TestImageDecoderIsolation.cpp
+        TestInputMethodState.cpp
+        TestInspectDOMTree.cpp
+        TestLinkHoverStatus.cpp
+        TestLocalFileNavigation.cpp
+        TestNavigationDownloads.cpp
+        TestNavigationFetch.cpp
+        TestNavigationRequestServerClients.cpp
+        TestNavigationStop.cpp
+        TestPictureInPictureUserActivation.cpp
+        TestPictureInPictureWindowControls.cpp
+        TestPictureInPictureWindowLifetime.cpp
+        TestRendererAttentionClaims.cpp
+        TestRendererClipboardFormats.cpp
+        TestRendererCookieAccess.cpp
+        TestRendererOriginClaims.cpp
+        TestRendererResponseBodyClaims.cpp
+        TestRendererViolationReports.cpp
+        TestRequestServerClientSessions.cpp
+        TestRequestServerDiskCaches.cpp
+        TestRequestServerRelaunchFailure.cpp
+        TestShadowTreeTooltipsAndLinks.cpp
+        TestSharedWorkerHost.cpp
+        TestSpareWebContentProcess.cpp
+        TestTabOpenFailure.cpp
+        TestTitleElementChanges.cpp
+        TestUserActivation.cpp
+        TestViewSource.cpp
+        TestWebCompatReport.cpp
+        TestWebContentRelaunchFailure.cpp
+    )
+    list(APPEND TEST_SOURCES ${HEADLESS_TEST_SOURCES})
+endif()
 
-    add_executable(TestFileDownloader TestFileDownloader.cpp)
-    add_dependencies(TestFileDownloader ${ladybird_helper_processes})
-    target_link_libraries(TestFileDownloader PRIVATE AK LibCore LibDiff LibFileSystem LibGfx LibImageDecoders LibImageDecoderClient LibIPC LibJS LibMain LibRequests LibSync LibThreading LibURL LibWeb LibWebView)
-    if (APPLE)
-        target_compile_definitions(TestFileDownloader PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
-    endif()
+target_sources(TestLibWebView PRIVATE ${TEST_SOURCES})
+target_link_libraries(TestLibWebView PRIVATE LibAudio LibCompositing LibDatabase LibGamepad LibGC LibGfx LibHTTP LibIPC LibRequests LibThreading LibURL LibWeb LibWebCommon LibWebView)
 
-    add_executable(TestInputMethodState TestInputMethodState.cpp)
-    add_dependencies(TestInputMethodState ladybird_build_resource_files ${ladybird_helper_processes})
-    target_link_libraries(TestInputMethodState PRIVATE AK LibCore LibDiff LibFileSystem LibGfx LibImageDecoders LibImageDecoderClient LibIPC LibJS LibMain LibRequests LibURL LibWeb LibWebView)
+if (APPLE)
+    add_dependencies(TestLibWebView ProcessReaper)
+endif()
+
+if (LINUX)
+    pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
+    target_link_libraries(TestLibWebView PRIVATE PkgConfig::DBUS)
+
+    include(audio)
+    if (LADYBIRD_AUDIO_BACKEND STREQUAL "PULSE")
+        set_property(SOURCE TestAudioDaemonSocket.cpp APPEND PROPERTY COMPILE_DEFINITIONS HAVE_PULSEAUDIO=1)
+    endif()
+endif()
+
+if ((APPLE OR LINUX) AND cpptrace_FOUND AND LADYBIRD_ENABLE_CPPTRACE)
+    set_property(SOURCE TestCrashReport.cpp APPEND PROPERTY COMPILE_DEFINITIONS TEST_HAS_CPPTRACE=1)
+endif()
+
+if (LINUX AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+    add_library(CrashReportLateLibrary SHARED CrashReportLateLibrary.cpp)
+    add_dependencies(TestLibWebView CrashReportLateLibrary)
+    set_property(SOURCE TestCrashReport.cpp APPEND PROPERTY COMPILE_DEFINITIONS TEST_CRASH_REPORT_LATE_LIBRARY="$<TARGET_FILE:CrashReportLateLibrary>")
+    target_link_libraries(TestLibWebView PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
+if (APPLE OR LINUX)
+    foreach(panic_strategy abort unwind)
+        set(rust_test_library "${CMAKE_CURRENT_BINARY_DIR}/librust_crash_report_${panic_strategy}.a")
+        set(ARG_CRATE_NAME "rust_crash_report_${panic_strategy}")
+        add_custom_command(OUTPUT "${rust_test_library}"
+            COMMAND ${CMAKE_COMMAND} -E env "CARGO_PKG_NAME=${ARG_CRATE_NAME}"
+                ${RUST_RUSTC} --edition=2024 --crate-type=staticlib --crate-name=${ARG_CRATE_NAME}
+                -Cpanic=${panic_strategy} -Cdebuginfo=1
+                "${CMAKE_CURRENT_SOURCE_DIR}/RustCrashReport.rs" -o "${rust_test_library}"
+            DEPENDS RustCrashReport.rs "${LADYBIRD_SOURCE_DIR}/Libraries/RustPanic.rs"
+            VERBATIM)
+        add_custom_target(${ARG_CRATE_NAME}_build DEPENDS "${rust_test_library}")
+        ladybird_test(TestRustCrashReport.cpp LibWebView NAME TestRustCrashReport_${panic_strategy}
+            LIBS LibWebView "${rust_test_library}")
+        if (LINUX AND panic_strategy STREQUAL "unwind")
+            # Keep the fixture's Rust standard library private to the test executable. Exported, it would take the
+            # place of the copies in Ladybird's shared libraries, which then install their panic hooks into it.
+            get_filename_component(rust_test_library_name "${rust_test_library}" NAME)
+            target_link_options(TestRustCrashReport_${panic_strategy} PRIVATE "LINKER:--exclude-libs,${rust_test_library_name}")
+        endif()
+        set_tests_properties(TestRustCrashReport_${panic_strategy} PROPERTIES TIMEOUT 60)
+        add_dependencies(TestRustCrashReport_${panic_strategy} ${ARG_CRATE_NAME}_build)
+        if (panic_strategy STREQUAL "unwind")
+            target_compile_definitions(TestRustCrashReport_${panic_strategy} PRIVATE TEST_RUST_UNWIND=1)
+        endif()
+        if (cpptrace_FOUND AND LADYBIRD_ENABLE_CPPTRACE)
+            target_compile_definitions(TestRustCrashReport_${panic_strategy} PRIVATE TEST_HAS_CPPTRACE=1)
+        endif()
+    endforeach()
+endif()
+
+
+if (NOT WIN32)
+    target_sources(TestLibWebView PRIVATE HeadlessTest.cpp)
+    target_link_libraries(TestLibWebView PRIVATE LibCrypto LibDiff LibImageDecoders LibImageDecoderClient LibJS ZLIB::ZLIB)
+    add_dependencies(TestLibWebView ladybird_build_resource_files ${ladybird_helper_processes})
+    set_tests_properties(TestLibWebView PROPERTIES TIMEOUT 1800 ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
     if (APPLE)
-        target_compile_definitions(TestInputMethodState PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
+        target_compile_definitions(TestLibWebView PRIVATE LADYBIRD_BINARY_PATH="$<TARGET_FILE_DIR:ladybird>")
     endif()
 endif()
 
 if (BUILD_TESTING AND NOT WIN32)
-    add_test(
-        NAME TestWebDriverSessionHistory
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-webdriver-session-history.py $<TARGET_FILE:WebDriver>
-    )
-    set_tests_properties(TestWebDriverSessionHistory PROPERTIES TIMEOUT 120)
-
-    add_test(NAME TestAutocomplete COMMAND $<TARGET_FILE:TestAutocomplete>)
-    set_tests_properties(TestAutocomplete PROPERTIES TIMEOUT 60 ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
-
-    add_test(NAME TestFileDownloader COMMAND $<TARGET_FILE:TestFileDownloader>)
-    set_tests_properties(TestFileDownloader PROPERTIES TIMEOUT 120 ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
-
-    add_test(NAME TestInputMethodState COMMAND $<TARGET_FILE:TestInputMethodState>)
-    set_tests_properties(TestInputMethodState PROPERTIES TIMEOUT 60 ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
+    ladybird_python_test(test-build-information.py)
+    ladybird_python_test(test-webdriver-bidi-cleanup.py TIMEOUT 30)
 endif()

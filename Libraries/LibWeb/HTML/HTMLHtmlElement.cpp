@@ -4,41 +4,44 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibWeb/CSS/ComputedProperties.h>
+#include <LibWeb/CSS/ComputedValues.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
+#include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/HTMLBodyElement.h>
+#include <LibWeb/HTML/HTMLFrameSetElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/Layout/Node.h>
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLHtmlElement);
-
-HTMLHtmlElement::HTMLHtmlElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : HTMLElement(document, move(qualified_name))
+HTMLHtmlElement::HTMLHtmlElement(DOM::VtableProbe probe)
+    : HTMLElement(probe)
 {
 }
 
-HTMLHtmlElement::~HTMLHtmlElement() = default;
-
-bool HTMLHtmlElement::should_use_body_background_properties() const
+void HTMLHtmlElement::children_changed(ChildrenChangedMetadata const& metadata)
 {
-    // https://drafts.csswg.org/css-contain-2/#contain-property
-    // Additionally, when any containments are active on either the HTML <html> or <body> elements, propagation of
-    // properties from the <body> element to the initial containing block, the viewport, or the canvas background, is
-    // disabled. Notably, this affects:
-    // - 'background' and its longhands (see CSS Backgrounds 3 § 2.11.2 The Canvas Background and the HTML <body> Element)
-    if (!computed_values()->contain().is_empty())
-        return false;
+    Base::children_changed(metadata);
+    publish_body_construction_facts();
+}
 
-    auto* body_element = first_child_of_type<HTML::HTMLBodyElement>();
-    if (body_element && !body_element->computed_values()->contain().is_empty())
-        return false;
-
-    // NB: Called during rendering, reading background properties.
-    auto background_color = unsafe_layout_node()->computed_values().background_color();
-    auto const& background_layers = unsafe_layout_node()->background_layers();
-
-    return !any_of(background_layers, [](auto const& layer) { return layer.background_image != nullptr; }) && background_color == Color::Transparent;
+void HTMLHtmlElement::publish_body_construction_facts()
+{
+    Optional<Layout::ForcedReadScope> read;
+    for (auto* child = first_child(); child; child = child->next_sibling()) {
+        if (!is<HTMLBodyElement>(*child) && !is<HTMLFrameSetElement>(*child))
+            continue;
+        auto& element = as<DOM::Element>(*child);
+        CSS::record_element_construction_facts(element);
+        // The box of an element that starts or stops being the document's body is built again.
+        if (!element.has_layout_box())
+            continue;
+        if (!read.has_value())
+            read.emplace(document());
+        auto const* layout_node = element.unsafe_layout_node(*read);
+        if (layout_node && layout_node->is_body() != (document().body() == &element))
+            element.set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::StyleChange);
+    }
 }
 
 }

@@ -8,21 +8,18 @@
 #include <AK/StdLibExtras.h>
 #include <AK/Vector.h>
 #include <LibWeb/CSS/Invalidation/AncestorTraversal.h>
-#include <LibWeb/CSS/Invalidation/InvalidationSetMatcher.h>
 #include <LibWeb/CSS/Invalidation/PseudoClassInvalidator.h>
-#include <LibWeb/CSS/InvalidationSet.h>
-#include <LibWeb/CSS/StyleScope.h>
-#include <LibWeb/DOM/AbstractElement.h>
+#include <LibWeb/CSS/SelectorMatching.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/StyleInvalidationReason.h>
-#include <LibWeb/HTML/AttributeNames.h>
+#include <LibWeb/DOM/ShadowRoot.h>
 
 namespace Web::CSS::Invalidation {
 
 static bool pseudo_class_propagates_to_ancestors(CSS::PseudoClass pseudo_class)
 {
-    return first_is_one_of(pseudo_class, CSS::PseudoClass::Hover, CSS::PseudoClass::FocusWithin);
+    return pseudo_class == CSS::PseudoClass::FocusWithin;
 }
 
 static AncestorTraversal ancestor_traversal_for_pseudo_class(CSS::PseudoClass pseudo_class)
@@ -35,106 +32,37 @@ static AncestorTraversal ancestor_traversal_for_pseudo_class(CSS::PseudoClass ps
     }
 }
 
-static bool pseudo_class_subject_may_match_element(DOM::Element& element, CSS::Selector const& selector, CSS::PseudoClass pseudo_class)
-{
-    auto const& compound_selectors = selector.compound_selectors();
-    for (size_t i = compound_selectors.size(); i > 0; --i) {
-        auto const& compound_selector = compound_selectors[i - 1];
-        bool contains_pseudo_class = false;
-        for (auto const& simple_selector : compound_selector.simple_selectors) {
-            if (simple_selector.type == CSS::Selector::SimpleSelector::Type::PseudoClass
-                && simple_selector.pseudo_class().type == pseudo_class) {
-                contains_pseudo_class = true;
-                break;
-            }
-        }
-        if (!contains_pseudo_class)
-            continue;
-
-        if (!compound_may_match_element(element, compound_selector, pseudo_class))
-            return false;
-
-        if (compound_selector.simple_selectors.size() > 1 || i == 1)
-            return true;
-
-        if (compound_selector.combinator != CSS::Selector::Combinator::None)
-            return true;
-
-        // Some selectors are represented with the pseudo-class in its own
-        // compound. In that case, the preceding compound carries the subject
-        // constraints, such as the `a` in `a:hover`.
-        return compound_may_match_element(element, compound_selectors[i - 2], pseudo_class);
-    }
-    return true;
-}
-
-static bool element_may_match_rule_containing_pseudo_class_in_style_scope(DOM::Element& element, CSS::StyleScope& style_scope, CSS::PseudoClass pseudo_class)
-{
-    auto const& rule_cache = style_scope.get_pseudo_class_rule_cache(pseudo_class);
-
-    auto any_rule_may_match = [&](Vector<CSS::MatchingRule> const& matching_rules) {
-        for (auto const& matching_rule : matching_rules) {
-            if (pseudo_class_subject_may_match_element(element, matching_rule.selector, pseudo_class))
-                return true;
-        }
-        return false;
-    };
-
-    bool may_match = false;
-    auto abstract_element = DOM::AbstractElement { element };
-    Function<bool(u32)> const may_contain_ancestor_hash = [](u32) { return true; };
-    rule_cache.for_each_matching_rules(abstract_element, may_contain_ancestor_hash, [&](auto const& matching_rules) {
-        if (!any_rule_may_match(matching_rules))
-            return IterationDecision::Continue;
-        may_match = true;
-        return IterationDecision::Break;
-    });
-
-    if (!may_match && element.has_attribute(HTML::AttributeNames::part))
-        may_match = any_rule_may_match(rule_cache.part_rules);
-    if (!may_match && element.assigned_slot_internal())
-        may_match = any_rule_may_match(rule_cache.slotted_rules);
-
-    return may_match;
-}
-
-static bool element_may_match_rule_containing_pseudo_class(DOM::Element& element, CSS::PseudoClass pseudo_class)
-{
-    bool may_match = false;
-    element.for_each_style_scope_which_may_observe_the_node([&](CSS::StyleScope& scope) {
-        if (element_may_match_rule_containing_pseudo_class_in_style_scope(element, scope, pseudo_class))
-            may_match = true;
-    });
-    return may_match;
-}
-
 void invalidate_style_after_pseudo_class_state_change(CSS::PseudoClass pseudo_class, GC::Ptr<DOM::Node> old_state, GC::Ptr<DOM::Node> new_state)
 {
     if (!old_state && !new_state)
         return;
 
+    // NB: The shadow hosts whose shadow trees contain the focused area have the focus too.
+    if (pseudo_class == CSS::PseudoClass::Focus) {
+        auto old_elements = SelectorMatching::elements_that_have_the_focus(old_state);
+        auto new_elements = SelectorMatching::elements_that_have_the_focus(new_state);
+        for (auto const& element : old_elements) {
+            if (!new_elements.contains_slow(element))
+                record_element_state_changed(*element, pseudo_class, false);
+        }
+        for (auto const& element : new_elements) {
+            if (!old_elements.contains_slow(element))
+                record_element_state_changed(*element, pseudo_class, true);
+        }
+        return;
+    }
+
     bool const propagates = pseudo_class_propagates_to_ancestors(pseudo_class);
     auto traversal = ancestor_traversal_for_pseudo_class(pseudo_class);
 
-    Vector<CSS::InvalidationSet::Property, 1> properties { { CSS::InvalidationSet::Property::Type::PseudoClass, pseudo_class } };
-    auto reason = DOM::StyleInvalidationReason::PseudoClassStateChange;
-
-    auto invalidate = [&](DOM::Element& element) {
-        DOM::StyleInvalidationOptions options {
-            .invalidate_self = element_may_match_rule_containing_pseudo_class(element, pseudo_class),
-        };
-        options.invalidate_self_from_property_plan = options.invalidate_self;
-        element.invalidate_style(reason, properties, options);
-    };
-
     auto build_chain = [&](GC::Ptr<DOM::Node> start) {
-        HashTable<DOM::Element const*> chain;
+        GC::RootHashTable<DOM::Element const*> chain;
         if (!start)
             return chain;
         if (propagates) {
             for_each_inclusive_ancestor_element(*start, traversal, [&](DOM::Element& element) {
                 chain.set(&element);
-                return TraversalDecision::Continue;
+                return element.rendered_in_top_layer() ? TraversalDecision::Break : TraversalDecision::Continue;
             });
         } else if (auto* element = as_if<DOM::Element>(*start)) {
             chain.set(element);
@@ -148,24 +76,159 @@ void invalidate_style_after_pseudo_class_state_change(CSS::PseudoClass pseudo_cl
     // Walk start's ancestor chain (inclusive) and invalidate each element whose pseudo-class
     // state changes. Elements in both chains have unchanged state and are skipped; once we
     // reach one, all further ancestors are also in both chains so we stop.
-    auto walk_and_invalidate = [&](GC::Ptr<DOM::Node> start, HashTable<DOM::Element const*> const& other_chain) {
+    auto walk_and_invalidate = [&](GC::Ptr<DOM::Node> start, HashTable<DOM::Element const*> const& other_chain, bool new_value) {
         if (!start)
             return;
+        // This walk visits exactly the elements whose state changed, which is exactly the set
+        // StyleEngine has to hear a state fact for.
+        auto visit = [&](DOM::Element& element) {
+            // `:focus-visible` is not focus. It is focus the user agent has decided to indicate,
+            // which the element answers for itself, so a focus move publishes what the element says
+            // rather than the move. Publishing the move lights up every element script focuses.
+            auto value = new_value;
+            if (pseudo_class == CSS::PseudoClass::FocusVisible)
+                value = value && element.should_indicate_focus();
+            record_element_state_changed(element, pseudo_class, value);
+        };
         if (propagates) {
             for_each_inclusive_ancestor_element(*start, traversal, [&](DOM::Element& element) {
                 if (other_chain.contains(&element))
                     return TraversalDecision::Break;
-                invalidate(element);
-                return TraversalDecision::Continue;
+                visit(element);
+                return element.rendered_in_top_layer() ? TraversalDecision::Break : TraversalDecision::Continue;
             });
         } else if (auto* element = as_if<DOM::Element>(*start)) {
             if (!other_chain.contains(element))
-                invalidate(*element);
+                visit(*element);
         }
     };
 
-    walk_and_invalidate(old_state, new_chain);
-    walk_and_invalidate(new_state, old_chain);
+    walk_and_invalidate(old_state, new_chain, false);
+    walk_and_invalidate(new_state, old_chain, true);
+}
+
+struct PropagatingState {
+    CSS::PseudoClass pseudo_class;
+    GC::Ptr<DOM::Node> source;
+};
+
+// The style engine moves `:hover` with the elements that hold it itself (see `record_subtree_disconnecting()`).
+static Array<PropagatingState, 1> propagating_states(DOM::Document& document)
+{
+    return { {
+        { CSS::PseudoClass::FocusWithin, document.focused_area() },
+    } };
+}
+
+static bool subtree_holds_propagating_state_source(DOM::Node const& subtree, CSS::PseudoClass pseudo_class, DOM::Node const& source)
+{
+    if (ancestor_traversal_for_pseudo_class(pseudo_class) == AncestorTraversal::FlatTree) {
+        for (auto const* node = &source; node; node = node->flat_tree_parent()) {
+            if (node == &subtree)
+                return true;
+            if (is<DOM::ShadowRoot>(subtree) && node->parent() == &subtree)
+                return true;
+            if (auto const* element = as_if<DOM::Element>(*node); element && element->rendered_in_top_layer())
+                break;
+        }
+        return false;
+    }
+    return subtree.is_shadow_including_inclusive_ancestor_of(source);
+}
+
+bool descendants_hold_a_propagating_state_source(DOM::Node& node)
+{
+    for (auto const& [pseudo_class, source] : propagating_states(node.document())) {
+        if (source && source.ptr() != &node && subtree_holds_propagating_state_source(node, pseudo_class, *source))
+            return true;
+    }
+    return false;
+}
+
+bool holds_a_propagating_state_source(DOM::Node& node)
+{
+    for (auto const& [pseudo_class, source] : propagating_states(node.document())) {
+        if (source && subtree_holds_propagating_state_source(node, pseudo_class, *source))
+            return true;
+    }
+    return false;
+}
+
+static void republish_propagating_state(CSS::PseudoClass pseudo_class, GC::Ptr<DOM::Node> from)
+{
+    if (!from)
+        return;
+    for_each_inclusive_ancestor_element(*from, ancestor_traversal_for_pseudo_class(pseudo_class), [&](DOM::Element& element) {
+        record_element_state_changed(element, pseudo_class, element.matches_focus_within_pseudo_class());
+        return element.rendered_in_top_layer() ? TraversalDecision::Break : TraversalDecision::Continue;
+    });
+}
+
+// A state that propagates to ancestors is a statement about the subtree below them, so moving a
+// subtree that holds one moves the state: the chain above where it was stops holding it and the
+// chain above where it landed starts, and no feature of any element in either chain moved to say
+// so. The source has not moved relative to itself, so each element is asked its own answer rather
+// than being told a transition.
+void invalidate_style_after_subtree_place_changed(DOM::Node& subtree, GC::Ptr<DOM::Node> old_parent)
+{
+    for (auto const& [pseudo_class, source] : propagating_states(subtree.document())) {
+        if (!source || !subtree_holds_propagating_state_source(subtree, pseudo_class, *source))
+            continue;
+        republish_propagating_state(pseudo_class, source);
+        republish_propagating_state(pseudo_class, old_parent);
+    }
+}
+
+// The same for a subtree that has just joined a connected parent from a tree of its own, before any of its nodes is
+// connected.
+void invalidate_style_after_subtree_connecting(DOM::Node& subtree)
+{
+    for (auto const& [pseudo_class, source] : propagating_states(subtree.document())) {
+        if (!source)
+            continue;
+        // OPTIMIZATION: A connected source is none of the subtree's nodes, which are not connected yet. Nor can a slot
+        //               of the subtree take it, unless the subtree is in a shadow tree whose host is outside of it, as
+        //               a slot only takes children of its shadow root's host. So no chain of the source passes through
+        //               the subtree, which spares the walk up from the source for each subtree.
+        if (source->is_connected() && !subtree.is_connected() && !subtree.root().is_shadow_root())
+            continue;
+        if (!subtree_holds_propagating_state_source(subtree, pseudo_class, *source))
+            continue;
+        republish_propagating_state(pseudo_class, source);
+    }
+}
+
+// A slot's assigned nodes and its fallback content stand in the flat tree below it by turns, so what it is assigned moves
+// the chain of a source among either of them.
+void invalidate_style_after_slot_assignment_changed(DOM::Element& slot)
+{
+    for (auto const& [pseudo_class, source] : propagating_states(slot.document())) {
+        if (!source)
+            continue;
+        republish_propagating_state(pseudo_class, source);
+        republish_propagating_state(pseudo_class, &slot);
+    }
+}
+
+// Whether the focused element takes keyboard input decides whether it indicates focus, which then moves without focus
+// moving, so the element is asked its own answer.
+void invalidate_style_after_focused_element_keyboard_input_change(DOM::Document& document)
+{
+    if (auto* element = as_if<DOM::Element>(document.focused_area().ptr()))
+        record_element_state_changed(*element, CSS::PseudoClass::FocusVisible, element->should_indicate_focus());
+}
+
+// A slot leaving takes the flat tree chain of the elements assigned to it along, though they stay where they are, so
+// that the source stands in no chain through the subtree by the time the subtree has left.
+void invalidate_style_after_subtree_holding_a_state_source_left(DOM::Node& subtree, GC::Ptr<DOM::Node> old_parent)
+{
+    for (auto const& [pseudo_class, source] : propagating_states(subtree.document())) {
+        if (!source)
+            continue;
+        republish_propagating_state(pseudo_class, source);
+        republish_propagating_state(pseudo_class, &subtree);
+        republish_propagating_state(pseudo_class, old_parent);
+    }
 }
 
 }

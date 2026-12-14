@@ -24,12 +24,6 @@ public:
     virtual double raw_value() const override { return m_value->length.value; }
     virtual Utf16FlyString unit_name() const override { return length().unit_name(); }
 
-    void serialize(StringBuilder& builder, SerializationMode mode) const { length().serialize(builder, mode); }
-    void serialize(Utf16StringBuilder& builder, SerializationMode mode) const { length().serialize(builder, mode); }
-    ValueComparingNonnullRefPtr<StyleValue const> absolutized(ComputationContext const&) const;
-
-    bool equals(StyleValue const& other) const;
-
 private:
     friend class StyleValue;
 

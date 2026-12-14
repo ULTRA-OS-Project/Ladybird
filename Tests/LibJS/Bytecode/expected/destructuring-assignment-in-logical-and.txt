@@ -1,4 +1,4 @@
-$12cfcca1 destructuring-assignment-in-logical-and.js:5:1
+$abf8db26 destructuring-assignment-in-logical-and.js:5:1
   Registers: 7
   Blocks:    1
   Constants:
@@ -7,103 +7,79 @@ $12cfcca1 destructuring-assignment-in-logical-and.js:5:1
     [2] = Int32(0)
 
 block0:
-  [   0] GetGlobal dst:reg6, `f`
-  [  10] Call dst:reg5, callee:reg6, this_value:Undefined, f, arguments:[Null, Int32(0)]
-  [  38] End value:reg5
+  [   0] Enter
+  [   1] Mov dst:reg5, src:Undefined
+  [   4] GetGlobal value_feedback:0, dst:reg6, `f`
+  [   c] Call call_feedback:0, dst:reg5, callee:reg6, this_value:Undefined, arguments:[Null, Int32(0)]
+  [  15] End value:reg5
 
 
-f$f1309f4a destructuring-assignment-in-logical-and.js:2:5
-  Registers: 14
-  Blocks:    21
+f$9a47c7ba destructuring-assignment-in-logical-and.js:2:9
+  Registers: 13
+  Blocks:    16
   Locals:    a~0, b~1
   Constants:
     [0] = Undefined
     [1] = Bool(false)
-    [2] = Int32(1)
-    [3] = Int32(2)
 
 block0:
-  [   0] GetLexicalEnvironment dst:reg4
-  [   8] Mov3 c0_dst:a~0, c0_src:Undefined, c1_dst:b~1, c1_src:Undefined, c2_dst:reg5, c2_src:arg0
-  [  28] JumpFalse condition:arg0, target:block2
+  [   0] Enter
+  [   1] Mov dst:a~0, src:Undefined
+  [   4] Mov dst:b~1, src:Undefined
+  [   7] Mov dst:reg5, src:arg0
+  [   a] JumpFalse condition:reg5, target:block15
 
 block1:
-  [  38] Mov2 c0_dst:reg7, c0_src:arg0, c1_dst:reg8, c1_src:arg1
-  [  50] Call dst:reg6, callee:reg7, this_value:Undefined, t, arguments:[reg8]
-  [  78] Mov dst:reg7, src:Bool(false)
-  [  88] GetIterator dst_iterator_object:reg8, dst_iterator_next:reg9, dst_iterator_done:reg10, iterable:reg6
-  [  a0] Jump target:block5
+  [  10] Call call_feedback:0, dst:reg7, callee:arg0, this_value:Undefined, arguments:[arg1]
+  [  18] Mov dst:reg8, src:Bool(false)
+  [  1b] GetIterator dst_iterator_object:reg9, dst_iterator_next:reg10, dst_iterator_done:reg11, iterable:reg7, fast_array_mode_allowed:true
+  [  24] IteratorNextUnpack dst_value:reg12, dst_done:reg8, iterator_object:reg9, iterator_next:reg10, iterator_done:reg11
 
 block2:
-  [  a8] End value:Undefined
+  [  2a] JumpFalse condition:reg8, target:block4
 
 block3:
-  [  b0] Catch dst:reg12
-  [  b8] SetLexicalEnvironment environment:reg4
-  [  c0] Mov dst:reg11, src:Int32(1)
-  [  d0] JumpIf condition:reg10, true_target:block16, false_target:block15
+  [  30] Mov dst:reg12, src:Undefined
 
 block4:
-  [  e0] Mov dst:reg5, src:reg6
-  [  f0] Jump target:block2
+  [  33] Mov dst:a~0, src:reg12
+  [  36] JumpTrue condition:reg8, target:block7
 
 block5:
-  [  f8] Jump target:block7
+  [  3c] IteratorNextUnpack dst_value:reg12, dst_done:reg8, iterator_object:reg9, iterator_next:reg10, iterator_done:reg11
 
 block6:
-  [ 100] MovSrcUndefined dst:reg13
-  [ 108] Jump target:block8
+  [  42] JumpFalse condition:reg8, target:block8
 
 block7:
-  [ 110] IteratorNextUnpack dst_value:reg13, dst_done:reg7, iterator_object:reg8, iterator_next:reg9, iterator_done:reg10
-  [ 128] JumpTrue condition:reg7, target:block6
+  [  48] Mov dst:reg12, src:Undefined
 
 block8:
-  [ 138] Mov dst:a~0, src:reg13
-  [ 148] JumpFalse condition:reg7, target:block10
+  [  4b] Mov dst:b~1, src:reg12
 
 block9:
-  [ 158] MovSrcUndefined dst:reg13
-  [ 160] Jump target:block11
+  [  4e] JumpTrue condition:reg11, target:block14
 
 block10:
-  [ 168] IteratorNextUnpack dst_value:reg13, dst_done:reg7, iterator_object:reg8, iterator_next:reg9, iterator_done:reg10
-  [ 180] JumpTrue condition:reg7, target:block9
+  [  54] IteratorClose iterator_object:reg9, iterator_next:reg10, iterator_done:reg11, completion_value:Undefined
+  [  5c] Jump target:block14
 
 block11:
-  [ 190] Mov dst:b~1, src:reg13
+  [  61] Catch value_feedback:0, dst:reg12
+  [  65] JumpTrue condition:reg11, target:block13
 
 block12:
-  [ 1a0] JumpFalse condition:reg10, target:block14
+  [  6b] IteratorClose iterator_object:reg9, iterator_next:reg10, iterator_done:reg11, completion_value:reg12
 
 block13:
-  [ 1b0] Jump target:block4
+  [  73] Throw src:reg12
 
 block14:
-  [ 1b8] IteratorClose iterator_object:reg8, iterator_next:reg9, iterator_done:reg10, completion_value:Undefined
-  [ 1d0] Jump target:block13
+  [  75] Mov dst:reg5, src:reg7
 
 block15:
-  [ 1d8] JumpStrictlyEqualsRhsInt32 lhs:reg11, rhs:1, true_target:block17, false_target:block18
-
-block16:
-  [ 1f0] JumpStrictlyEqualsRhsInt32 lhs:reg11, rhs:2, true_target:block19, false_target:block20
-
-block17:
-  [ 208] IteratorClose iterator_object:reg8, iterator_next:reg9, iterator_done:reg10, completion_value:reg12
-  [ 220] Throw src:reg12
-
-block18:
-  [ 228] IteratorClose iterator_object:reg8, iterator_next:reg9, iterator_done:reg10, completion_value:Undefined
-  [ 240] Jump target:block16
-
-block19:
-  [ 248] Return value:reg12
-
-block20:
-  [ 250] Throw src:reg12
+  [  78] End value:Undefined
 
 Exception handlers:
-  [  f8 ..  110] => handler block3
-  [ 138 ..  168] => handler block3
-  [ 190 ..  1a0] => handler block3
+  [  2a ..   3c] => handler block11
+  [  42 ..   4e] => handler block11

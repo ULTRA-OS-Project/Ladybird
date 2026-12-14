@@ -2,21 +2,30 @@ scroller scrollTop: 100
 window scrollY: 0
 display list:
 AccumulatedVisualContext Tree:
-  [0] transform=[1,0,0,1,0,0] origin=(0,0) (ViewportPaintable(Viewport<#document>))
-    [1] scroll (PaintableWithLines(BlockContainer<PRE>#out))
-      [2] clip=[0,0 100x100]
-        [3] scroll (PaintableWithLines(BlockContainer<DIV>#spacer))
+  spatial:
+    [s0] transform=[1,0,0,1,0,0] origin=(0,0) (Viewport<#document>)
+      [s1] scroll (Viewport<#document>)
+        [s2] scroll (BlockContainer<DIV>#scroller)
+  clips:
+    [c0 in s1] clip=[0,0 100x100] (BlockContainer<DIV>#scroller)
+  effects:
+    [e0 in s0] effects=[]
+
+ScrollNodes:
+ScrollNode scroll_node_index=s1 parent_scroll_node_index=s0 scrollport_rect=[0,0 800x600] min_scroll_offset=[0,0] max_scroll_offset=[0,1513] is_viewport=true
+ScrollNode scroll_node_index=s2 parent_scroll_node_index=s1 scrollport_rect=[0,0 100x100] min_scroll_offset=[0,0] max_scroll_offset=[0,400] is_viewport=false
+
+Layers (for a window server that shows tiles and filters what is below layers):
+  [L0] base space=viewport
+  [L2] vertical scroll bar #0 space=document region=[82,0 21x103]
 
 DisplayList:
-SaveLayer@0
-  CompositorWheelHitTestTarget@0 target_scroll_node_index=1 rect=[0,0 800x600]
-  CompositorScrollNode@0 scroll_node_index=1 parent_scroll_node_index=0 scrollport_rect=[0,0 800x600] max_scroll_offset=[0,1513] is_viewport=true
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=1 rect=[0,0 800x2113]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=1 rect=[0,0 800x2100]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=3 rect=[0,0 100x100]
-  CompositorScrollNode@1 scroll_node_index=3 parent_scroll_node_index=1 scrollport_rect=[0,0 100x100] max_scroll_offset=[0,400] is_viewport=false
-  CompositorWheelHitTestTarget@3 target_scroll_node_index=3 rect=[0,0 100x500]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=1 rect=[0,100 800x2000]
-  PaintScrollBar@1
-Restore@0
+L0 CompositorWheelHitTestTarget@s0/e0 target_scroll_node_index=s1 rect=[0,0 800x600] owner=Viewport<#document> phase=scroll-metadata
+L0 CompositorWheelHitTestTarget@s1/e0 target_scroll_node_index=s1 rect=[0,0 800x2113] owner=BlockContainer<HTML> phase=scroll-metadata
+L0 CompositorWheelHitTestTarget@s1/e0 target_scroll_node_index=s1 rect=[0,0 800x2100] owner=BlockContainer<BODY> phase=scroll-metadata
+L0 CompositorWheelHitTestTarget@s1/e0 target_scroll_node_index=s2 rect=[0,0 100x100] owner=BlockContainer<DIV>#scroller phase=scroll-metadata
+L0 CompositorWheelHitTestTarget@s2/c0/e0 target_scroll_node_index=s2 rect=[0,0 100x500] owner=BlockContainer<DIV>#spacer phase=scroll-metadata
+L0 CompositorWheelHitTestTarget@s1/e0 target_scroll_node_index=s1 rect=[0,100 800x2000] owner=BlockContainer<DIV>#page-spacer phase=scroll-metadata
+L0 CompositorScrollbar@s1/e0 scroll_node_index=s2 thumb_rect=[91,2 7x24] track_rect=[91,0 9x100] expanded_gutter_rect=[85,0 15x100] expanded_thumb_rect=[87,2 11x24] scroll_size=0.18 expanded_scroll_size=0.18 max_scroll_offset=400 vertical=true owner=BlockContainer<DIV>#scroller phase=overlay
+L2 PaintScrollBar@s1/e0 scroll_node_index=s2 thumb_rect=[91,2 7x24] track_rect=[91,0 9x100] expanded_gutter_rect=[85,0 15x100] scroll_size=0.18 thumb_color=rgba(0, 0, 0, 0.5) thumb_outline_color=rgba(255, 255, 255, 0.25) track_color=rgba(0, 0, 0, 0.098) vertical=true owner=BlockContainer<DIV>#scroller phase=overlay
 

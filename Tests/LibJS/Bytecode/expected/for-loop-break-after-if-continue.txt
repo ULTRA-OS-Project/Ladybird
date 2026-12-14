@@ -1,4 +1,4 @@
-$ba9d77cf for-loop-break-after-if-continue.js:11:1
+$cbc04819 for-loop-break-after-if-continue.js:11:1
   Registers: 7
   Blocks:    1
   Constants:
@@ -6,25 +6,33 @@ $ba9d77cf for-loop-break-after-if-continue.js:11:1
     [1] = Bool(false)
 
 block0:
-  [   0] GetGlobal dst:reg6, `bok`
-  [  10] Call dst:reg5, callee:reg6, this_value:Undefined, bok, arguments:[Bool(false)]
-  [  38] End value:reg5
+  [   0] Enter
+  [   1] Mov dst:reg5, src:Undefined
+  [   4] GetGlobal value_feedback:0, dst:reg6, `bok`
+  [   c] Call call_feedback:0, dst:reg5, callee:reg6, this_value:Undefined, arguments:[Bool(false)]
+  [  14] End value:reg5
 
 
-bok$3c12db64 for-loop-break-after-if-continue.js:6:9
+bok$346c9cc0 for-loop-break-after-if-continue.js:5:14
   Registers: 5
-  Blocks:    4
+  Blocks:    6
   Constants:
     [0] = Undefined
 
 block0:
-  [   0] JumpIf condition:arg0, true_target:block2, false_target:block3
+  [   0] Enter
 
 block1:
-  [  10] End value:Undefined
+  [   1] JumpFalse condition:arg0, target:block3
 
 block2:
-  [  18] Jump target:block0
+  [   7] Jump target:block4
 
 block3:
-  [  20] Jump target:block1
+  [   c] Jump target:block5
+
+block4:
+  [  11] JumpLoop target:block1
+
+block5:
+  [  16] End value:Undefined

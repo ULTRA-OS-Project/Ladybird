@@ -7,100 +7,156 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AllOf.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibWeb/Bindings/SVGGraphicsElement.h>
 #include <LibWeb/CSS/Parser/Parser.h>
-#include <LibWeb/CSS/UpdateStyle.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/ShadowRoot.h>
+#include <LibWeb/Geometry/DOMMatrix.h>
 #include <LibWeb/Geometry/DOMRect.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Layout/Node.h>
-#include <LibWeb/Painting/PaintStyle.h>
-#include <LibWeb/Painting/Paintable.h>
-#include <LibWeb/Painting/SVGForeignObjectPaintable.h>
-#include <LibWeb/Painting/SVGGraphicsPaintable.h>
-#include <LibWeb/Painting/SVGSVGPaintable.h>
+#include <LibWeb/Layout/Viewport.h>
+#include <LibWeb/Namespace.h>
+#include <LibWeb/Page/Page.h>
+#include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/SVG/AttributeNames.h>
-#include <LibWeb/SVG/AttributeParser.h>
+#include <LibWeb/SVG/AttributeParsing.h>
 #include <LibWeb/SVG/FragmentIdentifier.h>
-#include <LibWeb/SVG/SVGClipPathElement.h>
-#include <LibWeb/SVG/SVGGradientElement.h>
 #include <LibWeb/SVG/SVGGraphicsElement.h>
-#include <LibWeb/SVG/SVGMaskElement.h>
-#include <LibWeb/SVG/SVGPatternElement.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
-#include <LibWeb/SVG/SVGSymbolElement.h>
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 
 namespace Web::SVG {
 
-SVGGraphicsElement::SVGGraphicsElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGElement(document, move(qualified_name))
+SVGGraphicsElement::SVGGraphicsElement(DOM::RustMadePrefix prefix)
+    : SVGElement(prefix)
 {
+}
+
+void SVGGraphicsElement::visit_edges(Cell::Visitor& visitor)
+{
+    Base::visit_edges(visitor);
+    visitor.visit(m_required_extensions);
+    visitor.visit(m_system_language);
+    visitor.visit(m_transform);
 }
 
 void SVGGraphicsElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
     Base::attribute_changed(name, old_value, value, namespace_);
 
-    if (name == AttributeNames::transform) {
-        auto transform_list = AttributeParser::parse_transform(value.value_or({}));
-        if (transform_list.has_value())
-            m_transform = transform_from_transform_list(*transform_list);
-        set_needs_layout_update(DOM::SetNeedsLayoutReason::SVGGraphicsElementTransformChange);
+    // https://svgwg.org/svg2-draft/types.html#SynchronizingReflectedValues
+    // Whenever a reflected content attribute's base value changes, then the reflecting object must be synchronized,
+    // immediately after the value changed.
+    if (namespace_.has_value())
+        return;
+    if (name == AttributeNames::requiredExtensions || name == AttributeNames::systemLanguage) {
+        if (name == AttributeNames::requiredExtensions && m_required_extensions)
+            m_required_extensions->synchronize();
+        else if (name == AttributeNames::systemLanguage && m_system_language)
+            m_system_language->synchronize();
+
+        // NB: Whether the conditional processing attributes evaluate to true decides whether the element has a box.
+        CSS::record_element_box_kind(*this);
+        set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::StyleChange);
+        return;
     }
+    if (name == AttributeNames::transform && m_transform)
+        m_transform->synchronize();
 }
 
-Optional<Painting::PaintStyle> SVGGraphicsElement::svg_paint_computed_value_to_gfx_paint_style(SVGPaintContext const& paint_context, Optional<CSS::SVGPaint> const& paint_value, DisplayListRecordingContext* recording_context) const
+// https://svgwg.org/svg2-draft/struct.html#ConditionalProcessingRequiredExtensionsAttribute
+static bool required_extensions_evaluate_to_true(Utf16String const& value)
 {
-    // FIXME: This entire function is an ad-hoc hack:
-    if (!paint_value.has_value() || !paint_value->is_url())
-        return {};
-    if (auto gradient = try_resolve_url_to<SVG::SVGGradientElement const>(paint_value->as_url())) {
-        CSS::update_style_for_subtree_including_display_none(const_cast<DOM::Document&>(document()), *gradient);
-        return gradient->to_gfx_paint_style(paint_context);
-    }
-    if (auto pattern = try_resolve_url_to<SVG::SVGPatternElement const>(paint_value->as_url())) {
-        CSS::update_style_for_subtree_including_display_none(const_cast<DOM::Document&>(document()), *pattern);
-        if (recording_context && layout_node())
-            return pattern->to_gfx_paint_style(paint_context, *recording_context, *layout_node());
-    }
-    return {};
+    // The value is a list of URL references which identify the required extensions, with the individual values
+    // separated by white space. Determines whether all of the named extensions are supported by the user agent. If all
+    // of the given extensions are supported, then the attribute evaluates to true; otherwise, the current element and
+    // its children are skipped and thus will not be rendered.
+    // If a null string or empty string value is given to attribute ‘requiredExtensions’, the attribute evaluates to
+    // "false".
+    auto extensions = SVGStringList::parse(value, SVGStringList::Separator::Whitespace);
+    if (extensions.is_empty())
+        return false;
+
+    // INTEROP: Other browsers treat the HTML and MathML namespaces as supported extensions, since their content can be
+    //          embedded with foreignObject.
+    return all_of(extensions, [](auto const& extension) {
+        return extension == Namespace::HTML || extension == Namespace::MathML;
+    });
 }
 
-// NB: SVG property accessors below are called during painting.
-Optional<Painting::PaintStyle> SVGGraphicsElement::fill_paint_style(SVGPaintContext const& paint_context, DisplayListRecordingContext* recording_context) const
+// https://svgwg.org/svg2-draft/struct.html#ConditionalProcessingSystemLanguageAttribute
+static bool system_language_evaluates_to_true(Utf16String const& value)
 {
-    if (!unsafe_layout_node())
-        return {};
-    return svg_paint_computed_value_to_gfx_paint_style(paint_context, unsafe_layout_node()->computed_values().fill(), recording_context);
+    // If a null string or empty string value is given to attribute ‘systemLanguage’, the attribute evaluates to
+    // "false".
+    if (value.is_empty())
+        return false;
+
+    // Evaluates to "true" if one of the language tags indicated by user preferences is a case-insensitive match of one
+    // of the language tags given in the value of this parameter, or if one of the language tags indicated by user
+    // preferences is a case-insensitive prefix of one of the language tags given in the value of this parameter such
+    // that the first tag character following the prefix is "-".
+    auto language_tags = SVGStringList::parse(value, SVGStringList::Separator::Comma);
+    auto loader_config = current_loader_config();
+    for (auto const& preferred_language : loader_config->config.preferred_languages) {
+        auto preferred_tag = Utf16String::from_utf8(preferred_language);
+        for (auto const& language_tag : language_tags) {
+            if (language_tag.equals_ignoring_ascii_case(preferred_tag))
+                return true;
+            if (language_tag.length_in_code_units() > preferred_tag.length_in_code_units()
+                && language_tag.code_unit_at(preferred_tag.length_in_code_units()) == '-'
+                && language_tag.utf16_view().substring_view(0, preferred_tag.length_in_code_units()).equals_ignoring_ascii_case(preferred_tag))
+                return true;
+        }
+    }
+
+    // Evaluates to "false" otherwise.
+    return false;
 }
 
-Optional<Painting::PaintStyle> SVGGraphicsElement::stroke_paint_style(SVGPaintContext const& paint_context, DisplayListRecordingContext* recording_context) const
+bool SVGGraphicsElement::conditional_processing_attributes_evaluate_to_true() const
 {
-    if (!unsafe_layout_node())
-        return {};
-    return svg_paint_computed_value_to_gfx_paint_style(paint_context, unsafe_layout_node()->computed_values().stroke(), recording_context);
+    // If the attribute is not present, then it implicitly evaluates to "true".
+    if (auto required_extensions = attribute(AttributeNames::requiredExtensions); required_extensions.has_value() && !required_extensions_evaluate_to_true(*required_extensions))
+        return false;
+    if (auto system_language = attribute(AttributeNames::systemLanguage); system_language.has_value() && !system_language_evaluates_to_true(*system_language))
+        return false;
+    return true;
+}
+
+extern "C" {
+// Called by Bindings/Rust/src/svg/svg_graphics_element.rs.
+WEB_API SVGStringList* web_svg_graphics_element_tests_list(SVGGraphicsElement*, SVGGraphicsElement::TestsList, SVGStringList* list_to_keep);
+}
+
+// Returns the list of SVGTests that the element keeps, after it keeps the given list if it has none.
+SVGStringList* web_svg_graphics_element_tests_list(SVGGraphicsElement* element, SVGGraphicsElement::TestsList which, SVGStringList* list_to_keep)
+{
+    return element->tests_list(which, list_to_keep).ptr();
+}
+
+GC::Ptr<SVGStringList> SVGGraphicsElement::tests_list(TestsList which, GC::Ptr<SVGStringList> list_to_keep)
+{
+    auto& list = which == TestsList::RequiredExtensions ? m_required_extensions : m_system_language;
+    if (!list)
+        list = list_to_keep;
+    return list;
 }
 
 GC::Ptr<DOM::Element> SVGGraphicsElement::resolve_url_to_element(CSS::URL const& url) const
 {
     // FIXME: Complete and use the entire URL, not just the fragment.
-    if (auto fragment_offset = url.url().find_byte_offset('#'); fragment_offset.has_value()) {
-        auto fragment_string = MUST(url.url().substring_from_byte_offset_with_shared_superstring(fragment_offset.value() + 1));
+    if (auto fragment_offset = Utf16View { url.url() }.find_code_unit_offset('#'); fragment_offset.has_value()) {
+        auto fragment_string = url.url().substring_view(fragment_offset.value() + 1);
         return resolve_fragment_identifier_to_element(decode_fragment_identifier(fragment_string));
     }
 
     return {};
-}
-
-GC::Ptr<DOM::Element> SVGGraphicsElement::resolve_url_to_element(Utf16String const& url_string) const
-{
-    auto url = document().encoding_parse_url(url_string);
-    if (!url.has_value() || !url->fragment().has_value())
-        return {};
-    return resolve_fragment_identifier_to_element(decode_fragment_identifier(*url->fragment()));
 }
 
 GC::Ptr<DOM::Element> SVGGraphicsElement::resolve_fragment_identifier_to_element(Utf16String const& fragment) const
@@ -115,44 +171,6 @@ GC::Ptr<DOM::Element> SVGGraphicsElement::resolve_fragment_identifier_to_element
     }
 
     return {};
-}
-
-GC::Ptr<SVG::SVGMaskElement const> SVGGraphicsElement::mask() const
-{
-    // NB: unsafe_layout_node() because this is called during painting to resolve SVG references.
-    auto const& mask_reference = unsafe_layout_node()->computed_values().mask();
-    if (!mask_reference.has_value())
-        return {};
-    return try_resolve_url_to<SVG::SVGMaskElement const>(mask_reference->url());
-}
-
-GC::Ptr<SVG::SVGClipPathElement const> SVGGraphicsElement::clip_path() const
-{
-    // NB: unsafe_layout_node() because this is called during painting to resolve SVG references.
-    auto const& clip_path_reference = unsafe_layout_node()->computed_values().clip_path();
-    if (!clip_path_reference.has_value() || !clip_path_reference->is_url())
-        return {};
-    return try_resolve_url_to<SVG::SVGClipPathElement const>(clip_path_reference->url());
-}
-
-GC::Ptr<SVG::SVGPatternElement const> SVGGraphicsElement::fill_pattern() const
-{
-    if (!unsafe_layout_node())
-        return {};
-    auto const& fill = unsafe_layout_node()->computed_values().fill();
-    if (!fill.has_value() || !fill->is_url())
-        return {};
-    return try_resolve_url_to<SVG::SVGPatternElement const>(fill->as_url());
-}
-
-GC::Ptr<SVG::SVGPatternElement const> SVGGraphicsElement::stroke_pattern() const
-{
-    if (!unsafe_layout_node())
-        return {};
-    auto const& stroke = unsafe_layout_node()->computed_values().stroke();
-    if (!stroke.has_value() || !stroke->is_url())
-        return {};
-    return try_resolve_url_to<SVG::SVGPatternElement const>(stroke->as_url());
 }
 
 Gfx::AffineTransform transform_from_transform_list(ReadonlySpan<Transform> transform_list)
@@ -188,182 +206,6 @@ Gfx::AffineTransform transform_from_transform_list(ReadonlySpan<Transform> trans
     return affine_transform;
 }
 
-static FillRule to_svg_fill_rule(CSS::FillRule fill_rule)
-{
-    switch (fill_rule) {
-    case CSS::FillRule::Nonzero:
-        return FillRule::Nonzero;
-    case CSS::FillRule::Evenodd:
-        return FillRule::Evenodd;
-    default:
-        VERIFY_NOT_REACHED();
-    }
-}
-
-Optional<FillRule> SVGGraphicsElement::fill_rule() const
-{
-    if (!unsafe_layout_node())
-        return {};
-    return to_svg_fill_rule(unsafe_layout_node()->computed_values().fill_rule());
-}
-
-Optional<ClipRule> SVGGraphicsElement::clip_rule() const
-{
-    if (!unsafe_layout_node())
-        return {};
-    return to_svg_fill_rule(unsafe_layout_node()->computed_values().clip_rule());
-}
-
-Optional<Gfx::Color> SVGGraphicsElement::fill_color() const
-{
-    if (!unsafe_layout_node())
-        return {};
-
-    auto paint = unsafe_layout_node()->computed_values().fill();
-    if (!paint.has_value())
-        return {};
-
-    if (paint->is_url())
-        return paint->fallback_color();
-
-    return paint->as_color();
-}
-
-Optional<Gfx::Color> SVGGraphicsElement::stroke_color() const
-{
-    if (!unsafe_layout_node())
-        return {};
-
-    auto paint = unsafe_layout_node()->computed_values().stroke();
-    if (!paint.has_value())
-        return {};
-
-    if (paint->is_url())
-        return paint->fallback_color();
-
-    return paint->as_color();
-}
-
-Optional<float> SVGGraphicsElement::fill_opacity() const
-{
-    if (!unsafe_layout_node())
-        return {};
-    return unsafe_layout_node()->computed_values().fill_opacity();
-}
-
-CSS::PaintOrderList SVGGraphicsElement::paint_order() const
-{
-    if (!unsafe_layout_node())
-        return CSS::InitialValues::paint_order();
-    return unsafe_layout_node()->computed_values().paint_order();
-}
-
-Optional<CSS::StrokeLinecap> SVGGraphicsElement::stroke_linecap() const
-{
-    if (!unsafe_layout_node())
-        return {};
-    return unsafe_layout_node()->computed_values().stroke_linecap();
-}
-
-Optional<CSS::StrokeLinejoin> SVGGraphicsElement::stroke_linejoin() const
-{
-    if (!unsafe_layout_node())
-        return {};
-    return unsafe_layout_node()->computed_values().stroke_linejoin();
-}
-
-Optional<double> SVGGraphicsElement::stroke_miterlimit() const
-{
-    if (!unsafe_layout_node())
-        return {};
-    return unsafe_layout_node()->computed_values().stroke_miterlimit();
-}
-
-Optional<float> SVGGraphicsElement::stroke_opacity() const
-{
-    if (!unsafe_layout_node())
-        return {};
-    return unsafe_layout_node()->computed_values().stroke_opacity();
-}
-
-float SVGGraphicsElement::resolve_relative_to_viewport_size(CSS::LengthPercentage const& length_percentage) const
-{
-    // FIXME: Converting to pixels isn't really correct - values should be in "user units"
-    //        https://svgwg.org/svg2-draft/coords.html#TermUserUnits
-    // Resolved relative to the "Scaled viewport size": https://www.w3.org/TR/2017/WD-fill-stroke-3-20170413/#scaled-viewport-size
-    // FIXME: This isn't right, but it's something.
-    CSSPixels viewport_width = 0;
-    CSSPixels viewport_height = 0;
-    if (auto* svg_svg_element = first_flat_tree_ancestor_of_type<SVGSVGElement>()) {
-        if (auto svg_svg_layout_node = svg_svg_element->unsafe_layout_node()) {
-            viewport_width = svg_svg_layout_node->computed_values().width().to_px(0);
-            viewport_height = svg_svg_layout_node->computed_values().height().to_px(0);
-        }
-    }
-    auto scaled_viewport_size = (viewport_width + viewport_height) * CSSPixels(0.5);
-    return length_percentage.to_px(scaled_viewport_size).to_double();
-}
-
-Vector<float> SVGGraphicsElement::stroke_dasharray() const
-{
-    if (!unsafe_layout_node())
-        return {};
-
-    Vector<float> dasharray;
-    for (auto const& value : unsafe_layout_node()->computed_values().stroke_dasharray()) {
-        value.visit(
-            [&](CSS::LengthPercentage const& length_percentage) {
-                dasharray.append(resolve_relative_to_viewport_size(length_percentage));
-            },
-            [&](float number) {
-                dasharray.append(number);
-            });
-    }
-
-    // https://svgwg.org/svg2-draft/painting.html#StrokeDashing
-    // If the list has an odd number of values, then it is repeated to yield an even number of values.
-    if (dasharray.size() % 2 == 1)
-        dasharray.extend(dasharray);
-
-    // If any value in the list is negative, the <dasharray> value is invalid. If all of the values in the list are zero, then the stroke is rendered as a solid line without any dashing.
-    bool all_zero = true;
-    for (auto& value : dasharray) {
-        if (value < 0)
-            return {};
-        if (value != 0)
-            all_zero = false;
-    }
-    if (all_zero)
-        return {};
-
-    return dasharray;
-}
-
-Optional<float> SVGGraphicsElement::stroke_dashoffset() const
-{
-    if (!unsafe_layout_node())
-        return {};
-    return resolve_relative_to_viewport_size(unsafe_layout_node()->computed_values().stroke_dashoffset());
-}
-
-Optional<float> SVGGraphicsElement::stroke_width() const
-{
-    if (!unsafe_layout_node())
-        return {};
-    return resolve_relative_to_viewport_size(unsafe_layout_node()->computed_values().stroke_width());
-}
-
-static Painting::SVGGraphicsPaintable::ComputedTransforms const* computed_svg_transforms_of(Painting::Paintable const& paintable)
-{
-    if (auto const* svg_graphics_paintable = as_if<Painting::SVGGraphicsPaintable>(paintable))
-        return &svg_graphics_paintable->computed_transforms();
-    if (auto const* svg_foreign_object_paintable = as_if<Painting::SVGForeignObjectPaintable>(paintable))
-        return &svg_foreign_object_paintable->computed_transforms();
-    if (auto const* svg_svg_paintable = as_if<Painting::SVGSVGPaintable>(paintable))
-        return &svg_svg_paintable->computed_transforms();
-    return nullptr;
-}
-
 // https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getBBox
 WebIDL::ExceptionOr<GC::Ref<Geometry::DOMRect>> SVGGraphicsElement::get_b_box(Bindings::SVGBoundingBoxOptions const&)
 {
@@ -379,83 +221,164 @@ WebIDL::ExceptionOr<GC::Ref<Geometry::DOMRect>> SVGGraphicsElement::get_b_box(Bi
     //        SVG coordinate space (before any viewbox or other transformations), so it should be possible to
     //        calculate this from SVG geometry without a full layout tree (at least for simple cases).
     //        See: https://svgwg.org/svg2-draft/coords.html#BoundingBoxes
+    Layout::ForcedReadScope read { document() };
     document().update_layout_if_needed_for_node(*this, DOM::UpdateLayoutReason::SVGGraphicsElementGetBBox);
-    if (!layout_node())
+    auto const* self_layout_node = layout_node(read);
+    if (!self_layout_node)
         return Geometry::DOMRect::create();
-    // Invert the SVG -> screen space transform.
+
     auto owner_svg_element = this->owner_svg_element();
-
-    // The outermost svg element has no ancestor svg element to measure against; per the bounding box
-    // algorithm its bounding box is the union of its children's bounding boxes in its own user
-    // coordinate system (i.e. with the viewBox transform undone, but each child's own transforms kept).
-    if (!owner_svg_element) {
-        if (!is<SVGSVGElement>(*this))
-            return Geometry::DOMRect::create();
-        auto self_paintable = paintable_box();
-        if (!self_paintable)
-            return Geometry::DOMRect::create();
-        auto viewport_origin = self_paintable->absolute_rect().location().to_type<float>();
-        Gfx::FloatRect united_rect;
-        self_paintable->for_each_child([&](Painting::Paintable const& child) {
-            auto child_rect = child.absolute_rect().to_type<float>().translated(-viewport_origin);
-            if (auto const* transforms = computed_svg_transforms_of(child)) {
-                if (auto inverse = transforms->svg_to_viewbox_transform().inverse(); inverse.has_value())
-                    child_rect = inverse->map(child_rect);
-            }
-            united_rect.unite(child_rect);
-            return IterationDecision::Continue;
-        });
-        if (united_rect.is_empty())
-            return Geometry::DOMRect::create();
-        return Geometry::DOMRect::create(united_rect);
-    }
-
-    // Invert the SVG -> screen space transform.
-    auto owner_paintable = owner_svg_element->paintable_box();
-    auto self_paintable = paintable_box();
-    if (!owner_paintable || !self_paintable) {
-        // Throw only for non-rendered *graphics* elements where geometry isn't computable
-        // (e.g. elements inside <marker>, <pattern>, etc.).
-        if (is<SVGSVGElement>(*this))
-            return Geometry::DOMRect::create();
-        return WebIDL::InvalidStateError::create(
-            HTML::relevant_realm(*this),
-            "Element is not rendered and geometry is not computable"_utf16);
-    }
-
-    auto svg_rect = owner_paintable->absolute_rect();
-    auto rect = self_paintable->absolute_rect().to_type<float>().translated(-svg_rect.location().to_type<float>());
-    // An element with a non-positive geometry dimension is not rendered and
-    // therefore contributes an empty bounding box, regardless of its
-    // positioning rectangle's origin.
-    if (rect.width() <= 0 || rect.height() <= 0)
+    if (owner_svg_element) {
+        auto const* owner_layout_node = owner_svg_element->layout_node(read);
+        if (!owner_layout_node || !Painting::has_committed_box(*owner_layout_node) || !Painting::has_committed_box(*self_layout_node)) {
+            // Throw only for non-rendered *graphics* elements where geometry isn't computable
+            // (e.g. elements inside <marker>, <pattern>, etc.).
+            if (is<SVGSVGElement>(*this))
+                return Geometry::DOMRect::create();
+            return WebIDL::InvalidStateError::create("Element is not rendered and geometry is not computable"_utf16);
+        }
+    } else if (!is<SVGSVGElement>(*this)) {
         return Geometry::DOMRect::create();
-    if (auto const* transforms = computed_svg_transforms_of(*self_paintable)) {
-        auto inv = transforms->svg_to_css_pixels_transform().inverse();
-        if (inv.has_value())
-            rect = inv->map(rect);
     }
-    return Geometry::DOMRect::create(rect);
+
+    // https://svgwg.org/svg2-draft/coords.html#BoundingBoxes
+    // NB: Layout commits each element's object bounding box in its user coordinate system: a shape's path, the glyph
+    //     cells of text, and for a container, including the outermost svg element, the union of its children's, each
+    //     through the child's own transform. A foreign object's box comes from a layout of its own, which commits no SVG
+    //     geometry; the box is its bounding box.
+    auto geometry = Painting::svg_geometry(*self_layout_node);
+    if (!geometry.has_value() && !owner_svg_element)
+        return Geometry::DOMRect::create();
+    auto bounding_box = geometry.has_value() ? geometry->object_bounding_box : Painting::absolute_rect(*self_layout_node).to_type<float>();
+    // An element other than a shape or a container with a non-positive geometry dimension is not rendered and
+    // therefore contributes an empty bounding box, regardless of its positioning rectangle's origin.
+    auto kind = self_layout_node->kind();
+    if (kind != Layout::RustFFI::NodeKind::SVGGeometryBox && kind != Layout::RustFFI::NodeKind::SVGGraphicsBox && bounding_box.is_empty())
+        return Geometry::DOMRect::create();
+    return Geometry::DOMRect::create(bounding_box);
 }
 
-GC::Ref<SVGAnimatedTransformList> SVGGraphicsElement::transform() const
+// https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__transform
+GC::Ref<SVGAnimatedTransformList> SVGGraphicsElement::transform()
 {
-    dbgln("(STUBBED) SVGGraphicsElement::transform(). Called on: {}", debug_description());
-    auto base_val = SVGTransformList::create(ReadOnlyList::Yes);
-    auto anim_val = SVGTransformList::create(ReadOnlyList::Yes);
-    return SVGAnimatedTransformList::create(base_val, anim_val);
+    // The transform IDL attribute reflects the computed value of the transform property and its corresponding
+    // ‘transform’ presentation attribute.
+    // FIXME: Reflect the computed value of the transform property rather than only the presentation attribute.
+    if (!m_transform)
+        m_transform = SVGAnimatedTransformList::create(*this, AttributeNames::transform);
+    return *m_transform;
 }
 
+// https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getScreenCTM
 GC::Ptr<Geometry::DOMMatrix> SVGGraphicsElement::get_screen_ctm()
 {
-    dbgln("(STUBBED) SVGGraphicsElement::get_screen_ctm(). Called on: {}", debug_description());
-    return Geometry::DOMMatrix::create();
+    // 1. If the current element is not in the document, then return null.
+    if (!is_connected())
+        return {};
+
+    Layout::ForcedReadScope read { document() };
+    document().update_layout_if_needed_for_node(*this, DOM::UpdateLayoutReason::SVGGraphicsElementGetScreenCTM);
+
+    // 2. If the current element is a non-rendered element, and the UA is not able to resolve the style of the element,
+    //    then return null.
+    //
+    // NB: We currently require committed box data connected to the document's visual-context tree to compute this matrix.
+    //     This also excludes geometry in resource-only subtrees such as masks, clip paths, and patterns.
+    auto const* layout_node = this->layout_node(read);
+    if (!layout_node || !Painting::has_committed_box(*layout_node) || !document().has_committed_viewport_box())
+        return {};
+
+    // 3. Let ctm be a matrix that transforms the coordinate space of the current element (including its transform
+    //    property) to the coordinate space of the document's viewport.
+    //
+    // NB: An SVG viewport's current user coordinate system is the space produced by its viewBox transform, which is the
+    //     coordinate system recorded for its descendants. Other graphics elements use their own accumulated context so
+    //     their transform property is included exactly once.
+    auto viewport_mapping = Painting::viewport_mapping(document());
+    if (!Painting::has_accumulated_visual_context(*layout_node))
+        return {};
+
+    auto visual_context = Painting::svg_viewport_transform(*layout_node).has_value()
+        ? Painting::accumulated_visual_context_for_descendants(*layout_node)
+        : Painting::accumulated_visual_context(*layout_node);
+    Gfx::FloatMatrix4x4 ctm;
+    Layout::RustFFI::viewport_mapping_matrix_to_viewport(viewport_mapping, visual_context.spatial, Layout::RustFFI::ViewportSpace::LayoutViewport, &ctm);
+
+    // NB: Accumulated visual-context matrices operate in device-pixel space. Conjugate the matrix by the device scale
+    //     to expose CSS-pixel coordinates through the DOM API, then project any 3D transform onto the SVG plane.
+    auto device_scale = static_cast<float>(document().page().client().device_pixels_per_css_pixel());
+    auto css_to_device_scale = Gfx::scale_matrix(Vector3 { device_scale, device_scale, device_scale });
+    auto device_to_css_scale = Gfx::scale_matrix(Vector3 { 1 / device_scale, 1 / device_scale, 1 / device_scale });
+    ctm = device_to_css_scale * ctm * css_to_device_scale;
+    ctm = Gfx::extract_2d_affine_transform(Gfx::flattened(ctm)).to_matrix();
+
+    // 4. Return a newly created, detached DOMMatrix object that represents the same matrix as ctm.
+    return Geometry::DOMMatrix::create(ctm);
 }
 
+// https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getCTM
 GC::Ptr<Geometry::DOMMatrix> SVGGraphicsElement::get_ctm()
 {
-    dbgln("(STUBBED) SVGGraphicsElement::get_ctm(). Called on: {}", debug_description());
-    return Geometry::DOMMatrix::create();
+    // 1. If the current element is not in the document, then return null.
+    if (!is_connected())
+        return {};
+
+    Layout::ForcedReadScope read { document() };
+    document().update_layout_if_needed_for_node(*this, DOM::UpdateLayoutReason::SVGGraphicsElementGetCTM);
+
+    // 2. If the current element is a non-rendered element, and the UA is not able to resolve the style of the element,
+    //    then return null.
+    // NB: We require committed box data for the current element and each of its ancestors up to the element ctm
+    //     transforms to, which also excludes geometry in resource-only subtrees such as masks, clip paths, and patterns.
+    auto const* layout_node = this->layout_node(read);
+    if (!layout_node || !Painting::has_committed_box(*layout_node))
+        return {};
+
+    // 3. Let ctm be a matrix determined based on what the current element is:
+    // -> the current element is the outermost svg element
+    //    ctm is a matrix that transforms the coordinate space of the ‘svg’ (including its transform property) to the
+    //    coordinate space of the document's viewport. The matrix includes the transforms produced by the ‘viewBox’ and
+    //    ‘preserveAspectRatio’ attributes, the transform property, and any transform due to currentScale and
+    //    currentTranslate properties on the SVGSVGElement.
+    // AD-HOC: Like Blink and WebKit, transform to the coordinate space of the svg element's SVG viewport instead, which
+    //         leaves only the transform produced by the viewBox and preserveAspectRatio attributes. Gecko returns null.
+    // -> any other element
+    //    ctm is a matrix that transforms the coordinate space of the current element (including its transform property)
+    //    to the coordinate space of its closest ancestor viewport-establishing element (also including its transform
+    //    property).
+    // NB: Like Blink and WebKit, the coordinate space of an svg element includes the transforms produced by its position
+    //     and its viewBox attribute.
+    auto outermost_svg_element = this->outermost_svg_element();
+    GC::Ptr<DOM::Node const> target = this;
+    if (outermost_svg_element.ptr() != this)
+        target = viewport_element();
+    if (!target)
+        return {};
+
+    Gfx::AffineTransform ctm;
+    for (auto const* node = layout_node;; node = node->parent()) {
+        if (!node || !Painting::has_committed_box(*node))
+            return {};
+
+        Gfx::AffineTransform local_transform;
+        auto viewport_transform = Painting::svg_viewport_transform(*node);
+        if (node->dom_node() == outermost_svg_element.ptr()) {
+            local_transform = viewport_transform.value_or({});
+        } else {
+            local_transform = Painting::svg_element_transform(*node);
+            if (viewport_transform.has_value()) {
+                local_transform.translate(Painting::absolute_rect(*node).location().to_type<float>());
+                local_transform.multiply(*viewport_transform);
+            }
+        }
+        ctm = local_transform.multiply(ctm);
+
+        if (node->dom_node() == target.ptr())
+            break;
+    }
+
+    // 4. Return a newly created, detached DOMMatrix object that represents the same matrix as ctm.
+    return Geometry::DOMMatrix::create(ctm.to_matrix());
 }
 
 }

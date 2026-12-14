@@ -1,4 +1,4 @@
-[Exposed=Window]
+[Exposed=Window, ImplementedIn=Rust]
 interface PageSwapEvent : Event {
     constructor(DOMString type, optional PageSwapEventInit eventInitDict = {});
     readonly attribute NavigationActivation? activation;

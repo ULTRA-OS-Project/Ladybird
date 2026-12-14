@@ -5,9 +5,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/LexicalPath.h>
+#include <AK/ScopeGuard.h>
 #include <LibCore/File.h>
 #include <LibCore/System.h>
 
+#include <sys/file.h>
 #include <unistd.h>
 
 namespace Core {
@@ -50,10 +53,10 @@ int File::open_mode_to_options(OpenMode mode)
 
 ErrorOr<void> File::open_path(StringView filename, mode_t permissions)
 {
-    VERIFY(m_fd == -1);
+    VERIFY(!m_handle.is_valid());
     auto flags = open_mode_to_options(m_mode);
 
-    m_fd = TRY(System::open(filename, flags, permissions));
+    m_handle = Handle::adopt(TRY(System::open(filename, flags, permissions)));
     return {};
 }
 
@@ -63,7 +66,7 @@ ErrorOr<Bytes> File::read_some(Bytes buffer)
         return Error::from_errno(EBADF);
     }
 
-    auto nread = TRY(System::read(m_fd, buffer));
+    auto nread = TRY(System::read(fd(), buffer));
     m_last_read_was_eof = nread == 0;
     m_file_offset += nread;
     return buffer.trim(nread);
@@ -76,7 +79,7 @@ ErrorOr<size_t> File::write_some(ReadonlyBytes buffer)
         return Error::from_errno(EBADF);
     }
 
-    auto nwritten = TRY(System::write(m_fd, buffer));
+    auto nwritten = TRY(System::write(fd(), buffer));
     m_file_offset += nwritten;
     return nwritten;
 }
@@ -98,7 +101,7 @@ ErrorOr<size_t> File::seek(i64 offset, SeekMode mode)
         VERIFY_NOT_REACHED();
     }
 
-    size_t seek_result = TRY(System::lseek(m_fd, offset, syscall_mode));
+    size_t seek_result = TRY(System::lseek(fd(), offset, syscall_mode));
     m_file_offset = seek_result;
     m_last_read_was_eof = false;
     return seek_result;
@@ -110,17 +113,31 @@ ErrorOr<void> File::truncate(size_t length)
         return Error::from_string_literal("Length is larger than the maximum supported length");
 
     m_file_offset = min(length, m_file_offset);
-    return System::ftruncate(m_fd, length);
+    return System::ftruncate(fd(), length);
 }
 
 ErrorOr<struct stat> File::stat() const
 {
-    return System::fstat(m_fd);
+    return System::fstat(fd());
+}
+
+ErrorOr<bool> File::try_lock_until_closed()
+{
+    if (flock(fd(), LOCK_EX | LOCK_NB) == 0)
+        return true;
+    if (errno == EWOULDBLOCK)
+        return false;
+    return Error::from_syscall("flock"sv, errno);
 }
 
 ErrorOr<struct stat> File::stat(StringView path)
 {
     return System::stat(path);
+}
+
+ErrorOr<struct stat> File::fstat(Handle const& handle)
+{
+    return System::fstat(handle.fd());
 }
 
 ErrorOr<struct stat> File::fstat(int fd)
@@ -131,6 +148,56 @@ ErrorOr<struct stat> File::fstat(int fd)
 ErrorOr<void> File::set_blocking(bool enabled)
 {
     return System::set_socket_blocking(fd(), enabled);
+}
+
+ErrorOr<NonnullOwnPtr<File>> File::open_regular_file_or_directory(StringView canonical_path)
+{
+    // Intermediate directories need search permission, not read permission.
+#if defined(O_PATH)
+    static constexpr int directory_options = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#elif defined(O_SEARCH)
+    static constexpr int directory_options = O_SEARCH | O_NOFOLLOW | O_CLOEXEC;
+#else
+    static constexpr int directory_options = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#endif
+    static constexpr int file_options = O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC;
+
+    auto is_regular_file_or_directory = [](struct stat const& stat) {
+        return S_ISREG(stat.st_mode) || S_ISDIR(stat.st_mode);
+    };
+
+    LexicalPath lexical_path { canonical_path };
+    if (!lexical_path.is_absolute())
+        return Error::from_errno(EINVAL);
+    auto const& components = lexical_path.parts_view();
+
+    int fd = -1;
+    if (components.is_empty()) {
+        fd = TRY(System::open("/"sv, file_options));
+    } else {
+        int directory_fd = TRY(System::open("/"sv, directory_options));
+        ScopeGuard close_directory = [&] { (void)System::close(directory_fd); };
+        for (size_t i = 0; i + 1 < components.size(); ++i) {
+            auto next_directory_fd = TRY(System::openat(directory_fd, components[i], directory_options));
+            (void)System::close(directory_fd);
+            directory_fd = next_directory_fd;
+        }
+
+        if (!is_regular_file_or_directory(TRY(System::fstatat(directory_fd, components.last(), AT_SYMLINK_NOFOLLOW))))
+            return Error::from_errno(EACCES);
+        fd = TRY(System::openat(directory_fd, components.last(), file_options));
+    }
+
+    auto file_or_error = adopt_fd(fd, OpenMode::Read);
+    if (file_or_error.is_error()) {
+        (void)System::close(fd);
+        return file_or_error.release_error();
+    }
+    auto file = file_or_error.release_value();
+    if (!is_regular_file_or_directory(TRY(file->stat())))
+        return Error::from_errno(EACCES);
+    TRY(file->set_blocking(true));
+    return file;
 }
 
 }

@@ -10,8 +10,14 @@
 #include <AK/Types.h>
 #include <LibGC/Ptr.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/PixelUnits.h>
 #include <LibWeb/TextAffinity.h>
+#include <LibWebCommon/PixelUnits.h>
+
+namespace Web::Layout::RustFFI {
+
+struct FfiInlineLine;
+
+}
 
 namespace Web::Selection {
 
@@ -31,6 +37,8 @@ enum class SelectionGranularity : u8 {
     Line,
     Page,
     LineBoundary,
+    ParagraphBoundary,
+    PhysicalLineBoundary,
     // The boundary of the active editing host, which is the effective document for contenteditable navigation.
     DocumentBoundary,
 };
@@ -42,6 +50,10 @@ struct CaretLocation {
     size_t offset { 0 };
     TextAffinity affinity { TextAffinity::Downstream };
 };
+
+// One grapheme step in the text. At a soft wrap, the offset has a caret position at the end of the earlier line and at
+// the start of the next, and a step visits both.
+Optional<CaretLocation> location_after_character_step(DOM::Text&, size_t offset, TextAffinity, SelectionDirection);
 
 // Resolves visible caret positions without mutating Selection. Editing operations use this service to share the same
 // model of rendered text, atomic inline content, empty lines, and editing-host boundaries as keyboard navigation.
@@ -61,7 +73,10 @@ public:
 private:
     Optional<CaretLocation> move_to_adjacent_caret_host(CaretLocation const&, SelectionDirection);
     Optional<CaretLocation> move_to_editing_host_boundary(CaretLocation const&, SelectionDirection);
+    Optional<CaretLocation> move_to_paragraph_boundary(CaretLocation const&, SelectionDirection);
     Optional<CaretLocation> move_by_page(CaretLocation const&, SelectionDirection, CSSPixels inline_coordinate);
+    Optional<CaretLocation> position_on_adjacent_line(CaretLocation const&, SelectionDirection, CSSPixels inline_coordinate);
+    Optional<CaretLocation> first_position_on_another_line(CaretLocation const&, DOM::Node& editing_host, SelectionDirection, Layout::RustFFI::FfiInlineLine const* line);
     Optional<CaretLocation> move_by_word(CaretLocation const&, SelectionAlteration, SelectionDirection);
     GC::Ptr<DOM::Node> adjacent_caret_host(DOM::Node&, DOM::Node& editing_host, SelectionDirection);
     Optional<CaretLocation> location_before_atomic_inline(DOM::Node&, SelectionAlteration);

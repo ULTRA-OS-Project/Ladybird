@@ -4,11 +4,14 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Diagnostics.h>
 #include <AK/IDAllocator.h>
-#include <AK/NeverDestroyed.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
+#include <LibWeb/HTML/Window.h>
+#include <LibWeb/SVG/SVGDecodedImageData.h>
 
 namespace Web::HTML {
 
@@ -16,25 +19,41 @@ GC_DEFINE_ALLOCATOR(Task);
 
 static IDAllocator& unique_task_source_allocator()
 {
-    static NeverDestroyed<IDAllocator> allocator { static_cast<int>(Task::Source::UniqueTaskSourceStart) };
-    return *allocator;
+    // NB: Free what this thread kept when it exits.
+#ifdef AK_COMPILER_CLANG
+    AK_IGNORE_DIAGNOSTIC("-Wexit-time-destructors", static thread_local IDAllocator allocator { static_cast<int>(Task::Source::UniqueTaskSourceStart) })
+#else
+    static thread_local IDAllocator allocator { static_cast<int>(Task::Source::UniqueTaskSourceStart) };
+#endif
+    return allocator;
 }
 
-[[nodiscard]] static TaskID allocate_task_id()
+TaskID Task::allocate_id()
 {
-    static u64 next_task_id = 1;
+    static thread_local u64 next_task_id = 1;
     return next_task_id++;
 }
 
-GC::Ref<Task> Task::create(Source source, GC::Ptr<DOM::Document const> document, GC::Ref<GC::Function<void()>> steps)
+GC::Ref<Task> Task::create(Source source, GC::Ptr<DOM::Document const> document, GC::Ref<GC::Function<void()>> steps, Priority priority, GC::Ptr<GC::Function<void()>> discard_steps)
 {
-    return GC::Heap::the().allocate<Task>(source, document, move(steps));
+    return GC::Heap::the().allocate<Task>(source, document, move(steps), priority, discard_steps);
 }
 
-Task::Task(Source source, GC::Ptr<DOM::Document const> document, GC::Ref<GC::Function<void()>> steps)
-    : m_id(allocate_task_id())
+GC::Ref<Task> Task::create_following_element(Source source, DOM::Element& element, GC::Ref<GC::Function<void()>> steps, Retention retention)
+{
+    auto task = GC::Heap::the().allocate<Task>(source, nullptr, move(steps), Priority::Normal, nullptr);
+    task->m_element = element;
+    task->m_follows_an_element = true;
+    task->m_retention = retention;
+    return task;
+}
+
+Task::Task(Source source, GC::Ptr<DOM::Document const> document, GC::Ref<GC::Function<void()>> steps, Priority priority, GC::Ptr<GC::Function<void()>> discard_steps)
+    : m_id(allocate_id())
     , m_source(source)
+    , m_priority(priority)
     , m_steps(steps)
+    , m_discard_steps(discard_steps)
     , m_document(document)
 {
 }
@@ -45,29 +64,53 @@ void Task::visit_edges(Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_steps);
+    visitor.visit(m_discard_steps);
     visitor.visit(m_document);
+    if (m_follows_an_element && (!is_kept_while_unrunnable() || is_runnable_with_document(document())))
+        visitor.visit(m_element.ptr());
 }
 
 void Task::execute()
 {
+    auto scope_guard = SVG::ScopedSVGImageDocument::create_if_needed(document(), SVG::ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage);
+
     m_steps->function()();
 }
 
+void Task::discard()
+{
+    if (auto discard_steps = m_discard_steps) {
+        m_discard_steps = nullptr;
+        discard_steps->function()();
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#concept-task-runnable
-bool Task::is_runnable() const
+bool Task::is_runnable_with_document(DOM::Document const* document)
 {
     // A task is runnable if its document is either null or fully active.
-    return !m_document || m_document->is_fully_active();
+    // AD-HOC: Decoded SVG documents are not generally active but are made active while executing their tasks.
+    return !document || document->is_fully_active() || (document->is_decoded_svg() && !document->has_been_destroyed());
 }
 
 bool Task::is_permanently_unrunnable() const
 {
-    return m_document && m_document->has_been_destroyed();
+    auto const* document = this->document();
+    return document && document->has_been_destroyed() && !is_kept_while_unrunnable();
 }
 
 DOM::Document const* Task::document() const
 {
-    return m_document.ptr();
+    if (!m_follows_an_element)
+        return m_document.ptr();
+    if (!m_element)
+        return nullptr;
+    auto& node_document = m_element->document();
+    // Decoded SVG images share a window, which execute() points at the image whose task runs.
+    if (m_retention == Retention::KeptUntilNodeDocumentIsFullyActive || node_document.is_decoded_svg())
+        return &node_document;
+    auto* window = as_if<Window>(*node_document.relevant_global_event_target());
+    return window ? &window->associated_document() : nullptr;
 }
 
 UniqueTaskSource::UniqueTaskSource()
@@ -87,7 +130,7 @@ NonnullRefPtr<ParallelQueue> ParallelQueue::create()
 
 TaskID ParallelQueue::enqueue(GC::Ref<GC::Function<void()>> algorithm)
 {
-    auto& event_loop = HTML::main_thread_event_loop();
+    auto& event_loop = HTML::current_event_loop();
     auto task = HTML::Task::create(m_task_source.source, nullptr, algorithm);
     event_loop.task_queue().add(task);
     return task->id();

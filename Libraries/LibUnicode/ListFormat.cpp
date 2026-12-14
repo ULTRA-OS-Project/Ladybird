@@ -12,41 +12,6 @@
 
 namespace Unicode {
 
-ListFormatType list_format_type_from_string(StringView list_format_type)
-{
-    if (list_format_type == "conjunction"sv)
-        return ListFormatType::Conjunction;
-    if (list_format_type == "disjunction"sv)
-        return ListFormatType::Disjunction;
-    if (list_format_type == "unit"sv)
-        return ListFormatType::Unit;
-    VERIFY_NOT_REACHED();
-}
-
-ListFormatType list_format_type_from_string(Utf16View list_format_type)
-{
-    if (list_format_type == "conjunction"sv)
-        return ListFormatType::Conjunction;
-    if (list_format_type == "disjunction"sv)
-        return ListFormatType::Disjunction;
-    if (list_format_type == "unit"sv)
-        return ListFormatType::Unit;
-    VERIFY_NOT_REACHED();
-}
-
-Utf16String list_format_type_to_string(ListFormatType list_format_type)
-{
-    switch (list_format_type) {
-    case ListFormatType::Conjunction:
-        return "conjunction"_utf16;
-    case ListFormatType::Disjunction:
-        return "disjunction"_utf16;
-    case ListFormatType::Unit:
-        return "unit"_utf16;
-    }
-    VERIFY_NOT_REACHED();
-}
-
 static constexpr UListFormatterType icu_list_format_type(ListFormatType type)
 {
     switch (type) {
@@ -142,7 +107,7 @@ private:
 
         auto icu_list = icu_string_list(list);
 
-        auto formatted_list = m_formatter->formatStringsToValue(icu_list.data(), static_cast<i32>(icu_list.size()), status);
+        auto formatted_list = m_formatter->formatStringsToValue(icu_list.data(), icu_length(icu_list.size()), status);
         if (icu_failure(status))
             return {};
 
@@ -156,10 +121,9 @@ NonnullOwnPtr<ListFormat> ListFormat::create(Utf16View locale, ListFormatType ty
 {
     UErrorCode status = U_ZERO_ERROR;
 
-    auto locale_data = LocaleData::for_locale(locale.bytes());
-    VERIFY(locale_data.has_value());
+    auto& locale_data = LocaleData::for_locale_or_default(locale);
 
-    auto formatter = adopt_own(*icu::ListFormatter::createInstance(locale_data->locale(), icu_list_format_type(type), icu_list_format_width(style), status));
+    auto formatter = adopt_own(*icu::ListFormatter::createInstance(locale_data.locale(), icu_list_format_type(type), icu_list_format_width(style), status));
     verify_icu_success(status);
 
     return adopt_own(*new ListFormatImpl(move(formatter)));

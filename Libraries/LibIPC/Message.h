@@ -18,6 +18,8 @@ namespace IPC {
 
 class MessageBuffer {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     MessageBuffer();
 
     MessageBuffer(MessageDataType data, Vector<Attachment> attachments)
@@ -26,13 +28,9 @@ public:
     {
     }
 
-    ErrorOr<void> extend_data_capacity(size_t capacity);
     ErrorOr<void> append_data(u8 const* values, size_t count);
 
-    ErrorOr<void> append_file_descriptor(int fd);
     ErrorOr<void> append_attachment(Attachment);
-
-    ErrorOr<void> extend(MessageBuffer&& buffer);
 
     ErrorOr<void> transfer_message(Transport& transport);
 
@@ -56,6 +54,8 @@ using IPCErrorOr = ErrorOr<Value, ErrorCode>;
 
 class Message {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     virtual ~Message() = default;
 
     virtual u32 endpoint_magic() const = 0;

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <AK/Enumerate.h>
 #include <AK/Find.h>
 #include <AK/GenericShorthands.h>
@@ -20,15 +21,21 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
+#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Painting/Paintable.h>
+#include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/WebDriver/Actions.h>
 #include <LibWeb/WebDriver/Contexts.h>
 #include <LibWeb/WebDriver/ElementReference.h>
 #include <LibWeb/WebDriver/InputState.h>
 #include <LibWeb/WebDriver/Properties.h>
+#include <LibWeb/WebIDL/Promise.h>
+#include <LibWebCommon/Page/InputEvent.h>
 
 namespace Web::WebDriver {
+
+using DispatchMouseEvent = Function<void(Web::MouseEvent)>;
 
 static Optional<ActionObject::Subtype> action_object_subtype_from_string(StringView action_subtype)
 {
@@ -108,11 +115,21 @@ static Optional<ActionObject::Origin> determine_origin(ActionsOptions const& act
     }
 
     if (origin->is_object()) {
-        if (actions_options.is_element_origin(origin->as_object()))
+        if (actions_options.is_element_origin(origin->as_object())) {
+            if (actions_options.extract_element_origin)
+                return actions_options.extract_element_origin(origin->as_object());
             return extract_web_element_reference(origin->as_object());
+        }
     }
 
     return {};
+}
+
+// NB: Coordinates are relative to the local root of the browsing context's navigable, which is the top-level
+//     traversable unless another process hosts an ancestor of the navigable.
+static GC::Ref<HTML::LocalNavigable> local_root(HTML::BrowsingContext const& browsing_context)
+{
+    return browsing_context.active_document()->navigable()->local_root();
 }
 
 // https://pr-preview.s3.amazonaws.com/w3c/webdriver/pull/1847.html#dfn-get-parent-offset
@@ -130,9 +147,9 @@ static CSSPixelPoint get_parent_offset(HTML::BrowsingContext const& browsing_con
     auto parent_navigable = navigable->parent();
 
     // 4. If parent navigable is not null:
-    if (parent_navigable) {
-        auto& local_parent_navigable = as<HTML::LocalNavigable>(*parent_navigable);
-        auto parent_document = local_parent_navigable.active_document();
+    // NB: Input is dispatched to the local root, so the offset of a frame another process hosts the parent of is none.
+    if (auto* local_parent_navigable = as_if<HTML::LocalNavigable>(parent_navigable.ptr())) {
+        auto parent_document = local_parent_navigable->active_document();
         if (!parent_document || !parent_document->browsing_context())
             return offset;
 
@@ -147,7 +164,9 @@ static CSSPixelPoint get_parent_offset(HTML::BrowsingContext const& browsing_con
         offset.translate_by(parent_offset);
 
         // 5. Let containerElement be an element which navigable container presents parent navigable.
-        auto container_element = local_parent_navigable.container();
+        // AD-HOC: The draft names parent navigable's container. It is navigable's, in parent navigable's document;
+        //         WPT webdriver/tests/classic/perform_actions/pointer_mouse.py::test_move_to_origin_position_within_frame pins it.
+        auto container_element = navigable->container();
         if (!container_element)
             return offset;
 
@@ -157,12 +176,17 @@ static CSSPixelPoint get_parent_offset(HTML::BrowsingContext const& browsing_con
         CSSPixels border_left_width = 0;
         CSSPixels border_top_width = 0;
 
-        if (auto paintable_box = container_element->paintable_box()) {
+        // The container is laid out in the parent's document, which is the one this reads.
+        Layout::ForcedReadScope read { container_element->document() };
+        auto const* layout_node = container_element->layout_node(read);
+        if (layout_node && Painting::has_committed_box(*layout_node)) {
+            auto const box_model = Painting::box_model(*layout_node);
+
             // 7. Let borderLeftWidth be the computed border-left-width of containerElement in CSS pixels.
-            border_left_width = paintable_box->computed_values().border_left().width;
+            border_left_width = box_model.border.left;
 
             // 8. Let borderTopWidth be the computed border-top-width of containerElement in CSS pixels.
-            border_top_width = paintable_box->computed_values().border_top().width;
+            border_top_width = box_model.border.top;
         }
 
         // 9. Add containerRect.left + borderLeftWidth to offsetLeft.
@@ -177,7 +201,7 @@ static CSSPixelPoint get_parent_offset(HTML::BrowsingContext const& browsing_con
 }
 
 // https://w3c.github.io/webdriver/#dfn-get-coordinates-relative-to-an-origin
-static ErrorOr<CSSPixelPoint, WebDriver::Error> get_coordinates_relative_to_origin(PointerInputSource const* source, HTML::BrowsingContext const& browsing_context, CSSPixelPoint offset, CSSPixelRect viewport, ActionObject::Origin const& origin, ActionsOptions const& actions_options)
+static ErrorOr<CSSPixelPoint, WebDriver::Error> get_coordinates_relative_to_origin(PointerInputSource const* source, HTML::BrowsingContext const& browsing_context, CSSPixelPoint offset, ActionObject::Origin const& origin, ActionsOptions const& actions_options)
 {
     // FIXME: Spec-issue: If the browsing context is that of a subframe, we need to get its offset relative to the top
     //        frame, rather than its own frame.
@@ -215,7 +239,7 @@ static ErrorOr<CSSPixelPoint, WebDriver::Error> get_coordinates_relative_to_orig
             auto element = TRY(actions_options.get_element_origin(browsing_context, origin));
 
             // 3. Let x element and y element be the result of calculating the in-view center point of element.
-            auto position = TRY(in_view_center_point(element, viewport));
+            auto position = TRY(in_view_center_point(element));
 
             // 4. Let x equal x element + x offset, and y equal y element + y offset.
             return position.translated(offset);
@@ -484,8 +508,7 @@ static ErrorOr<ActionObject, WebDriver::Error> process_pointer_action(String id,
 
     // 8. If subtype is "pointerCancel" process a pointer cancel action. If doing so results in an error, return that error.
     else if (subtype == PointerCancel) {
-        // FIXME: There are no spec steps to "process a pointer cancel action" yet.
-        return WebDriver::Error::from_code(WebDriver::ErrorCode::UnsupportedOperation, "pointerCancel events not implemented"sv);
+        // NB: No additional properties are defined for pointerCancel.
     }
 
     // 9. Return success with data action.
@@ -693,7 +716,7 @@ static AK::Duration compute_tick_duration(ReadonlySpan<ActionObject> tick_action
             [&](OneOf<ActionObject::PauseFields, ActionObject::PointerMoveFields, ActionObject::ScrollFields> auto const& fields) {
                 duration = fields.duration;
             },
-            [](auto const&) {});
+            [](auto const&) { });
 
         // 3. If duration is not undefined, and duration is greater than max duration, let max duration be equal to duration.
         if (duration.has_value())
@@ -1102,11 +1125,81 @@ static ErrorOr<void, WebDriver::Error> dispatch_key_up_action(ActionObject::KeyF
     return {};
 }
 
+// NB: Native mouse input keeps the empty payload and avoids allocating per-action pointer data.
+static PointerInputData pointer_input_data(ActionObject::PointerFields const& action, PointerInputSource const& source, bool active)
+{
+    if (source.subtype == PointerInputSource::Subtype::Mouse)
+        return {};
+    PointerProperties properties;
+    properties.pointer_id = source.pointer_id;
+    properties.pointer_type = source.subtype == PointerInputSource::Subtype::Touch ? PointerType::Touch : PointerType::Pen;
+    properties.width = action.width.value_or(1);
+    properties.height = action.height.value_or(1);
+    properties.pressure = active ? action.pressure.value_or(0.5) : 0;
+    properties.tangential_pressure = action.tangential_pressure.value_or(0);
+    properties.tilt_x = action.tilt_x.value_or(0);
+    properties.tilt_y = action.tilt_y.value_or(0);
+    properties.twist = action.twist.value_or(0);
+    properties.altitude_angle = action.altitude_angle.value_or(AK::Pi<double> / 2);
+    properties.azimuth_angle = action.azimuth_angle.value_or(0);
+    // https://w3c.github.io/pointerevents/#converting-between-tiltx-tilty-and-altitudeangle-azimuthangle
+    // NB: Platforms may supply either orientation representation. Preserve explicitly supplied components.
+    constexpr auto pi = AK::Pi<double>;
+    if (action.altitude_angle.has_value() || action.azimuth_angle.has_value()) {
+        auto altitude = properties.altitude_angle;
+        auto azimuth = properties.azimuth_angle;
+        double tilt_x = 0;
+        double tilt_y = 0;
+        if (altitude == 0) {
+            if (azimuth < pi / 2 || azimuth > 3 * pi / 2)
+                tilt_x = 90;
+            else if (azimuth > pi / 2 && azimuth < 3 * pi / 2)
+                tilt_x = -90;
+            if (azimuth > 0 && azimuth < pi)
+                tilt_y = 90;
+            else if (azimuth > pi && azimuth < 2 * pi)
+                tilt_y = -90;
+        } else {
+            tilt_x = AK::atan(AK::cos(azimuth) / AK::tan(altitude)) * 180 / pi;
+            tilt_y = AK::atan(AK::sin(azimuth) / AK::tan(altitude)) * 180 / pi;
+        }
+        properties.tilt_x = action.tilt_x.value_or(static_cast<i32>(floor(tilt_x + 0.5)));
+        properties.tilt_y = action.tilt_y.value_or(static_cast<i32>(floor(tilt_y + 0.5)));
+    } else if (action.tilt_x.has_value() || action.tilt_y.has_value()) {
+        auto tilt_x = properties.tilt_x;
+        auto tilt_y = properties.tilt_y;
+        auto radians_x = tilt_x * pi / 180;
+        auto radians_y = tilt_y * pi / 180;
+        if (tilt_x == 0)
+            properties.azimuth_angle = tilt_y > 0 ? pi / 2 : tilt_y < 0 ? 3 * pi / 2
+                                                                        : 0;
+        else if (tilt_y == 0)
+            properties.azimuth_angle = tilt_x < 0 ? pi : 0;
+        else if (abs(tilt_x) != 90 && abs(tilt_y) != 90) {
+            properties.azimuth_angle = AK::atan2(AK::tan(radians_y), AK::tan(radians_x));
+            if (properties.azimuth_angle < 0)
+                properties.azimuth_angle += 2 * pi;
+        }
+        if (abs(tilt_x) == 90 || abs(tilt_y) == 90)
+            properties.altitude_angle = 0;
+        else if (tilt_x == 0)
+            properties.altitude_angle = pi / 2 - fabs(radians_y);
+        else if (tilt_y == 0)
+            properties.altitude_angle = pi / 2 - fabs(radians_x);
+        else {
+            auto tangent_x = AK::tan(radians_x);
+            auto tangent_y = AK::tan(radians_y);
+            properties.altitude_angle = AK::atan(1 / sqrt(tangent_x * tangent_x + tangent_y * tangent_y));
+        }
+    }
+    return PointerInputData { properties };
+}
+
 // https://w3c.github.io/webdriver/#dfn-dispatch-a-pointerdown-action
-static ErrorOr<void, WebDriver::Error> dispatch_pointer_down_action(ActionObject::PointerUpDownFields const& action_object, PointerInputSource& source, GlobalKeyState const& global_key_state, HTML::BrowsingContext& browsing_context)
+static ErrorOr<void, WebDriver::Error> dispatch_pointer_down_action(ActionObject::PointerUpDownFields const& action_object, PointerInputSource& source, GlobalKeyState const& global_key_state, HTML::BrowsingContext& browsing_context, DispatchMouseEvent const& dispatch_mouse_event)
 {
     // 1. Let pointerType be equal to action object's pointerType property.
-    auto pointer_type = action_object.pointer_type;
+    [[maybe_unused]] auto pointer_type = action_object.pointer_type;
 
     // 2. Let button be equal to action object's button property.
     auto button = action_object.button;
@@ -1140,26 +1233,33 @@ static ErrorOr<void, WebDriver::Error> dispatch_pointer_down_action(ActionObject
     //     and [POINTER-EVENTS]. set ctrlKey, shiftKey, altKey, and metaKey equal to the corresponding items in global
     //     key state. Type specific properties for the pointer that are not exposed through the webdriver API must be
     //     set to the default value specified for hardware that doesn't support that property.
-    int click_count = 1;
-    switch (pointer_type) {
-    case PointerInputSource::Subtype::Mouse:
-        browsing_context.page().handle_mousedown(position, position, button, buttons, global_key_state.modifiers(), click_count);
-        break;
-    case PointerInputSource::Subtype::Pen:
-        return WebDriver::Error::from_code(WebDriver::ErrorCode::UnsupportedOperation, "Pen events not implemented"sv);
-    case PointerInputSource::Subtype::Touch:
-        return WebDriver::Error::from_code(WebDriver::ErrorCode::UnsupportedOperation, "Touch events not implemented"sv);
-    }
+    Web::MouseEvent event;
+    event.type = Web::MouseEvent::Type::MouseDown;
+    event.position = position;
+    event.screen_position = position;
+    static constexpr auto double_click_interval = AK::Duration::from_milliseconds(500);
+    auto continues_click_sequence = source.last_release_click_count > 0 && source.last_released_button == button
+        && source.last_release_position == source.position && MonotonicTime::now_coarse() - source.last_release_time <= double_click_interval;
+    auto click_count = continues_click_sequence ? source.last_release_click_count + 1 : 1;
+    if (auto button_code = UIEvents::mouse_button_to_button_code(button); button_code >= 0)
+        source.pressed_click_counts[button_code] = click_count;
+
+    event.button = button;
+    event.buttons = buttons;
+    event.modifiers = global_key_state.modifiers();
+    event.click_count = click_count;
+    event.pointer_data = pointer_input_data(action_object, source, true);
+    dispatch_mouse_event(move(event));
 
     // 17. Return success with data null.
     return {};
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-a-pointerup-action
-static ErrorOr<void, WebDriver::Error> dispatch_pointer_up_action(ActionObject::PointerUpDownFields const& action_object, PointerInputSource& source, GlobalKeyState const& global_key_state, HTML::BrowsingContext& browsing_context)
+static ErrorOr<void, WebDriver::Error> dispatch_pointer_up_action(ActionObject::PointerUpDownFields const& action_object, PointerInputSource& source, GlobalKeyState const& global_key_state, HTML::BrowsingContext& browsing_context, DispatchMouseEvent const& dispatch_mouse_event)
 {
     // 1. Let pointerType be equal to action object's pointerType property.
-    auto pointer_type = action_object.pointer_type;
+    [[maybe_unused]] auto pointer_type = action_object.pointer_type;
 
     // 2. Let button be equal to action object's button property.
     auto button = action_object.button;
@@ -1183,22 +1283,31 @@ static ErrorOr<void, WebDriver::Error> dispatch_pointer_up_action(ActionObject::
     //    and metaKey equal to the corresponding items in global key state. Type specific properties for the pointer
     //    that are not exposed through the webdriver API must be set to the default value specified for hardware that
     //    doesn't support that property.
-    switch (pointer_type) {
-    case PointerInputSource::Subtype::Mouse:
-        browsing_context.page().handle_mouseup(position, position, button, buttons, global_key_state.modifiers());
-        break;
-    case PointerInputSource::Subtype::Pen:
-        return WebDriver::Error::from_code(WebDriver::ErrorCode::UnsupportedOperation, "Pen events not implemented"sv);
-    case PointerInputSource::Subtype::Touch:
-        return WebDriver::Error::from_code(WebDriver::ErrorCode::UnsupportedOperation, "Touch events not implemented"sv);
-    }
+    auto button_code = UIEvents::mouse_button_to_button_code(button);
+    auto click_count = button_code >= 0 ? source.pressed_click_counts[button_code] : 0;
+
+    Web::MouseEvent event;
+    event.type = Web::MouseEvent::Type::MouseUp;
+    event.position = position;
+    event.screen_position = position;
+    event.button = button;
+    event.buttons = buttons;
+    event.modifiers = global_key_state.modifiers();
+    event.click_count = click_count;
+    event.pointer_data = pointer_input_data(action_object, source, buttons != UIEvents::MouseButton::None);
+    dispatch_mouse_event(move(event));
+
+    source.last_release_click_count = click_count;
+    source.last_released_button = button;
+    source.last_release_position = source.position;
+    source.last_release_time = MonotonicTime::now_coarse();
 
     // 8. Return success with data null.
     return {};
 }
 
 // https://w3c.github.io/webdriver/#dfn-perform-a-pointer-move
-static ErrorOr<void, WebDriver::Error> perform_pointer_move(ActionObject::PointerMoveFields const& action_object, PointerInputSource& source, GlobalKeyState const& global_key_state, HTML::BrowsingContext& browsing_context, AK::Duration, CSSPixelPoint coordinates)
+static ErrorOr<void, WebDriver::Error> perform_pointer_move(ActionObject::PointerMoveFields const& action_object, PointerInputSource& source, GlobalKeyState const& global_key_state, HTML::BrowsingContext& browsing_context, AK::Duration, CSSPixelPoint coordinates, DispatchMouseEvent const& dispatch_mouse_event)
 {
     // FIXME: 1. Let time delta be the time since the beginning of the current tick, measured in milliseconds on a monotonic clock.
     // FIXME: 2. Let duration ratio be the ratio of time delta and duration, if duration is greater than 0, or 1 otherwise.
@@ -1213,7 +1322,9 @@ static ErrorOr<void, WebDriver::Error> perform_pointer_move(ActionObject::Pointe
     auto current = source.position;
 
     // 8. If x is not equal to current x or y is not equal to current y, run the following steps:
-    if (current != coordinates) {
+    // AD-HOC: Contact geometry and pressure can change without changing the coordinates, so touch and pen moves are
+    //         dispatched even when the position stays the same.
+    if (current != coordinates || source.subtype != PointerInputSource::Subtype::Mouse) {
         // 1. Let buttons be equal to input state's buttons property.
         auto buttons = source.pressed;
 
@@ -1229,15 +1340,14 @@ static ErrorOr<void, WebDriver::Error> perform_pointer_move(ActionObject::Pointe
         //    always produce events including at least a pointerMove event.
         auto position = browsing_context.page().css_to_device_point(coordinates);
 
-        switch (action_object.pointer_type) {
-        case PointerInputSource::Subtype::Mouse:
-            browsing_context.page().handle_mousemove(position, position, buttons, global_key_state.modifiers());
-            break;
-        case PointerInputSource::Subtype::Pen:
-            return WebDriver::Error::from_code(WebDriver::ErrorCode::UnsupportedOperation, "Pen events not implemented"sv);
-        case PointerInputSource::Subtype::Touch:
-            return WebDriver::Error::from_code(WebDriver::ErrorCode::UnsupportedOperation, "Touch events not implemented"sv);
-        }
+        Web::MouseEvent event;
+        event.type = Web::MouseEvent::Type::MouseMove;
+        event.position = position;
+        event.screen_position = position;
+        event.buttons = buttons;
+        event.modifiers = global_key_state.modifiers();
+        event.pointer_data = pointer_input_data(action_object, source, buttons != UIEvents::MouseButton::None);
+        dispatch_mouse_event(move(event));
 
         // 3. Let input state's x property equal x and y property equal y.
         source.position = coordinates;
@@ -1254,16 +1364,16 @@ static ErrorOr<void, WebDriver::Error> perform_pointer_move(ActionObject::Pointe
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-a-pointermove-action
-static ErrorOr<void, WebDriver::Error> dispatch_pointer_move_action(ActionObject::PointerMoveFields const& action_object, PointerInputSource& source, GlobalKeyState const& global_key_state, AK::Duration tick_duration, HTML::BrowsingContext& browsing_context, ActionsOptions const& actions_options)
+static ErrorOr<void, WebDriver::Error> dispatch_pointer_move_action(ActionObject::PointerMoveFields const& action_object, PointerInputSource& source, GlobalKeyState const& global_key_state, AK::Duration tick_duration, HTML::BrowsingContext& browsing_context, ActionsOptions const& actions_options, DispatchMouseEvent const& dispatch_mouse_event)
 {
-    auto viewport = browsing_context.page().top_level_traversable()->viewport_rect();
+    auto viewport = local_root(browsing_context)->viewport_rect();
 
     // 1. Let x offset be equal to the x property of action object.
     // 2. Let y offset be equal to the y property of action object.
     // 3. Let origin be equal to the origin property of action object.
     // 4. Let (x, y) be the result of trying to get coordinates relative to an origin with source, x offset, y offset,
     //    origin, browsing context, and actions options.
-    auto coordinates = TRY(get_coordinates_relative_to_origin(&source, browsing_context, action_object.position, viewport, action_object.origin, actions_options));
+    auto coordinates = TRY(get_coordinates_relative_to_origin(&source, browsing_context, action_object.position, action_object.origin, actions_options));
 
     // 5. If x is less than 0 or greater than the width of the viewport in CSS pixels, then return error with error code move target out of bounds.
     if (coordinates.x() < 0 || coordinates.x() > viewport.width())
@@ -1291,16 +1401,16 @@ static ErrorOr<void, WebDriver::Error> dispatch_pointer_move_action(ActionObject
 
     // 18. Perform a pointer move with arguments source, global key state, duration, start x, start y, x, y, width,
     //     height, pressure, tangentialPressure, tiltX, tiltY, twist, altitudeAngle, azimuthAngle.
-    TRY(perform_pointer_move(action_object, source, global_key_state, browsing_context, duration, coordinates));
+    TRY(perform_pointer_move(action_object, source, global_key_state, browsing_context, duration, coordinates, dispatch_mouse_event));
 
     // 19. Return success with data null.
     return {};
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-a-scroll-action
-static ErrorOr<void, WebDriver::Error> dispatch_scroll_action(ActionObject::ScrollFields const& action_object, GlobalKeyState const& global_key_state, AK::Duration tick_duration, HTML::BrowsingContext& browsing_context, ActionsOptions const& actions_options)
+static ErrorOr<void, WebDriver::Error> dispatch_scroll_action(ActionObject::ScrollFields const& action_object, GlobalKeyState const& global_key_state, AK::Duration tick_duration, HTML::BrowsingContext& browsing_context, ActionsOptions const& actions_options, DispatchMouseEvent const& dispatch_mouse_event)
 {
-    auto viewport = browsing_context.page().top_level_traversable()->viewport_rect();
+    auto viewport = local_root(browsing_context)->viewport_rect();
 
     // 1. Let x offset be equal to the x property of action object.
     // 2. Let y offset be equal to the y property of action object.
@@ -1309,7 +1419,7 @@ static ErrorOr<void, WebDriver::Error> dispatch_scroll_action(ActionObject::Scro
     // 3. Let origin be equal to the origin property of action object.
     // 4. Let (x, y) be the result of trying to get coordinates relative to an origin with source, x offset, y offset,
     //    origin, browsing context, and actions options.
-    auto coordinates = TRY(get_coordinates_relative_to_origin(nullptr, browsing_context, offset, viewport, action_object.origin, actions_options));
+    auto coordinates = TRY(get_coordinates_relative_to_origin(nullptr, browsing_context, offset, action_object.origin, actions_options));
 
     // 5. If x is less than 0 or greater than the width of the viewport in CSS pixels, then return error with error
     //    code move target out of bounds.
@@ -1335,15 +1445,30 @@ static ErrorOr<void, WebDriver::Error> dispatch_scroll_action(ActionObject::Scro
     //     but the total scroll applied at the end of duration milliseconds must be delta x and delta y, and after each
     //     increment the sum of the applied deltas must not be greater than delta x and delta y.
     auto position = browsing_context.page().css_to_device_point(coordinates);
-    browsing_context.page().handle_mousewheel(position, position, 0, 0, global_key_state.modifiers(), static_cast<double>(action_object.delta_x), static_cast<double>(action_object.delta_y));
+
+    // AD-HOC: A scroll action emulates a mouse wheel, so its deltas are stepwise wheel input. A snap container the
+    //         action scrolls therefore ends at the snap position the input selects, rather than at the requested delta.
+    Web::MouseEvent event;
+    event.type = Web::MouseEvent::Type::MouseWheel;
+    event.position = position;
+    event.screen_position = position;
+    event.modifiers = global_key_state.modifiers();
+    event.wheel_delta_x = static_cast<double>(action_object.delta_x);
+    event.wheel_delta_y = static_cast<double>(action_object.delta_y);
+    event.wheel_delta_precision = Web::WheelDeltaPrecision::Discrete;
+    event.wheel_tick_120ths_x = Web::wheel_tick_120ths_from_pixel_delta(event.wheel_delta_x, event.wheel_delta_precision);
+    event.wheel_tick_120ths_y = Web::wheel_tick_120ths_from_pixel_delta(event.wheel_delta_y, event.wheel_delta_precision);
+    dispatch_mouse_event(move(event));
 
     // 12. Return success with data null.
     return {};
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-actions-inner
-class ActionExecutor final : public JS::Cell {
-    GC_CELL(ActionExecutor, JS::Cell);
+static ErrorOr<void, WebDriver::Error> dispatch_tick_actions(InputState&, ReadonlySpan<ActionObject>, AK::Duration, HTML::BrowsingContext&, ActionsOptions const&, DispatchMouseEvent const&);
+
+class ActionExecutor final : public GC::Cell {
+    GC_CELL(ActionExecutor, GC::Cell);
     GC_DECLARE_ALLOCATOR(ActionExecutor);
 
 public:
@@ -1374,9 +1499,21 @@ public:
 
         // 2. Let tick duration be the result of computing the tick duration with argument tick actions.
         auto tick_duration = compute_tick_duration(tick_actions);
+        m_tick_dispatches_scroll_actions = any_of(tick_actions, [](auto const& action_object) { return action_object.subtype == ActionObject::Subtype::Scroll; });
+
+        // NB: Pointer input goes through the UI process, which dispatches it to the process hosting the document under
+        //     the pointer as it does the user's.
+        m_tick_duration_has_passed = false;
+        DispatchMouseEvent dispatch_mouse_event = [this](Web::MouseEvent event) {
+            ++m_pending_mouse_event_count;
+            m_browsing_context->page().client().page_did_request_webdriver_mouse_event(local_root(m_browsing_context)->id(), move(event), GC::create_function(heap(), GC::captures(*this), [](auto& self) {
+                --self.m_pending_mouse_event_count;
+                self.process_next_tick_once_the_tick_is_over();
+            }));
+        };
 
         // 3. Try to dispatch tick actions with input state, tick actions, tick duration, browsing context, and actions options.
-        if (auto result = dispatch_tick_actions(m_input_state, tick_actions, tick_duration, m_browsing_context, m_actions_options); result.is_error()) {
+        if (auto result = dispatch_tick_actions(*m_input_state, tick_actions, tick_duration, m_browsing_context, m_actions_options, dispatch_mouse_event); result.is_error()) {
             m_on_complete->function()(result.release_error());
             return;
         }
@@ -1388,17 +1525,47 @@ public:
         //       invocation of the dispatch tick actions steps.
         //     * At least tick duration milliseconds have passed.
 
-        // FIXME: We currently do not implement any asynchronous waits. And we assume that Page will generally fire the
-        //        events of interest synchronously. So we simply wait for the tick duration to pass, and then let the
-        //        event loop spin a single time.
-        m_timer = Core::Timer::create_single_shot(static_cast<int>(tick_duration.to_milliseconds()), [this]() {
+        // NB: The pointer input of the tick is the only asynchronous wait. Key and wheel input fire their events
+        //     synchronously. Once both it and the tick duration have passed, the event loop spins a single time.
+        m_timer = Core::Timer::create_single_shot(tick_duration, [this]() {
             m_timer = nullptr;
-
-            HTML::queue_a_task(HTML::Task::Source::Unspecified, nullptr, nullptr, GC::create_function(GC::Heap::the(), [this]() {
-                process_next_tick();
-            }));
+            m_tick_duration_has_passed = true;
+            process_next_tick_once_the_tick_is_over();
         });
         m_timer->start();
+    }
+
+    void process_next_tick_once_the_tick_is_over()
+    {
+        if (!m_tick_duration_has_passed || m_pending_mouse_event_count > 0)
+            return;
+        m_tick_duration_has_passed = false;
+
+        auto queue_next_tick = GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+            HTML::queue_a_task(HTML::Task::Source::Unspecified, nullptr, nullptr, GC::create_function(GC::Heap::the(), GC::captures(self), [](auto& self) {
+                self.process_next_tick();
+            }));
+        });
+
+        // NB: Wheel input scrolls smoothly, so the scrolls that the tick's scroll actions started are pending asynchronous
+        //     waits too.
+        auto document = m_browsing_context->active_document();
+        if (!m_tick_dispatches_scroll_actions || !document) {
+            queue_next_tick->function()();
+            return;
+        }
+        auto& settings_object = document->relevant_settings_object();
+        HTML::TemporaryExecutionContext execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        GC::RootVector<GC::Ref<WebIDL::Promise>> scroll_promises;
+        for (auto& navigable : HTML::all_local_navigables()) {
+            if (&navigable.page() == &m_browsing_context->page() && !navigable.has_been_destroyed())
+                navigable.wait_for_wheel_scrolls(scroll_promises);
+        }
+        if (scroll_promises.is_empty()) {
+            queue_next_tick->function()();
+            return;
+        }
+        WebIDL::wait_for_all(settings_object, scroll_promises, queue_next_tick, queue_next_tick);
     }
 
 private:
@@ -1411,11 +1578,15 @@ private:
 
     GC::Ref<HTML::BrowsingContext> m_browsing_context;
 
-    InputState& m_input_state;
+    NonnullRefPtr<InputState> m_input_state;
     ActionsOptions m_actions_options;
 
     Vector<Vector<ActionObject>> m_actions_by_tick;
     size_t m_current_tick { 0 };
+
+    size_t m_pending_mouse_event_count { 0 };
+    bool m_tick_duration_has_passed { false };
+    bool m_tick_dispatches_scroll_actions { false };
 
     OnActionsComplete m_on_complete;
 
@@ -1440,7 +1611,7 @@ void wait_for_an_action_queue_token(InputState& input_state)
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-actions
-GC::Ref<JS::Cell> dispatch_actions(InputState& input_state, Vector<Vector<ActionObject>> actions_by_tick, HTML::BrowsingContext& browsing_context, ActionsOptions actions_options, OnActionsComplete on_complete)
+GC::Ref<GC::Cell> dispatch_actions(InputState& input_state, Vector<Vector<ActionObject>> actions_by_tick, HTML::BrowsingContext& browsing_context, ActionsOptions actions_options, OnActionsComplete on_complete)
 {
     // 1. Wait for an action queue token with input state.
     wait_for_an_action_queue_token(input_state);
@@ -1460,7 +1631,7 @@ GC::Ref<JS::Cell> dispatch_actions(InputState& input_state, Vector<Vector<Action
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-tick-actions
-ErrorOr<void, WebDriver::Error> dispatch_tick_actions(InputState& input_state, ReadonlySpan<ActionObject> tick_actions, AK::Duration tick_duration, HTML::BrowsingContext& browsing_context, ActionsOptions const& actions_options)
+static ErrorOr<void, WebDriver::Error> dispatch_tick_actions(InputState& input_state, ReadonlySpan<ActionObject> tick_actions, AK::Duration tick_duration, HTML::BrowsingContext& browsing_context, ActionsOptions const& actions_options, DispatchMouseEvent const& dispatch_mouse_event)
 {
     // 1. For each action object in tick actions:
     for (auto const& action_object : tick_actions) {
@@ -1512,18 +1683,31 @@ ErrorOr<void, WebDriver::Error> dispatch_tick_actions(InputState& input_state, R
             TRY(dispatch_key_up_action(action_object.key_fields(), source->get<KeyInputSource>(), global_key_state, browsing_context));
             break;
         case ActionObject::Subtype::PointerDown:
-            TRY(dispatch_pointer_down_action(action_object.pointer_up_down_fields(), source->get<PointerInputSource>(), global_key_state, browsing_context));
+            TRY(dispatch_pointer_down_action(action_object.pointer_up_down_fields(), source->get<PointerInputSource>(), global_key_state, browsing_context, dispatch_mouse_event));
             break;
         case ActionObject::Subtype::PointerUp:
-            TRY(dispatch_pointer_up_action(action_object.pointer_up_down_fields(), source->get<PointerInputSource>(), global_key_state, browsing_context));
+            TRY(dispatch_pointer_up_action(action_object.pointer_up_down_fields(), source->get<PointerInputSource>(), global_key_state, browsing_context, dispatch_mouse_event));
             break;
         case ActionObject::Subtype::PointerMove:
-            TRY(dispatch_pointer_move_action(action_object.pointer_move_fields(), source->get<PointerInputSource>(), global_key_state, tick_duration, browsing_context, actions_options));
+            TRY(dispatch_pointer_move_action(action_object.pointer_move_fields(), source->get<PointerInputSource>(), global_key_state, tick_duration, browsing_context, actions_options, dispatch_mouse_event));
             break;
-        case ActionObject::Subtype::PointerCancel:
-            return WebDriver::Error::from_code(WebDriver::ErrorCode::UnsupportedOperation, "Pointer cancel events not implemented"sv);
+        case ActionObject::Subtype::PointerCancel: {
+            auto& pointer = source->get<PointerInputSource>();
+            if (pointer.subtype == PointerInputSource::Subtype::Mouse)
+                return WebDriver::Error::from_code(WebDriver::ErrorCode::UnsupportedOperation, "Mouse cancel events not implemented"sv);
+            Web::MouseEvent event;
+            event.type = Web::MouseEvent::Type::MouseCancel;
+            event.position = browsing_context.page().css_to_device_point(pointer.position);
+            event.screen_position = event.position;
+            ActionObject::PointerFields fields;
+            event.pointer_data = pointer_input_data(fields, pointer, false);
+            event.modifiers = global_key_state.modifiers();
+            pointer.pressed = UIEvents::MouseButton::None;
+            dispatch_mouse_event(move(event));
+            break;
+        }
         case ActionObject::Subtype::Scroll:
-            TRY(dispatch_scroll_action(action_object.scroll_fields(), global_key_state, tick_duration, browsing_context, actions_options));
+            TRY(dispatch_scroll_action(action_object.scroll_fields(), global_key_state, tick_duration, browsing_context, actions_options, dispatch_mouse_event));
             break;
         }
 
@@ -1551,7 +1735,7 @@ ErrorOr<void, WebDriver::Error> dispatch_tick_actions(InputState& input_state, R
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-a-list-of-actions
-GC::Ref<JS::Cell> dispatch_list_of_actions(InputState& input_state, Vector<ActionObject> actions, HTML::BrowsingContext& browsing_context, ActionsOptions actions_options, OnActionsComplete on_complete)
+GC::Ref<GC::Cell> dispatch_list_of_actions(InputState& input_state, Vector<ActionObject> actions, HTML::BrowsingContext& browsing_context, ActionsOptions actions_options, OnActionsComplete on_complete)
 {
     // 1. Let tick actions be the list «actions»
     // 2. Let actions by tick be the list «tick actions».
@@ -1563,7 +1747,7 @@ GC::Ref<JS::Cell> dispatch_list_of_actions(InputState& input_state, Vector<Actio
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-the-events-for-a-typeable-string
-static GC::Ref<JS::Cell> dispatch_the_events_for_a_typeable_string(Web::WebDriver::InputState& input_state, String const& input_id, Web::WebDriver::InputSource& source, StringView text, Web::HTML::BrowsingContext& browsing_context, Web::WebDriver::OnActionsComplete on_complete)
+static GC::Ref<GC::Cell> dispatch_the_events_for_a_typeable_string(Web::WebDriver::InputState& input_state, String const& input_id, Web::WebDriver::InputSource& source, StringView text, Web::HTML::BrowsingContext& browsing_context, Web::WebDriver::OnActionsComplete on_complete)
 {
     auto& input_source = source.get<Web::WebDriver::KeyInputSource>();
 
@@ -1636,7 +1820,7 @@ static GC::Ref<JS::Cell> dispatch_the_events_for_a_typeable_string(Web::WebDrive
 }
 
 // https://w3c.github.io/webdriver/#dfn-dispatch-actions-for-a-string
-GC::Ref<JS::Cell> dispatch_actions_for_a_string(Web::WebDriver::InputState& input_state, String const& input_id, Web::WebDriver::InputSource& source, StringView text, Web::HTML::BrowsingContext& browsing_context, Web::WebDriver::OnActionsComplete on_complete)
+GC::Ref<GC::Cell> dispatch_actions_for_a_string(Web::WebDriver::InputState& input_state, String const& input_id, Web::WebDriver::InputSource& source, StringView text, Web::HTML::BrowsingContext& browsing_context, Web::WebDriver::OnActionsComplete on_complete)
 {
     // FIXME: 1. Let clusters be an array created by breaking text into extended grapheme clusters.
     // FIXME: 2. Let undo actions be an empty map.
@@ -1680,7 +1864,7 @@ GC::Ref<JS::Cell> dispatch_actions_for_a_string(Web::WebDriver::InputState& inpu
 
     // 5. Dispatch the events for a typeable string with input state, input id and source, current typeable text, and
     //    browsing context.
-    return dispatch_the_events_for_a_typeable_string(input_state, input_id, source, text, browsing_context, GC::create_function(GC::Heap::the(), [on_complete](Web::WebDriver::Response result) {
+    return dispatch_the_events_for_a_typeable_string(input_state, input_id, source, text, browsing_context, GC::create_function(GC::Heap::the(), GC::captures(on_complete), [](auto& on_complete, Web::WebDriver::Response result) {
         // FIXME: 6. Try to clear the modifier key state with input state, input id, source, undo actions, and browsing context.
 
         on_complete->function()(move(result));

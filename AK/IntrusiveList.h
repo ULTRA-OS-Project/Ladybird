@@ -46,6 +46,8 @@ class IntrusiveList {
     AK_MAKE_NONMOVABLE(IntrusiveList);
 
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     IntrusiveList() = default;
     ~IntrusiveList();
 
@@ -151,7 +153,10 @@ private:
 
 template<typename T, typename Container>
 class IntrusiveListNode {
+    AK_MAKE_NONCOPYABLE(IntrusiveListNode);
+
 public:
+    IntrusiveListNode() = default;
     ~IntrusiveListNode();
     void remove();
     bool is_in_list() const;

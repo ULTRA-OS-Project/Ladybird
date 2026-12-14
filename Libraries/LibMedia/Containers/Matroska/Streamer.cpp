@@ -5,10 +5,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Checked.h>
 #include <AK/IntegralMath.h>
 #include <AK/String.h>
 #include <AK/Utf8View.h>
 #include <LibMedia/MediaStream.h>
+#include <LibMediaCodecs/Limits.h>
 
 #include "Streamer.h"
 
@@ -24,7 +26,11 @@ Streamer::~Streamer() = default;
 DecoderErrorOr<String> Streamer::read_string()
 {
     auto string_length = TRY(read_variable_size_integer());
+    if (string_length > MAX_METADATA_STRING_SIZE)
+        return DecoderError::corrupted("String element is too large"sv);
     auto string_data = TRY(read_raw_octets(string_length));
+    if (string_data.is_empty())
+        return String {};
     auto const* string_data_raw = reinterpret_cast<char const*>(string_data.data());
     auto string_value = String::from_utf8(ReadonlyBytes(string_data.data(), strnlen(string_data_raw, string_length)));
     if (string_value.is_error())
@@ -119,12 +125,14 @@ DecoderErrorOr<i64> Streamer::read_variable_size_signed_integer()
     return result;
 }
 
-DecoderErrorOr<ByteBuffer> Streamer::read_raw_octets(size_t num_octets)
+DecoderErrorOr<FixedArray<u8>> Streamer::read_raw_octets(size_t num_octets)
 {
-    auto result = MUST(ByteBuffer::create_uninitialized(num_octets));
-    auto bytes = result.bytes();
-    TRY(m_stream_cursor->read_into(bytes));
-    return result;
+    return m_stream_cursor->read_bytes(num_octets);
+}
+
+DecoderErrorOr<void> Streamer::read_and_discard_octets(size_t num_octets)
+{
+    return m_stream_cursor->read_and_discard(num_octets);
 }
 
 DecoderErrorOr<u64> Streamer::read_u64()
@@ -184,10 +192,15 @@ DecoderErrorOr<double> Streamer::read_float()
 
 DecoderErrorOr<void> Streamer::read_unknown_element()
 {
-    auto element_length = TRY(read_variable_size_integer());
-    dbgln_if(MATROSKA_TRACE_DEBUG, "Skipping unknown element of size {}.", element_length);
-    TRY(m_stream_cursor->seek(element_length, AK::SeekMode::FromCurrentPosition));
-    return {};
+    auto element_size = TRY(read_element_size());
+    if (!element_size.has_value())
+        return DecoderError::corrupted("Cannot skip past an element with an unknown size"sv);
+    dbgln_if(MATROSKA_TRACE_DEBUG, "Skipping unknown element of size {}.", element_size.value());
+    Checked<size_t> element_end = position();
+    element_end += element_size.value();
+    if (element_end.has_overflow())
+        return DecoderError::corrupted("Element extends past the representable size"sv);
+    return seek_to_position(element_end.value());
 }
 
 size_t Streamer::position() const
@@ -197,7 +210,7 @@ size_t Streamer::position() const
 
 DecoderErrorOr<void> Streamer::seek_to_position(size_t position)
 {
-    return m_stream_cursor->seek(position, AK::SeekMode::SetPosition);
+    return m_stream_cursor->seek_to_position(position);
 }
 
 }

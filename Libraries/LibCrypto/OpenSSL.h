@@ -8,8 +8,7 @@
 
 #include <AK/Error.h>
 #include <AK/Format.h>
-#include <LibCrypto/BigInt/UnsignedBigInteger.h>
-#include <LibCrypto/Hash/HashManager.h>
+#include <LibCrypto/Hash/Hash.h>
 #include <LibCrypto/OpenSSLForward.h>
 
 inline int openssl_print_errors(char const* str, size_t len, [[maybe_unused]] void* u)
@@ -82,57 +81,17 @@ private:                                                                \
                                                                         \
     openssl_type* m_ptr { nullptr };
 
-class OpenSSL_BN {
-    OPENSSL_WRAPPER_CLASS(OpenSSL_BN, BIGNUM, BN);
-
-public:
-    static ErrorOr<OpenSSL_BN> create();
-};
-
-class OpenSSL_PKEY {
-    OPENSSL_WRAPPER_CLASS(OpenSSL_PKEY, EVP_PKEY, EVP_PKEY);
-
-public:
-    static ErrorOr<OpenSSL_PKEY> create();
-};
-
-class OpenSSL_PKEY_CTX {
-    OPENSSL_WRAPPER_CLASS(OpenSSL_PKEY_CTX, EVP_PKEY_CTX, EVP_PKEY_CTX);
-};
-
-class OpenSSL_MAC {
-    OPENSSL_WRAPPER_CLASS(OpenSSL_MAC, EVP_MAC, EVP_MAC);
-};
-
-class OpenSSL_MAC_CTX {
-    OPENSSL_WRAPPER_CLASS(OpenSSL_MAC_CTX, EVP_MAC_CTX, EVP_MAC_CTX);
-};
-
-class OpenSSL_MD_CTX {
-    OPENSSL_WRAPPER_CLASS(OpenSSL_MD_CTX, EVP_MD_CTX, EVP_MD_CTX);
-
-public:
-    static ErrorOr<OpenSSL_MD_CTX> create();
-};
-
-class OpenSSL_KDF_CTX {
-    OPENSSL_WRAPPER_CLASS(OpenSSL_KDF_CTX, EVP_KDF_CTX, EVP_KDF_CTX);
-};
-
-class OpenSSL_CIPHER_CTX {
-    OPENSSL_WRAPPER_CLASS(OpenSSL_CIPHER_CTX, EVP_CIPHER_CTX, EVP_CIPHER_CTX);
-
-public:
-    static ErrorOr<OpenSSL_CIPHER_CTX> create();
+class OpenSSL_X509 {
+    OPENSSL_WRAPPER_CLASS(OpenSSL_X509, X509, X509);
 };
 
 #undef OPENSSL_WRAPPER_CLASS
 
-ErrorOr<OpenSSL_BN> unsigned_big_integer_to_openssl_bignum(UnsignedBigInteger const& integer);
-ErrorOr<UnsignedBigInteger> openssl_bignum_to_unsigned_big_integer(OpenSSL_BN const& bn);
-
-ErrorOr<StringView> hash_kind_to_openssl_digest_name(Hash::HashKind hash);
-
-ErrorOr<ByteBuffer> get_byte_buffer_param_from_key(OpenSSL_PKEY& key, char const* key_name);
+// OpenSSL keeps generators of random numbers of its own, which it seeds when it is first asked for a number, and again
+// from time to time. This has it take those seeds from the generator of the system that AK::fill_with_random() takes
+// its numbers from, in place of how OpenSSL gets seeds from the system by itself. It is for a process in which OpenSSL
+// cannot get them: what it gets them through on Windows is refused a process that may open nothing by name. This has
+// to be called before OpenSSL is first asked for a random number.
+ErrorOr<void> seed_random_numbers_from_the_system();
 
 }

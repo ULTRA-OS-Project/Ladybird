@@ -6,48 +6,52 @@
 
 #pragma once
 
+#include <AK/Badge.h>
 #include <AK/Noncopyable.h>
 #include <AK/RefCounted.h>
 #include <AK/Types.h>
 #include <AK/Vector.h>
 #include <AK/WeakPtr.h>
+#include <LibGC/Cell.h>
+#include <LibGC/Ptr.h>
 #include <LibWeb/Export.h>
-#include <LibWeb/Layout/TreeBuilderRustFFI.h>
+#include <LibWeb/Forward.h>
+#include <LibWeb/Layout/LayoutRustFFI.h>
+#include <LibWeb/Layout/RenderDocument.h>
 
 namespace Web::Layout {
 
 class Node;
 class TextNode;
 
-static_assert(sizeof(RustFFI::NodeAllocation) == 24);
-static_assert(offsetof(RustFFI::NodeAllocation, slot) == 0);
-static_assert(offsetof(RustFFI::NodeAllocation, data) == 8);
-static_assert(offsetof(RustFFI::NodeAllocation, generation) == 16);
-
+// A document's layout node arena, in the render state the document's style engine created, which the host reaches
+// only through the document's host. It is kept alive by the layout shells and paint objects that reach the arena.
 class WEB_API NodeArena : public RefCounted<NodeArena> {
     AK_MAKE_NONCOPYABLE(NodeArena);
     AK_MAKE_NONMOVABLE(NodeArena);
 
 public:
-    NodeArena();
+    explicit NodeArena(RenderDocument&);
     ~NodeArena();
 
-    RustFFI::NodeAllocation allocate();
-    void free(RustFFI::NodeSlotId, u32 generation);
-    void* handle() const { return m_handle; }
+    void free_subtree(Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId);
+    Node* node_if_live(Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId) const;
+    RustFFI::DocumentHost* host() const { return m_render_document->host(); }
+    RenderDocument const& render_document() const { return *m_render_document; }
 
-    void enroll_text_node_for_content_sync(TextNode const&);
-    void enroll_node_for_replaced_content_facts_sync(Node const&);
+    DOM::Document* document() const { return m_document.ptr(); }
+    void set_document(Badge<DOM::Document>, DOM::Document* document) { m_document = document; }
+    void visit_edges(GC::Cell::Visitor&) const;
 
-    void sync_enrolled_content_for_layout();
+    // The arena reports to each DOM node whether it has a layout node, and whether that layout node has a committed
+    // box, as it changes them. Only the arena writes those bits onto the node.
+    void start_reporting_box_presence(Badge<DOM::Document>);
+    void stop_reporting_box_presence(Badge<DOM::Document>);
+    void commit_box_presence(DOM::Node&);
 
 private:
-    void sync_enrolled_text_node_content();
-    void sync_enrolled_replaced_content_facts();
-
-    void* m_handle { nullptr };
-    Vector<WeakPtr<TextNode>> m_text_nodes_enrolled_for_content_sync;
-    Vector<WeakPtr<Node>> m_nodes_enrolled_for_replaced_content_facts_sync;
+    NonnullRefPtr<RenderDocument> m_render_document;
+    GC::Ptr<DOM::Document> m_document;
 };
 
 }

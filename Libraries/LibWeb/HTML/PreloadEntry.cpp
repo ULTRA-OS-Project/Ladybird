@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Infrastructure/FetchParams.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Responses.h>
 #include <LibWeb/HTML/PreloadEntry.h>
 #include <LibWeb/HTML/Window.h>
 
@@ -23,8 +24,19 @@ GC::Ref<PreloadEntry> PreloadEntry::create()
 void PreloadEntry::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    visitor.visit(response);
     visitor.visit(on_response_available);
+    visitor.visit(controller);
+}
+
+void PreloadEntry::cancel()
+{
+    if (response || cancelled)
+        return;
+    cancelled = true;
+    if (auto callback = on_response_available) {
+        on_response_available = nullptr;
+        callback->function()(nullptr);
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/links.html#create-a-preload-key
@@ -59,7 +71,9 @@ bool consume_a_preloaded_resource(
     Fetch::Infrastructure::Request::Mode mode,
     Fetch::Infrastructure::Request::CredentialsMode credentials_mode,
     Utf16View integrity_metadata,
-    GC::Ref<GC::Function<void(GC::Ref<Fetch::Infrastructure::Response>)>> on_response_available)
+    GC::Ref<GC::Function<void(RefPtr<Fetch::Infrastructure::Response>)>> on_response_available,
+    Fetch::Engine::BodyIntent consumer_body_intent,
+    bool& preload_reports_timing)
 {
     // 1. Let key be a preload key whose URL is url, destination is destination, mode is mode, and credentials mode is
     //    credentialsMode.
@@ -81,28 +95,57 @@ bool consume_a_preloaded_resource(
     // 4. Let entry be preloads[key].
     auto entry = it->value;
 
-    // FIXME: 5. Let consumerIntegrityMetadata be the result of parsing integrityMetadata via SRI::parse_metadata.
-    // FIXME: 6. Let preloadIntegrityMetadata be the result of parsing entry's integrity metadata via SRI::parse_metadata.
-    // FIXME: 7. If none of the following conditions apply:
-    //              - consumerIntegrityMetadata is no metadata;
-    //              - consumerIntegrityMetadata is equal to preloadIntegrityMetadata;
-    //           then return false.
+    // FIXME: 5. If the result of running match integrity metadata given integrityMetadata and entry's integrity metadata
+    //           is false, then return false.
     (void)integrity_metadata;
 
-    // 8. Remove preloads[key].
+    // AD-HOC: A sync XHR consumer, whose event loop is paused while it's blocked, can't park on an in-flight entry whose
+    //         fetch's response has already arrived: Its processing may already be queued against the event loop,
+    //         beyond the reach of step 7's re-targeting, so it could not hand the response over. Return false, so
+    //         the consumer fetches on its own (as Blink/WebKit have every sync request do; see step 7), and leave the
+    //         entry in the map: The preload completes once the loop resumes.
+    if (!entry->response && consumer_body_intent == Fetch::Engine::BodyIntent::SyncAccumulate && entry->controller
+        && entry->controller->response_arrived()) {
+        return false;
+    }
+
+    // 6. Remove preloads[key].
     preloads.remove(it);
 
-    // 9. If entry's response is null, then set entry's on response available to onResponseAvailable.
+    // AD-HOC: A cancelled entry has no response to give. Return false, so the consumer fetches on its own.
+    if (entry->cancelled)
+        return false;
+
+    // AD-HOC: A preload reports its own timing to Resource Timing, but a speculative fetch does not. Let the consumer
+    //         know, so that it only reports timing when the preload does not.
+    preload_reports_timing = !entry->is_speculative;
+
+    // 7. If entry's response is null, then set entry's on response available to onResponseAvailable.
     if (!entry->response) {
         entry->on_response_available = on_response_available;
+
+        // AD-HOC: A sync XHR consumer has its event loop paused while it waits, so the preload's fetch, whose response
+        //         is otherwise handed over thru event-loop tasks, could never deliver. Move it onto a parallel queue of
+        //         its own, with the consumer's body intent: fetch response handover then reads its body and runs its
+        //         algorithms without the event loop, as it does for the consumer. Gecko too lets a sync XHR consume an
+        //         in-flight preload (XMLHttpRequestMainThread::FindPreload, FetchPreloader::AsyncConsume); Blink never
+        //         reuses a resource for a sync request (Resource::CanReuse), and WebKit's sync load bypasses its cache
+        //         and preloads (DocumentThreadableLoader::loadRequest).
+        if (consumer_body_intent == Fetch::Engine::BodyIntent::SyncAccumulate && entry->controller)
+            entry->controller->retarget(ParallelQueue::create(), consumer_body_intent);
     }
-    // 10. Otherwise, call onResponseAvailable with entry's response.
+    // 8. Otherwise, call onResponseAvailable with entry's response.
     else {
         on_response_available->function()(*entry->response);
     }
 
-    // 11. Return true.
+    // 9. Return true.
     return true;
+}
+
+void discard_speculative_preloads(DOM::Document& document)
+{
+    document.map_of_preloaded_resources().remove_all_matching([](auto const&, auto const& entry) { return entry->is_speculative; });
 }
 
 }

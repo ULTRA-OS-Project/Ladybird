@@ -4,7 +4,7 @@ dictionary MediaElementAudioSourceOptions {
 };
 
 // https://webaudio.github.io/web-audio-api/#MediaElementAudioSourceNode
-[Exposed=Window]
+[Exposed=Window, ImplementedIn=Rust]
 interface MediaElementAudioSourceNode : AudioNode {
     constructor (AudioContext context, MediaElementAudioSourceOptions options);
     [SameObject] readonly attribute HTMLMediaElement mediaElement;

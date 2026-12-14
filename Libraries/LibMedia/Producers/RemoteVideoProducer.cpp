@@ -5,162 +5,126 @@
  */
 
 #include <LibMedia/Producers/RemoteVideoProducer.h>
-#include <LibMedia/VideoFrame.h>
+#include <LibMediaCodecs/VideoFrame.h>
 
 namespace Media {
 
-NonnullRefPtr<RemoteVideoProducer> RemoteVideoProducer::create(VideoEdgeQueue edge, NonnullRefPtr<VideoFrameSlotDirectory> slot_directory, Delegates delegates)
+NonnullRefPtr<RemoteVideoProducer> RemoteVideoProducer::create(Delegates delegates)
 {
     VERIFY(delegates.request_start);
+    VERIFY(delegates.request_suspend);
     VERIFY(delegates.request_seek);
-    VERIFY(delegates.release_slot);
-    VERIFY(delegates.notify_space_available);
-    auto producer = adopt_ref(*new RemoteVideoProducer(move(edge), move(slot_directory), move(delegates)));
-    // A queued frame may have failed to resolve before its announcement arrived, so retry promptly.
-    producer->m_slot_directory->set_on_slots_changed([weak = producer->make_weak_ref()] {
-        if (auto strong = weak.strong_ref()) {
-            if (strong->m_wake_handler)
-                strong->m_wake_handler();
-        }
-    });
-    return producer;
+    return adopt_ref(*new RemoteVideoProducer(move(delegates)));
 }
 
-RemoteVideoProducer::RemoteVideoProducer(VideoEdgeQueue edge, NonnullRefPtr<VideoFrameSlotDirectory> slot_directory, Delegates delegates)
-    : m_edge(move(edge))
-    , m_slot_directory(move(slot_directory))
-    , m_delegates(move(delegates))
+RemoteVideoProducer::RemoteVideoProducer(Delegates delegates)
+    : m_delegates(move(delegates))
 {
 }
 
-void RemoteVideoProducer::notify_data_available()
+RemoteVideoProducer::~RemoteVideoProducer() = default;
+
+void RemoteVideoProducer::stop_consuming()
 {
-    release_ring_contents_if_suspended();
-    if (m_wake_handler)
-        m_wake_handler();
+    m_queued_frames.clear();
+    m_has_stopped_consuming = true;
 }
 
-void RemoteVideoProducer::release_ring_contents_if_suspended()
+void RemoteVideoProducer::receive_frame(u64 lend_id, u32 seek_id, NonnullRefPtr<VideoFrame> frame)
 {
-    auto status = m_edge.status();
-    if (!status.has_value() || status->seek_id != m_expected_seek_id || status->status != PipelineStatus::Suspended)
+    m_newest_received_lend_id = max(m_newest_received_lend_id, lend_id);
+    if (m_has_stopped_consuming || seek_id != m_expected_seek_id)
         return;
-
-    release_all_ring_frames();
+    if (m_queued_frames.size() >= MAX_QUEUED_FRAME_COUNT) {
+        dbgln("RemoteVideoProducer: Releasing a frame received past the limit of {} queued frames", MAX_QUEUED_FRAME_COUNT);
+        return;
+    }
+    m_queued_frames.append(move(frame));
+    m_wake_handler.dispatch();
 }
 
-void RemoteVideoProducer::release_all_ring_frames()
+void RemoteVideoProducer::receive_status(PipelineStatus status, u32 seek_id, PipelineCheckpoint checkpoint)
 {
-    auto released_any_frames = false;
-    if (m_current_frame) {
-        m_current_frame.clear();
-        m_edge.consume();
-        released_any_frames = true;
-    }
-    while (true) {
-        auto item = m_edge.peek();
-        if (!item.has_value())
-            break;
-        release_lent_slot(item->handle.pool_id, item->handle.slot_index);
-        m_edge.consume();
-        released_any_frames = true;
-    }
-    if (released_any_frames && m_delegates.notify_space_available)
-        m_delegates.notify_space_available();
+    if (m_has_stopped_consuming)
+        return;
+    m_checkpoint = max(m_checkpoint, checkpoint);
+    // A peer can send any value for the status.
+    if (to_underlying(status) > to_underlying(PipelineStatus::Error))
+        status = PipelineStatus::Error;
+    m_status = ReceivedStatus { status, seek_id };
+
+    // A suspended producer has let go of its decoder, and resuming seeks past the frames it lent anyway.
+    if (status == PipelineStatus::Suspended && seek_id == m_expected_seek_id)
+        m_queued_frames.clear();
+    m_wake_handler.dispatch();
+}
+
+void RemoteVideoProducer::notify_clock_resumed()
+{
+    if (m_has_stopped_consuming)
+        return;
+    m_wake_handler.dispatch();
 }
 
 void RemoteVideoProducer::start()
 {
-    if (m_delegates.request_start)
-        m_delegates.request_start();
+    m_delegates.request_start();
+}
+
+void RemoteVideoProducer::suspend()
+{
+    m_delegates.request_suspend();
 }
 
 void RemoteVideoProducer::set_wake_handler(PipelineWakeHandler handler)
 {
-    m_wake_handler = move(handler);
+    m_wake_handler.set(move(handler));
 }
 
-void RemoteVideoProducer::seek(AK::Duration timestamp)
+void RemoteVideoProducer::seek(AK::Duration timestamp, InvalidateHeldData invalidate_held_data)
 {
-    if (can_satisfy_seek_locally(timestamp))
+    if (m_has_stopped_consuming)
         return;
+    if (invalidate_held_data == InvalidateHeldData::No && can_satisfy_seek_locally(timestamp))
+        return;
+
+    // Released only after the request, so that the sink hears of the seek before their storage is decoded into again.
+    auto stale_frames = move(m_queued_frames);
     m_expected_seek_id++;
+    m_delegates.request_seek(timestamp, invalidate_held_data, m_newest_received_lend_id);
+    stale_frames.clear();
+}
 
-    release_all_ring_frames();
-
-    if (m_delegates.request_seek)
-        m_delegates.request_seek(timestamp);
+bool RemoteVideoProducer::has_end_of_stream_status() const
+{
+    return m_status.has_value() && m_status->seek_id == m_expected_seek_id && m_status->status == PipelineStatus::EndOfStream;
 }
 
 bool RemoteVideoProducer::can_satisfy_seek_locally(AK::Duration timestamp) const
 {
-    auto upper_bound = m_edge.available_upper_bound();
-    if (!upper_bound.has_value() || upper_bound->seek_id != m_expected_seek_id)
+    if (m_queued_frames.is_empty() || timestamp < m_queued_frames.first()->timestamp())
         return false;
-    if (timestamp > upper_bound->timestamp) {
-        auto status = m_edge.status();
-        if (!status.has_value() || status->seek_id != m_expected_seek_id || status->status != PipelineStatus::EndOfStream)
-            return false;
-    }
-
-    if (m_current_frame)
-        return timestamp >= m_current_frame->timestamp();
-    auto head = m_edge.peek();
-    return head.has_value() && head->seek_id == m_expected_seek_id && timestamp >= head->handle.timestamp;
+    if (timestamp < m_queued_frames.last()->conservative_end())
+        return true;
+    return has_end_of_stream_status();
 }
 
 VideoProducerOutput RemoteVideoProducer::peek()
 {
-    while (true) {
-        auto item = m_edge.peek();
-        if (!item.has_value()) {
-            auto status = m_edge.status();
-            if (!status.has_value() || status->seek_id != m_expected_seek_id)
-                return { nullptr, PipelineStatus::Pending };
-            return { nullptr, status->status };
-        }
-
-        if (item->seek_id != m_expected_seek_id) {
-            // If we have a current frame here, we've resolved it in a previous peek() without consume()ing it, so it
-            // will take care of releasing automatically.
-            if (m_current_frame)
-                m_current_frame = nullptr;
-            else
-                release_lent_slot(item->handle.pool_id, item->handle.slot_index);
-            m_edge.consume();
-            if (m_delegates.notify_space_available)
-                m_delegates.notify_space_available();
-            continue;
-        }
-
-        if (!m_current_frame)
-            m_current_frame = resolve(item->handle);
-        if (!m_current_frame)
-            return { nullptr, PipelineStatus::Pending };
-        return { m_current_frame, PipelineStatus::HaveData };
-    }
+    if (m_has_stopped_consuming)
+        return { nullptr, PipelineStatus::Pending, m_checkpoint };
+    if (!m_queued_frames.is_empty())
+        return { m_queued_frames.first(), PipelineStatus::HaveData, m_checkpoint };
+    if (!m_status.has_value() || m_status->seek_id != m_expected_seek_id)
+        return { nullptr, PipelineStatus::Pending, m_checkpoint };
+    return { nullptr, m_status->status, m_checkpoint };
 }
 
 void RemoteVideoProducer::consume()
 {
-    m_current_frame = nullptr;
-    m_edge.consume();
-    if (m_delegates.notify_space_available)
-        m_delegates.notify_space_available();
-}
-
-void RemoteVideoProducer::release_lent_slot(VideoFramePoolID pool_id, u32 slot_index) const
-{
-    if (m_delegates.release_slot)
-        m_delegates.release_slot(pool_id, slot_index);
-}
-
-RefPtr<VideoFrame> RemoteVideoProducer::resolve(VideoFrameHandle const& handle)
-{
-    return m_slot_directory->resolve_frame(handle, [weak = make_weak_ref(), pool_id = handle.pool_id, slot_index = handle.slot_index] {
-        if (auto producer = weak.strong_ref())
-            producer->release_lent_slot(pool_id, slot_index);
-    });
+    if (m_has_stopped_consuming || m_queued_frames.is_empty())
+        return;
+    m_queued_frames.remove(0);
 }
 
 }

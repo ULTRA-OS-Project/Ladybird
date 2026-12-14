@@ -4,70 +4,174 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <Compositor/BackingStoreFactory.h>
 #include <Compositor/ConnectionFromClient.h>
+#include <Compositor/FontSkia.h>
+#include <Compositor/MainDispatchQueue.h>
 #include <Compositor/Sandbox.h>
+#include <Compositor/SkiaBackendContext.h>
+#include <Compositor/VideoFrameSkia.h>
 #include <LibCore/ArgsParser.h>
+#include <LibCore/CrashHandler.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/InheritedHandles.h>
+#include <LibCore/Platform/TaskRole.h>
+#include <LibCore/Platform/ThreadQoS.h>
 #include <LibCore/Process.h>
+#include <LibCore/ResourceImplementationFile.h>
+#include <LibCore/StatsLog.h>
+#include <LibCore/System.h>
 #include <LibGfx/Font/Font.h>
-#include <LibGfx/Font/FontDatabase.h>
-#include <LibGfx/Font/PathFontProvider.h>
-#include <LibGfx/SkiaBackendContext.h>
+#include <LibGfx/GpuDeviceIdentity.h>
 #include <LibIPC/SingleServer.h>
 #include <LibMain/Main.h>
-#include <LibWebView/Utilities.h>
+#include <LibPlatformFeatures/ProcessFeatures.h>
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
+#if !defined(AK_OS_WINDOWS)
+    MUST(Core::System::signal(SIGPIPE, SIG_IGN));
+#endif
+
     AK::set_rich_debug_enabled(true);
 
     StringView mach_server_name;
     StringView cache_path;
+    StringView resource_root;
     bool wait_for_debugger = false;
     bool enable_test_mode = false;
-    bool force_cpu_painting = false;
+    StringView platform_features;
     bool force_fontconfig = false;
-    bool disable_async_scrolling = false;
     bool disable_sandbox = false;
+    StringView gpu_device;
 
+    int crash_report_fd = -1;
+    StringView stats_log_directory;
     Core::ArgsParser args_parser;
+    args_parser.add_option(stats_log_directory, "Directory for process statistics (JSON lines)", "stats-log-dir", 0, "path");
+    args_parser.add_option(crash_report_fd, "Descriptor for anonymous crash diagnostics", "crash-report-fd", 0, "fd");
     args_parser.add_option(mach_server_name, "Mach server name", "mach-server-name", 0, "mach_server_name");
     args_parser.add_option(cache_path, "Path to the profile cache", "cache-path", 0, "path");
+    args_parser.add_option(resource_root, "Path to the browser's resources", "resource-root", 0, "path");
     args_parser.add_option(wait_for_debugger, "Wait for debugger", "wait-for-debugger");
     args_parser.add_option(enable_test_mode, "Enable test mode", "test-mode");
-    args_parser.add_option(force_cpu_painting, "Force CPU painting", "force-cpu-painting");
+    args_parser.add_option(platform_features, "The platform features the Browser decided this process may use", "platform-features", 0, "feature,...");
     args_parser.add_option(force_fontconfig, "Force using fontconfig for font loading", "force-fontconfig");
-    args_parser.add_option(disable_async_scrolling, "Disable async scrolling", "disable-async-scrolling");
     args_parser.add_option(disable_sandbox, "Disable process sandboxing", "disable-sandbox");
+    args_parser.add_option(gpu_device, "The GPU to paint on, as the presentation identifies it", "gpu-device", 0, "identity");
+    StringView drm_format_modifiers;
+    args_parser.add_option(drm_format_modifiers, "The DRM format modifiers the presentation can import from that GPU", "drm-format-modifiers", 0, "hex,...");
     args_parser.parse(arguments);
+
+    auto stats_log = TRY(Core::StatsLog::create(stats_log_directory, "ladybird-gpu"sv));
+
+    if (resource_root.is_empty())
+        return Error::from_string_literal("--resource-root is required");
+
+    PlatformFeatures::ProcessFeatures::initialize_for_current_process(TRY(PlatformFeatures::ProcessFeatures::from_string(PlatformFeatures::FeatureProcess::Compositor, platform_features)));
+    auto const& features = PlatformFeatures::ProcessFeatures::the();
+
+    Optional<Gfx::GpuDeviceIdentity> preferred_gpu_device;
+    if (!gpu_device.is_empty()) {
+        preferred_gpu_device = Gfx::GpuDeviceIdentity::from_string(gpu_device);
+        if (!preferred_gpu_device.has_value())
+            return Error::from_string_literal("Malformed GPU device identity");
+    }
+
+    if (!drm_format_modifiers.is_empty()) {
+        Vector<u64> modifiers;
+        for (auto modifier : drm_format_modifiers.split_view(',')) {
+            auto value = modifier.to_number<u64>(TrimWhitespace::No, 16);
+            if (!value.has_value())
+                return Error::from_string_literal("Malformed DRM format modifier");
+            modifiers.append(*value);
+        }
+        Compositor::set_presentation_drm_format_modifiers(move(modifiers));
+    }
+
+#if defined(AK_OS_WINDOWS)
+    if (auto crash_report = Core::take_inherited_handle("crash-report"sv); !crash_report.is_error()) {
+        if (auto result = Core::CrashHandler::initialize(crash_report.value()); result.is_error())
+            warnln("Could not install crash report handler: {}", result.error());
+        (void)crash_report.release_value().release();
+    }
+#else
+    if (crash_report_fd >= 0) {
+        if (auto result = Core::CrashHandler::initialize(crash_report_fd); result.is_error())
+            warnln("Could not install crash report handler: {}", result.error());
+    }
+#endif
 
     if (wait_for_debugger)
         Core::Process::wait_for_debugger_and_break();
 
+    if (auto result = Core::Platform::adopt_foreground_application_task_role(); result.is_error())
+        warnln("Could not adopt the foreground application task role: {}", result.error());
+    if (auto result = Core::Platform::set_current_thread_qos(Core::Platform::ThreadQoS::UserInteractive); result.is_error())
+        warnln("Could not set main thread QoS: {}", result.error());
+
     if (enable_test_mode)
-        Gfx::force_hinting_for_testing(Gfx::FontHintingStyle::Normal);
+        Compositor::use_test_font_rendering();
 
-    WebView::platform_init();
-    auto& font_provider = static_cast<Gfx::PathFontProvider&>(Gfx::FontDatabase::the().install_system_font_provider(make<Gfx::PathFontProvider>()));
-    if (force_fontconfig) {
-        font_provider.set_name_but_fixme_should_create_custom_system_font_provider("FontConfig"_string);
-        Gfx::FontDatabase::the().set_force_freetype_rasterization(true);
-    }
-    for (auto const& path : TRY(Gfx::FontDatabase::font_directories()))
-        font_provider.load_all_fonts_from_uri(TRY(String::formatted("file://{}", path)));
-    font_provider.load_all_fonts_from_uri("resource://fonts"sv);
+    Core::ResourceImplementation::install(make<Core::ResourceImplementationFile>(TRY(String::from_utf8(resource_root))));
+    if (force_fontconfig)
+        Compositor::set_font_rasterizer(Compositor::FontRasterizer::FreeType);
 
-    if (!force_cpu_painting)
-        Gfx::SkiaBackendContext::initialize_gpu_backend();
+#if defined(AK_OS_LINUX)
+    // NB: The GPU driver starts threads, and Landlock does not confine a thread that already runs. Seccomp covers every
+    //     thread, so the rest of the sandbox can wait until the driver is done with the syscalls that only its setup uses.
+    if (!disable_sandbox)
+        TRY(Compositor::restrict_filesystem(resource_root));
+#endif
+
+    // Test results must not depend on which of Skia's raster pipelines the CPU that runs them gets.
+    if (!enable_test_mode)
+        Gfx::SkiaBackendContext::initialize_cpu_raster_for_this_cpu();
+    if (features.is_enabled(PlatformFeatures::Feature::GpuPainting))
+        Gfx::SkiaBackendContext::initialize_gpu_backend(preferred_gpu_device);
     auto skia_backend_context = Gfx::SkiaBackendContext::the_main_thread_context();
 
     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
+#ifdef AK_OS_MACOS
+    if (auto result = Compositor::drain_main_dispatch_queue_in_event_loop(); result.is_error())
+        warnln("Unable to drain the main dispatch queue, so HDR video will not show: {}", result.error());
+#endif
+
+    Core::CrashHandler::refresh_loaded_images();
 
     if (!disable_sandbox)
-        TRY(Compositor::apply_sandbox(cache_path));
+        TRY(Compositor::apply_sandbox(mach_server_name, cache_path, resource_root));
+
+    Optional<Gfx::GpuDeviceIdentity> gpu_device_identity;
+    Optional<Gfx::DrmRenderNode> gpu_render_node;
+#ifdef USE_VULKAN_DMABUF_IMAGES
+    // Hardware decoding only starts once the GPU it decodes on is named, which is only done when its frames can be imported.
+    if (skia_backend_context && features.is_enabled(PlatformFeatures::Feature::YCbCrImport) && skia_backend_context->vulkan_context().can_sample_through_ycbcr_conversion) {
+        gpu_device_identity = skia_backend_context->vulkan_context().device_identity;
+        gpu_render_node = skia_backend_context->vulkan_context().render_node;
+        Compositor::allow_video_surface_import();
+    }
+#endif
+#ifdef AK_OS_MACOS
+    // Any GPU the Compositor paints with can sample an IOSurface, so importing one needs no device to be named.
+    Compositor::allow_video_surface_import();
+#endif
+#ifdef USE_DIRECTX
+    if (skia_backend_context && features.is_enabled(PlatformFeatures::Feature::Direct3DVideoImport)) {
+        gpu_device_identity = Gfx::GpuDeviceIdentity::from_direct3d_adapter_luid(skia_backend_context->direct3d_context().adapter_luid());
+        Compositor::allow_video_surface_import();
+    }
+#endif
 
     auto client = TRY(IPC::take_over_accepted_client_from_system_server<Compositor::ConnectionFromClient>(
-        mach_server_name, move(skia_backend_context), !disable_async_scrolling));
+        mach_server_name, move(skia_backend_context), enable_test_mode));
+    client->async_gpu_device_reported(move(gpu_device_identity), gpu_render_node);
+
+    if (stats_log)
+        stats_log->start_sampling([](JsonObject& values) {
+            if (auto context = Gfx::SkiaBackendContext::the_main_thread_context())
+                values.set("gpu.skia_resource_cache_bytes"sv, context->resource_cache_bytes());
+        });
 
     return event_loop.exec();
 }

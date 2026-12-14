@@ -5,35 +5,29 @@
  */
 
 #include <LibGfx/Matrix4x4.h>
-#include <LibWeb/CSS/ComputedProperties.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/Layout/Box.h>
+#include <LibWeb/Layout/LayoutRustBridge.h>
 #include <LibWeb/Layout/Node.h>
-#include <LibWeb/Layout/SVGPatternBox.h>
-#include <LibWeb/Layout/SVGSVGBox.h>
-#include <LibWeb/Painting/DisplayList.h>
-#include <LibWeb/Painting/DisplayListRecorder.h>
-#include <LibWeb/Painting/DisplayListRecordingContext.h>
-#include <LibWeb/Painting/PaintStyle.h>
-#include <LibWeb/Painting/SVGGraphicsPaintable.h>
-#include <LibWeb/Painting/StackingContext.h>
+#include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/SVG/AttributeNames.h>
-#include <LibWeb/SVG/AttributeParser.h>
+#include <LibWeb/SVG/AttributeParsing.h>
 #include <LibWeb/SVG/FragmentIdentifier.h>
+#include <LibWeb/SVG/SVGAnimatedTransformList.h>
 #include <LibWeb/SVG/SVGGraphicsElement.h>
 #include <LibWeb/SVG/SVGPatternElement.h>
+#include <LibWeb/SVG/SVGUnitTypes.h>
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGPatternElement);
-
-SVGPatternElement::SVGPatternElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGElement(document, move(qualified_name))
+SVGPatternElement::SVGPatternElement(DOM::RustMadePrefix prefix)
+    : SVGElement(prefix)
 {
 }
 
 void SVGPatternElement::initialize_element()
 {
-    SVGFitToViewBox::initialize_fit_to_view_box();
+    SVGFitToViewBox::initialize_fit_to_view_box(*this);
 }
 
 void SVGPatternElement::visit_edges(Cell::Visitor& visitor)
@@ -41,6 +35,18 @@ void SVGPatternElement::visit_edges(Cell::Visitor& visitor)
     Base::visit_edges(visitor);
     SVGURIReferenceMixin::visit_edges(visitor);
     SVGFitToViewBox::visit_edges(visitor);
+    visitor.visit(m_pattern_transform_for_bindings);
+}
+
+// https://svgwg.org/svg2-draft/pservers.html#__svg__SVGPatternElement__patternTransform
+GC::Ref<SVGAnimatedTransformList> SVGPatternElement::pattern_transform_for_bindings()
+{
+    // The patternTransform IDL attribute reflects the computed value of the transform property and the
+    // ‘patternTransform’ presentation attribute.
+    // FIXME: Reflect the computed value of the transform property rather than only the presentation attribute.
+    if (!m_pattern_transform_for_bindings)
+        m_pattern_transform_for_bindings = SVGAnimatedTransformList::create(*this, AttributeNames::patternTransform);
+    return *m_pattern_transform_for_bindings;
 }
 
 void SVGPatternElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
@@ -49,30 +55,85 @@ void SVGPatternElement::attribute_changed(Utf16FlyString const& name, Optional<U
     SVGFitToViewBox::attribute_changed(*this, name, value);
 
     if (name == AttributeNames::patternUnits) {
-        m_pattern_units = AttributeParser::parse_units(value.value_or({}));
+        m_pattern_units = parse_units(value.value_or({}));
     } else if (name == AttributeNames::patternContentUnits) {
-        m_pattern_content_units = AttributeParser::parse_units(value.value_or({}));
+        m_pattern_content_units = parse_units(value.value_or({}));
     } else if (name == AttributeNames::patternTransform) {
-        if (auto transform_list = AttributeParser::parse_transform(value.value_or({})); transform_list.has_value()) {
+        if (auto transform_list = parse_transform(value.value_or({})); transform_list.has_value()) {
             m_pattern_transform = transform_from_transform_list(*transform_list);
         } else {
             m_pattern_transform = {};
         }
+        if (m_pattern_transform_for_bindings)
+            m_pattern_transform_for_bindings->synchronize();
     } else if (name == AttributeNames::x) {
-        m_x = AttributeParser::parse_number_percentage(value.value_or({}));
+        m_x = parse_number_percentage(value.value_or({}));
     } else if (name == AttributeNames::y) {
-        m_y = AttributeParser::parse_number_percentage(value.value_or({}));
+        m_y = parse_number_percentage(value.value_or({}));
     } else if (name == AttributeNames::width) {
-        m_width = AttributeParser::parse_number_percentage(value.value_or({}));
+        m_width = parse_number_percentage(value.value_or({}));
     } else if (name == AttributeNames::height) {
-        m_height = AttributeParser::parse_number_percentage(value.value_or({}));
+        m_height = parse_number_percentage(value.value_or({}));
     }
+
+    // A pattern that names this one inherits the attributes it does not carry, so a change here is a change to every
+    // pattern whose chain passes through this one.
+    if (auto id = this->id(); id.has_value() && m_list_node.is_in_list())
+        document().republish_svg_patterns_inheriting_from(*id);
 }
 
-GC::Ptr<SVGPatternElement const> SVGPatternElement::linked_pattern(GC::RootHashTable<SVGPatternElement const*>& seen_patterns) const
+void SVGPatternElement::inserted()
+{
+    Base::inserted();
+    update_document_pattern_list_membership();
+}
+
+void SVGPatternElement::removed_from(IsSubtreeRoot is_subtree_root, Node* old_ancestor, Node& old_root)
+{
+    Base::removed_from(is_subtree_root, old_ancestor, old_root);
+    update_document_pattern_list_membership();
+}
+
+void SVGPatternElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<Node> old_ancestor)
+{
+    Base::moved_from(is_subtree_root, old_ancestor);
+    update_document_pattern_list_membership();
+}
+
+void SVGPatternElement::finalize()
+{
+    Base::finalize();
+
+    // A collected pattern may never run its removal steps, so unlink it here rather than leave the document's list
+    // holding a destroyed node. Nothing is republished: this runs during a collection, which may already have finalized
+    // the other patterns and the document.
+    if (m_list_node.is_in_list())
+        m_list_node.remove();
+}
+
+// Every connected pattern takes part, shadow trees included: a pattern's `href` resolves in the document scope, so a
+// pattern inside a <use> shadow tree can still inherit from a template in the document.
+void SVGPatternElement::update_document_pattern_list_membership()
+{
+    if (is_connected() == m_list_node.is_in_list())
+        return;
+    if (is_connected())
+        document().register_svg_pattern_element({}, *this);
+    else
+        document().unregister_svg_pattern_element({}, *this);
+}
+
+Optional<Utf16String> SVGPatternElement::href_attribute_value() const
+{
+    if (has_attribute(AttributeNames::href))
+        return get_attribute(AttributeNames::href);
+    return get_attribute(AttributeNames::xlink_href);
+}
+
+Optional<Utf16String> SVGPatternElement::linked_id() const
 {
     // FIXME: This can only resolve same-document references. The spec allows cross-document references.
-    auto link = has_attribute(AttributeNames::href) ? get_attribute(AttributeNames::href) : get_attribute(AttributeNames::xlink_href);
+    auto link = href_attribute_value();
     if (!link.has_value() || link->is_empty())
         return {};
 
@@ -84,11 +145,20 @@ GC::Ptr<SVGPatternElement const> SVGPatternElement::linked_pattern(GC::RootHashT
     if (!id.has_value() || id->is_empty())
         return {};
 
-    auto element = document().get_element_by_id(decode_fragment_identifier(id.value()));
+    return decode_fragment_identifier(id.value());
+}
+
+GC::Ptr<SVGPatternElement const> SVGPatternElement::linked_pattern(GC::RootHashTable<SVGPatternElement const*>& seen_patterns) const
+{
+    auto id = linked_id();
+    if (!id.has_value())
+        return {};
+
+    auto element = document().get_element_by_id(*id);
     if (!element)
         return {};
 
-    if (element == this)
+    if (element == GC::Ref { *this })
         return {};
     auto* pattern = as_if<SVGPatternElement>(*element);
     if (!pattern)
@@ -230,104 +300,51 @@ NumberPercentage SVGPatternElement::pattern_height_impl(GC::RootHashTable<SVGPat
     return NumberPercentage::create_number(0);
 }
 
-Optional<Painting::PaintStyle> SVGPatternElement::to_gfx_paint_style(SVGPaintContext const& paint_context, DisplayListRecordingContext& recording_context, Layout::Node const& target_layout_node) const
+void SVGPatternElement::push_paint_server_description(void* sink, Layout::Node const& target_layout_node) const
 {
     auto content_element = pattern_content_element();
     if (!content_element)
-        return {};
+        return;
 
-    Layout::SVGPatternBox const* pattern_box = nullptr;
-    target_layout_node.for_each_child_of_type<Layout::SVGPatternBox>([&](auto const& candidate) {
-        if (&candidate.dom_node() == content_element.ptr()) {
+    Layout::Box const* pattern_box = nullptr;
+    target_layout_node.for_each_child_of_type<Layout::Box>([&](auto const& candidate) {
+        if (candidate.is_svg_pattern_box() && candidate.dom_node() == content_element.ptr()) {
             pattern_box = &candidate;
             return IterationDecision::Break;
         }
         return IterationDecision::Continue;
     });
     if (!pattern_box)
-        return {};
+        return;
 
-    auto pattern_paintable = pattern_box->paintable_box();
-    if (!pattern_paintable)
-        return {};
-
-    float tile_x = 0;
-    float tile_y = 0;
-    float tile_width = 0;
-    float tile_height = 0;
-    if (pattern_units() == SVGUnits::ObjectBoundingBox) {
-        // For objectBoundingBox, values are fractions of the bounding box.
-        // NumberPercentage::value() already normalizes percentages to 0-1 range.
-        auto const& bbox = paint_context.path_bounding_box;
-        tile_x = pattern_x().value() * bbox.width() + bbox.x();
-        tile_y = pattern_y().value() * bbox.height() + bbox.y();
-        tile_width = pattern_width().value() * bbox.width();
-        tile_height = pattern_height().value() * bbox.height();
-    } else {
-        // For userSpaceOnUse, resolve percentages relative to the viewport.
-        auto const& viewport = paint_context.viewport;
-        tile_x = pattern_x().resolve_relative_to(viewport.width());
-        tile_y = pattern_y().resolve_relative_to(viewport.height());
-        tile_width = pattern_width().resolve_relative_to(viewport.width());
-        tile_height = pattern_height().resolve_relative_to(viewport.height());
-    }
-
-    if (tile_width <= 0 || tile_height <= 0)
-        return {};
-
-    auto tile_rect = paint_context.paint_transform.map(Gfx::FloatRect { tile_x, tile_y, tile_width, tile_height });
-
-    if (tile_rect.is_empty())
-        return {};
-
-    auto const* svg_node = target_layout_node.first_ancestor_of_type<Layout::SVGSVGBox>();
-    if (!svg_node || !svg_node->paintable_box())
-        return {};
-    auto svg_element_rect = svg_node->paintable_box()->absolute_rect();
-    auto svg_offset = recording_context.rounded_device_point(svg_element_rect.location()).to_type<int>().to_type<float>();
-    tile_rect.translate_by(svg_offset);
-
-    auto content_origin = paint_context.paint_transform.map(Gfx::FloatPoint { 0, 0 }) + svg_offset;
-    auto visual_context_tree = Painting::AccumulatedVisualContextTree::create_with_content_offset(-Gfx::IntPoint(content_origin.to_type<int>()));
-    auto display_list = Painting::DisplayList::create(visual_context_tree);
-    Painting::DisplayListRecorder display_list_recorder(*display_list, visual_context_tree, recording_context.display_list_recorder().resource_storage());
-    auto paint_context_copy = recording_context.clone(display_list_recorder);
-
-    Gfx::AffineTransform target_svg_transform;
-    auto paintable = target_layout_node.paintable();
-    if (auto const* svg_graphics_paintable = as_if<Painting::SVGGraphicsPaintable>(paintable.ptr()))
-        target_svg_transform = svg_graphics_paintable->computed_transforms().svg_transform();
-    paint_context_copy.set_svg_transform(target_svg_transform);
-
-    Painting::StackingContext::paint_svg(paint_context_copy, *pattern_paintable, Painting::PaintPhase::Foreground);
-
-    Optional<Gfx::AffineTransform> user_space_pattern_transform;
-    auto const& css_transformations = computed_values()->transformations();
-    if (!css_transformations.is_empty()) {
-        auto matrix = Gfx::FloatMatrix4x4::identity();
-        for (auto const& css_transform : css_transformations)
-            matrix = matrix * css_transform->to_matrix(*pattern_paintable);
-
-        user_space_pattern_transform = extract_2d_affine_transform(matrix);
-    } else {
-        user_space_pattern_transform = pattern_transform();
-    }
-
-    Optional<Gfx::AffineTransform> device_pattern_transform;
-    if (user_space_pattern_transform.has_value()) {
-        if (!user_space_pattern_transform->inverse().has_value())
-            return {};
-        // patternTransform is defined in user space, but the tile rect and shader operate in device pixel space.
-        // Convert by conjugating with paint_transform.
-        if (auto inv = paint_context.paint_transform.inverse(); inv.has_value()) {
-            auto transform = paint_context.paint_transform;
-            device_pattern_transform = transform.multiply(*user_space_pattern_transform).multiply(*inv);
-        }
-    }
-
-    return Painting::PaintStyle { Painting::PatternPaintStyle { { *display_list, move(visual_context_tree) }, tile_rect, device_pattern_transform } };
+    Layout::RustFFI::FfiSvgPatternDescription description {};
+    description.pattern_box = Layout::Node::slot_id(pattern_box);
+    description.units_are_object_bounding_box = pattern_units() == SVGUnits::ObjectBoundingBox;
+    description.content_units_are_object_bounding_box = pattern_content_units() == SVGUnits::ObjectBoundingBox;
+    description.has_view_box = view_box().has_value();
+    description.x = Layout::to_ffi_number_percentage(pattern_x());
+    description.y = Layout::to_ffi_number_percentage(pattern_y());
+    description.width = Layout::to_ffi_number_percentage(pattern_width());
+    description.height = Layout::to_ffi_number_percentage(pattern_height());
+    description.pattern_transform_attribute = pattern_transform();
+    auto const* transform_values = style_group<CSS::ComputedValues::TransformValues>();
+    auto const* css_transform_entries = transform_values ? transform_values->resolved_transforms.pointer : nullptr;
+    auto css_transform_count = transform_values ? transform_values->resolved_transforms.length : 0;
+    Layout::RustFFI::layout_arena_svg_paint_resources_push_pattern(sink, &description, css_transform_entries, css_transform_count);
 }
 
 // Reflected length accessors are generated by SVGElement's reflection macro.
+
+// https://svgwg.org/svg2-draft/pservers.html#__svg__SVGPatternElement__patternUnits
+GC::Ref<SVGAnimatedEnumeration> SVGPatternElement::pattern_units_for_bindings()
+{
+    return svg_animated_enumeration_for_attribute(AttributeNames::patternUnits, svg_unit_type_keywords, to_underlying(SVGUnitType::ObjectBoundingBox));
+}
+
+// https://svgwg.org/svg2-draft/pservers.html#__svg__SVGPatternElement__patternContentUnits
+GC::Ref<SVGAnimatedEnumeration> SVGPatternElement::pattern_content_units_for_bindings()
+{
+    return svg_animated_enumeration_for_attribute(AttributeNames::patternContentUnits, svg_unit_type_keywords, to_underlying(SVGUnitType::UserSpaceOnUse));
+}
 
 }

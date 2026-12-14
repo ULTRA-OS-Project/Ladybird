@@ -11,42 +11,30 @@
 #include <AK/Error.h>
 #include <AK/LexicalPath.h>
 #include <AK/StringView.h>
+#include <AK/Time.h>
 #include <LibCore/File.h>
 
 namespace FileSystem {
-
-#define DEFAULT_PATH "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin"
-#define DEFAULT_PATH_SV "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin"sv
 
 ErrorOr<ByteString> current_working_directory();
 ErrorOr<ByteString> absolute_path(StringView path);
 ErrorOr<ByteString> real_path(StringView path);
 
 bool exists(StringView path);
-bool exists(int fd);
-
 bool is_regular_file(StringView path);
-bool is_regular_file(int fd);
-
 bool is_directory(StringView path);
-bool is_directory(int fd);
-
 bool is_link(StringView path);
+
+#if !defined(AK_OS_WINDOWS)
+bool exists(int fd);
+bool is_regular_file(int fd);
+bool is_directory(int fd);
 bool is_link(int fd);
+#endif
 
 enum class RecursionMode {
     Allowed,
     Disallowed
-};
-
-enum class LinkMode {
-    Allowed,
-    Disallowed
-};
-
-enum class AddDuplicateFileMarker {
-    Yes,
-    No,
 };
 
 enum class PreserveMode {
@@ -58,13 +46,15 @@ enum class PreserveMode {
 AK_ENUM_BITWISE_OPERATORS(PreserveMode);
 
 ErrorOr<void> copy_file(StringView destination_path, StringView source_path, struct stat const& source_stat, Core::File& source, PreserveMode = PreserveMode::Nothing);
-ErrorOr<void> copy_directory(StringView destination_path, StringView source_path, struct stat const& source_stat, LinkMode = LinkMode::Disallowed, PreserveMode = PreserveMode::Nothing);
-ErrorOr<void> copy_file_or_directory(StringView destination_path, StringView source_path, RecursionMode = RecursionMode::Allowed, LinkMode = LinkMode::Disallowed, AddDuplicateFileMarker = AddDuplicateFileMarker::Yes, PreserveMode = PreserveMode::Nothing);
 ErrorOr<void> move_file(StringView destination_path, StringView source_path, PreserveMode = PreserveMode::Nothing);
+// Renames a file within one file system, failing with EEXIST instead of replacing an existing destination. A file system
+// that cannot do that atomically gets a copy in a destination file created only if none exists. The file is at its
+// destination when this succeeds, even if a source the copy could not remove is left behind.
+ErrorOr<void> rename_without_replacing(StringView destination_path, StringView source_path);
 ErrorOr<void> remove(StringView path, RecursionMode);
-ErrorOr<off_t> size_from_stat(StringView path);
-ErrorOr<off_t> size_from_fstat(int fd);
-bool can_delete_or_move(StringView path);
+ErrorOr<void> remove_directory(StringView path);
+ErrorOr<u64> size_from_stat(StringView path);
+ErrorOr<void> set_modification_time(StringView path, UnixDateTime);
 
 struct DiskSpace {
     u64 free_bytes { 0 };

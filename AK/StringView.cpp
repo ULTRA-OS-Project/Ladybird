@@ -7,7 +7,6 @@
 #include <AK/ByteBuffer.h>
 #include <AK/ByteString.h>
 #include <AK/Enumerate.h>
-#include <AK/FlyString.h>
 #include <AK/Function.h>
 #include <AK/String.h>
 #include <AK/StringBuilder.h>
@@ -20,12 +19,6 @@
 namespace AK {
 
 StringView::StringView(String const& string)
-    : m_characters(reinterpret_cast<char const*>(string.bytes().data()))
-    , m_length(string.bytes().size())
-{
-}
-
-StringView::StringView(FlyString const& string)
     : m_characters(reinterpret_cast<char const*>(string.bytes().data()))
     , m_length(string.bytes().size())
 {
@@ -214,26 +207,6 @@ String StringView::to_ascii_lowercase_string() const
     }));
 
     return result;
-}
-
-String StringView::to_ascii_uppercase_string() const
-{
-    VERIFY(Utf8View { *this }.validate());
-
-    String result;
-
-    MUST(result.replace_with_new_string(Badge<StringView> {}, length(), [&](Bytes buffer) -> ErrorOr<void> {
-        for (auto [i, character] : enumerate(bytes()))
-            buffer[i] = static_cast<u8>(AK::to_ascii_uppercase(character));
-        return {};
-    }));
-
-    return result;
-}
-
-String StringView::to_ascii_titlecase_string() const
-{
-    return StringUtils::to_titlecase(*this);
 }
 
 StringView StringView::substring_view_starting_from_substring(StringView substring) const

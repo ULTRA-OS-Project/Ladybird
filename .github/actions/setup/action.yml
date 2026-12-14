@@ -18,10 +18,21 @@ inputs:
     description: 'Whether the setup is for building or linting'
     required: false
     default: 'build'
+  build_preset:
+    description: 'When the setup is for building, set the build preset (e.g. Release)'
+    required: false
+    default: 'Release'
+  use_caches:
+    description: 'Whether to restore and save caches of downloaded files'
+    required: false
+    default: 'true'
 outputs:
   ccache_path:
     description: 'Path to the ccache directory'
     value: ${{ steps.workspace.outputs.ccache_path }}
+  sccache_path:
+    description: 'Path to the sccache directory'
+    value: ${{ steps.workspace.outputs.sccache_path }}
   vcpkg_cache_path:
     description: 'Path to the vcpkg binary cache'
     value: ${{ steps.workspace.outputs.vcpkg_cache_path }}
@@ -35,44 +46,67 @@ runs:
       run: |
         echo "LADYBIRD_SOURCE_DIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
         echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_ENV"
-        echo "VCPKG_ROOT=${GITHUB_WORKSPACE}/Build/vcpkg" >> "$GITHUB_ENV"
         echo "ccache_path=${GITHUB_WORKSPACE}/.ccache" >> "$GITHUB_OUTPUT"
+        echo "SCCACHE_DIR=${GITHUB_WORKSPACE}/.sccache" >> "$GITHUB_ENV"
+        echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
+        echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
+        echo "sccache_path=${GITHUB_WORKSPACE}/.sccache" >> "$GITHUB_OUTPUT"
         echo "vcpkg_cache_path=${GITHUB_WORKSPACE}/Build/caches/vcpkg-binary-cache" >> "$GITHUB_OUTPUT"
         echo "GIT_CONFIG_GLOBAL=${RUNNER_TEMP}/gitconfig" >> "$GITHUB_ENV"
         git config --file "${RUNNER_TEMP}/gitconfig" --add safe.directory "${GITHUB_WORKSPACE}"
         mkdir -p "${RUNNER_TEMP}/pip-cache"
         echo "PIP_CACHE_DIR=${RUNNER_TEMP}/pip-cache" >> "$GITHUB_ENV"
 
-    - uses: actions/setup-python@v7
+    - uses: actions/setup-python@v7.1.0
       if: ${{ inputs.os != 'Linux' }}
       with:
         python-version: 3.12
-        cache: 'pip'
+        cache: ${{ inputs.use_caches == 'true' && 'pip' || '' }}
+        cache-dependency-path: requirements.txt
 
-    # actions/setup-python can fail to find its tool-cache pip inside job containers.
+    # Use the system interpreter in Linux job containers: actions/setup-python can
+    # fail to find its tool-cache pip there.
     - name: 'Set up Python environment'
-      if: ${{ inputs.os == 'Linux' }}
       shell: bash
       run: |
-        python3 -m venv "${RUNNER_TEMP}/ladybird-python"
-        echo "${RUNNER_TEMP}/ladybird-python/bin" >> "$GITHUB_PATH"
-        echo "pythonLocation=${RUNNER_TEMP}/ladybird-python" >> "$GITHUB_ENV"
+        python_bin=$(python3 "${GITHUB_WORKSPACE}/Meta/Utils/python_environment.py" --print-bin | tr -d '\r')
+        echo "${python_bin}" >> "$GITHUB_PATH"
+        echo "pythonLocation=$(dirname "${python_bin}")" >> "$GITHUB_ENV"
 
-    - name: 'Install Python dependencies'
+    - name: 'Select latest Xcode'
+      if: ${{ inputs.os == 'macOS' }}
+      uses: maxim-lobanov/setup-xcode@v1.7.0
+      with:
+        xcode-version: '27'
+
+    - name: 'Install Dependencies'
+      if: ${{ inputs.os == 'macOS' }}
       shell: bash
       run: |
-        python3 -m pip install --upgrade pip
+        brew update
 
-        if ${{ inputs.type == 'build' }} ; then
-          pip3 install pyyaml requests six
-        else
-          pip3 install -r "${GITHUB_WORKSPACE}/Meta/Linters/requirements.txt"
-        fi
+        brew unlink openssl@3 || true
 
-    - name: Ensure clang-cl is available
-      if: ${{ inputs.os == 'Windows' && inputs.toolchain == 'ClangCL' }}
+        brew install \
+            autoconf \
+            autoconf-archive \
+            automake \
+            bash \
+            ccache \
+            coreutils \
+            libtool \
+            nasm \
+            ninja \
+            pkg-config \
+            sccache \
+            unzip
+
+    - name: 'Install Dependencies'
+      if: ${{ inputs.os == 'Windows' }}
       shell: bash
       run: |
+        choco install -y sccache --no-progress
+
         if ! where clang-cl > /dev/null 2>&1 ; then
           # Keep the LLVM version in sync with GitHub's Windows runner image:
           # https://github.com/actions/runner-images/blob/main/images/windows/Windows2025-Readme.md
@@ -83,48 +117,33 @@ runs:
         fi
         clang-cl --version
 
-    - name: 'Select latest Xcode'
-      if: ${{ inputs.os == 'macOS' || inputs.os == 'Android' }}
-      uses: maxim-lobanov/setup-xcode@v1
-      with:
-        xcode-version: '26.5'
-
-    - name: 'Install Dependencies'
-      if: ${{ inputs.os == 'macOS' || inputs.os == 'Android' }}
+    - name: 'Put rustup on the PATH'
+      if: ${{ inputs.os == 'macOS' }}
       shell: bash
       run: |
-        brew update
-
-        brew install \
-            autoconf \
-            autoconf-archive \
-            automake \
-            bash \
-            ccache \
-            coreutils \
-            libtool \
-            llvm@21 \
-            nasm \
-            ninja \
-            pkg-config \
-            qt \
-            unzip
-
-    - name: 'Install Rust toolchain'
-      if: ${{ inputs.os == 'macOS' || inputs.os == 'Android' }}
-      uses: dtolnay/rust-toolchain@stable
-
-    - name: 'Warm up the Rust toolchain'
-      if: ${{ inputs.os == 'macOS' || inputs.os == 'Android' }}
-      shell: bash
-      run: |
-        if rustup toolchain install ; then
+        if command -v rustup > /dev/null 2>&1 ; then
           exit 0
         fi
 
-        # Some Blacksmith runner images boot with a partially installed toolchain whose files rustup does not know
-        # about. It cannot repair that on its own and fails with a "detected conflict" error, so wipe the toolchain and
-        # retry.
+        # The self-hosted macOS runners have rustup installed in the cargo home, but not on their PATH.
+        CARGO_BIN="${CARGO_HOME:-${HOME}/.cargo}/bin"
+        if [ ! -x "${CARGO_BIN}/rustup" ]; then
+          echo "rustup is neither on the PATH nor in ${CARGO_BIN}; install it on this runner" >&2
+          exit 1
+        fi
+        echo "${CARGO_BIN}" >> "${GITHUB_PATH}"
+
+    - name: 'Warm up the Rust toolchain'
+      if: ${{ inputs.os == 'macOS' || inputs.os == 'Windows' }}
+      shell: bash
+      run: |
+        if rustup toolchain install && cargo --version && rustc --version ; then
+          exit 0
+        fi
+
+        # Some Blacksmith runner images boot with a partially installed toolchain. Either it has files rustup doesn't
+        # know about, which rustup can't repair on its own and fails on with a "detected conflict" error, or it lacks
+        # cargo or rustc although rustup reports the toolchain as installed. So wipe the toolchain and retry.
         CHANNEL=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "${{ github.workspace }}/rust-toolchain.toml")
         if [ -z "${CHANNEL}" ]; then
           echo "Could not determine the pinned Rust channel" >&2
@@ -134,6 +153,8 @@ runs:
         echo "Reinstalling Rust toolchain ${CHANNEL} from scratch"
         rustup toolchain uninstall "${CHANNEL}" || rm -rf "$(rustup show home)/toolchains/${CHANNEL}"-*
         rustup toolchain install
+        cargo --version
+        rustc --version
 
     - name: 'Resolve wasm-tools release'
       id: 'wasm-tools'
@@ -158,12 +179,12 @@ runs:
         echo "filename=${NAME}.${EXTENSION}" >> "$GITHUB_OUTPUT"
         echo "extension=${EXTENSION}" >> "$GITHUB_OUTPUT"
 
-    - name: 'Cache wasm-tools'
+    - name: 'Restore wasm-tools'
       id: 'wasm-tools-cache'
-      if: ${{ inputs.type == 'build' && inputs.os != 'Linux' }}
-      uses: actions/cache@v6
+      if: ${{ inputs.use_caches == 'true' && inputs.type == 'build' && inputs.os != 'Linux' }}
+      uses: actions/cache/restore@v6.1.0
       with:
-        path: ${{ github.workspace }}/${{ steps.wasm-tools.outputs.name }}
+        path: ${{ github.workspace }}/wasm-tools
         key: ${{ steps.wasm-tools.outputs.name }}
 
     - name: 'Install wasm-tools'
@@ -191,11 +212,56 @@ runs:
           tar -xzf "${FILENAME}"
         fi
         rm "${FILENAME}"
+        mv "${{ steps.wasm-tools.outputs.name }}" wasm-tools
+
+    # Saved right after the install rather than by actions/cache's post-job step, which runs only if the whole job
+    # succeeds — so a flaky test would keep the cache from ever being saved.
+    - name: 'Save wasm-tools'
+      if: ${{ github.ref == 'refs/heads/master' && inputs.use_caches == 'true' && inputs.type == 'build' && inputs.os != 'Linux' && steps.wasm-tools-cache.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@v6.1.0
+      with:
+        path: ${{ github.workspace }}/wasm-tools
+        key: ${{ steps.wasm-tools-cache.outputs.cache-primary-key }}
 
     - name: 'Add wasm-tools to PATH'
       if: ${{ inputs.type == 'build' && inputs.os != 'Linux' }}
       shell: bash
-      run: echo "${GITHUB_WORKSPACE}/${{ steps.wasm-tools.outputs.name }}" >> "$GITHUB_PATH"
+      run: echo "${GITHUB_WORKSPACE}/wasm-tools" >> "$GITHUB_PATH"
+
+    - name: 'Restore cargo registry'
+      id: 'cargo-registry'
+      if: ${{ inputs.use_caches == 'true' }}
+      uses: actions/cache/restore@v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry
+          /opt/cargo/registry
+        key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Libraries/LibJS/Flap/Cargo.lock') }}
+        restore-keys: |
+          cargo-registry-${{ runner.os }}-
+
+    - name: 'Fetch cargo dependencies'
+      shell: bash
+      run: |
+        # Fetch every crate in both lockfiles, so the registry cache saved after this step is complete no matter
+        # which job saves it first, or which crates that job builds. Builds of older commits run this action from
+        # master, so skip any manifest that the checkout doesn't have.
+        for manifest in Cargo.toml Libraries/LibJS/Flap/Cargo.toml; do
+          if [ -f "${manifest}" ]; then
+            cargo fetch --locked --manifest-path "${manifest}"
+          fi
+        done
+
+    # Saved right after the fetch rather than by actions/cache's post-job step, which runs only if the whole job
+    # succeeds — so a flaky test would keep the cache from ever being saved.
+    - name: 'Save cargo registry'
+      if: ${{ github.ref == 'refs/heads/master' && inputs.use_caches == 'true' && steps.cargo-registry.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry
+          /opt/cargo/registry
+        key: ${{ steps.cargo-registry.outputs.cache-primary-key }}
 
     - name: 'Set required environment variables'
       if: ${{ inputs.os == 'Linux' && inputs.arch == 'arm64' }}
@@ -205,4 +271,4 @@ runs:
     - name: 'Install vcpkg'
       if: ${{ inputs.type == 'build' }}
       shell: bash
-      run: ./Meta/Utils/build_vcpkg.py
+      run: ./Meta/ladybird.py vcpkg --preset "${{ inputs.build_preset }}"

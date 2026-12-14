@@ -4,713 +4,1052 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
+#include <AK/Debug.h>
+#include <AK/Format.h>
+#include <AK/HashTable.h>
 #include <AK/ScopeGuard.h>
-#include <LibGC/ConservativeVector.h>
-#include <LibGC/RootVector.h>
-#include <LibWeb/CSS/ComputedProperties.h>
-#include <LibWeb/CSS/Invalidation/HasMutationInvalidator.h>
-#include <LibWeb/CSS/Invalidation/SlotInvalidator.h>
-#include <LibWeb/CSS/Invalidation/StyleInvalidator.h>
+#include <LibGfx/FontCascadeList.h>
+#include <LibWeb/Animations/AnimationEffect.h>
+#include <LibWeb/CSS/ComputedValues.h>
+#include <LibWeb/CSS/CustomPropertyData.h>
+#include <LibWeb/CSS/MainEffects.h>
 #include <LibWeb/CSS/StyleComputer.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleInvalidation.h>
-#include <LibWeb/CSS/UpdateStyle.h>
+#include <LibWeb/CSS/StyleUpdateInputs.h>
 #include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/PseudoElement.h>
+#include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
+#include <LibWeb/DOM/Text.h>
+#include <LibWeb/Editing/SpellingMarkers.h>
+#include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
-#include <LibWeb/Layout/Box.h>
+#include <LibWeb/Layout/NodeArena.h>
+#include <LibWeb/Painting/BoxViews.h>
+#include <LibWeb/Selection/Selection.h>
 
 namespace Web::CSS {
 
-static void apply_element_style_invalidation_after_style_change(DOM::Element& element, RequiredInvalidationAfterStyleChange const& invalidation, bool invalidate_assigned_slottables, bool invalidate_descendant_slots)
+using StyleUpdateMode = DOM::Document::StyleUpdateMode;
+
+extern "C" void ladybird_utf16_fly_string_unref(size_t);
+
+// The time since `started_at`, for the timing counters of style updates.
+static u64 microseconds_since(MonotonicTime started_at)
 {
-    if (invalidate_assigned_slottables)
-        Invalidation::invalidate_assigned_slottables_after_slot_style_change(element);
-    if (invalidate_descendant_slots && (invalidation.inherited_style_changed || invalidation.needs_layout_tree_rebuild()))
-        Invalidation::invalidate_assigned_slottables_for_descendant_slots_after_inherited_style_change(element);
+    return (MonotonicTime::now() - started_at).to_microseconds();
+}
 
-    if (invalidation.accumulated_visual_contexts() == AccumulatedVisualContextInvalidation::UpdateValues)
-        element.document().schedule_accumulated_visual_context_value_update(element);
+// One style update of a document: its style computation, the style record views it reads, and the strings the engine
+// lets go of meanwhile, whose release waits for the update to end.
+class StyleUpdateScope {
+    AK_MAKE_NONCOPYABLE(StyleUpdateScope);
+    AK_MAKE_NONMOVABLE(StyleUpdateScope);
 
-    if (invalidation.needs_scrollable_overflow_recalculation())
-        element.document().schedule_scrollable_overflow_recalculation(element);
-
-    if (invalidation.changes_containing_block_establishment)
-        element.document().partial_relayout_invalidation().record_escape(DOM::PartialRelayoutEscapeReason::ContainingBlockEstablishmentChangedByStyleChange);
-
-    if (invalidation.needs_relayout()) {
-        // A relayout-only style change on an absolutely positioned partial relayout boundary
-        // stays confined to it: the box contributes nothing to ancestor layout, and partial
-        // relayout re-resolves the boundary's own size and position. A rendered ::backdrop
-        // disqualifies the element, because pseudo-element style diffs are merged into the
-        // element's invalidation while the ::backdrop box is a sibling of the element's box,
-        // outside the subtree a boundary-self relayout covers.
-        auto* box = as_if<Layout::Box>(element.unsafe_layout_node());
-        if (!invalidation.needs_layout_tree_rebuild()
-            && box
-            && box->is_absolutely_positioned()
-            && box->is_partial_relayout_boundary()
-            && !element.pseudo_element_unsafe_layout_node(CSS::PseudoElement::Backdrop)) {
-            box->set_needs_own_geometry_update();
-            element.set_needs_layout_update(DOM::SetNeedsLayoutReason::StyleChange, Layout::LayoutUpdatePropagation::BoundarySelfOnly);
-        } else {
-            element.set_needs_layout_update(DOM::SetNeedsLayoutReason::StyleChange);
-        }
+public:
+    explicit StyleUpdateScope(StyleComputer const& style_computer)
+        : m_style_computer(style_computer)
+    {
+        StyleValueFFI::rust_style_ffi_complete_style_update_begin();
+        m_style_computer->begin_style_update();
+        m_style_computer->begin_style_record_view_epoch();
     }
-    if (invalidation.needs_layout_tree_rebuild())
-        element.set_needs_layout_tree_rebuild(DOM::SetNeedsLayoutTreeUpdateReason::StyleChange);
 
-    element.set_needs_style_update(false);
+    ~StyleUpdateScope()
+    {
+        m_style_computer->end_style_record_view_epoch();
+        m_style_computer->end_style_update();
+        auto releases = StyleValueFFI::rust_style_ffi_complete_style_update_end();
+        ScopeGuard clear_releases = StyleValueFFI::rust_deferred_cpp_releases_clear;
+        for (size_t i = 0; i < releases.fly_string_count; ++i)
+            ladybird_utf16_fly_string_unref(releases.fly_strings[i]);
+    }
+
+private:
+    GC::Ref<StyleComputer const> m_style_computer;
+};
+
+// The application of style reactions the style engine decides to a document's elements, and the invalidation of the
+// document they accumulate.
+struct StyleReactionApplication {
+    Layout::BegunRead const& read;
+    GC::Ref<DOM::Document> document;
+    RequiredInvalidationAfterStyleChange invalidation {};
+};
+
+enum class DocumentWithoutBrowsingContext {
+    Skip,
+    Update,
+};
+// Where a style update's first transaction comes from: what was recorded since the last transaction, whose inputs the
+// update brings up to date first, unless the document has no browsing context to render it...
+struct RecordedStyleUpdate {
+    DocumentWithoutBrowsingContext document_without_browsing_context { DocumentWithoutBrowsingContext::Skip };
+};
+// ...or the transaction that flew beside the event loop, whose reactions are drained against the inputs it was sealed
+// with.
+struct FlownStyleUpdate {
+    StyleUpdateInputs sealed_inputs;
+};
+
+template<typename FirstTransaction = RecordedStyleUpdate>
+static void update_style(Layout::BegunRead const&, DOM::Document&, FirstTransaction = {});
+static bool update_style_for_element(Layout::BegunRead const&, DOM::Document&, DOM::AbstractElement const&, StyleUpdateMode);
+static bool embedding_document_chain_has_no_pending_style_or_layout_work(DOM::Document const&);
+
+static void apply_element_style_invalidation_after_style_change(Layout::BegunRead const& read, DOM::Element& element, RequiredInvalidationAfterStyleChange const& invalidation)
+{
+    if (invalidation.accumulated_visual_contexts() == AccumulatedVisualContextInvalidation::UpdateValues)
+        element.document().schedule_accumulated_visual_context_update(read, element, DOM::Document::AccumulatedVisualContextUpdateScope::Values);
+    else if (invalidation.accumulated_visual_contexts() == AccumulatedVisualContextInvalidation::Rebuild)
+        element.document().schedule_accumulated_visual_context_update(read, element, DOM::Document::AccumulatedVisualContextUpdateScope::Structure);
+
+    if (invalidation.needs_scroll_container_resnap) {
+        element.document().schedule_scroll_container_resnap();
+    }
+
+    // The render state installed the element's record in its box ahead of this install, and marked the relayout, or the
+    // layout tree rebuild, the move asks for, which a frame's layout round, or the host's next one, runs.
+    bool const installed_by_render_state = StyleEngineFFI::style_engine_render_state_installed(element.document().style_computer().style_engine().host(), element.style_node_id().value(), element.style_record_identity().value());
+    // NB: A read of the style of an element below one that is not displayed installs it with no box to move, and leaves
+    //     layout as it was for what reads it next.
+    if (auto parent = element.element_to_inherit_style_from({}); !installed_by_render_state && parent && has_flag(parent->installed_style().dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree) && !element.unsafe_layout_node(read))
+        return;
+    if (auto* arena = element.document().layout_node_arena_if_created(); arena && invalidation.needs_relayout() && !installed_by_render_state) {
+        dbgln_if(UPDATE_LAYOUT_DEBUG, "NEED LAYOUT {}", DOM::to_string(DOM::SetNeedsLayoutReason::StyleChange));
+        Layout::RustFFI::render_state_relayout_element_after_style_change(arena->host(), element.style_node_id().value(), invalidation.needs_layout_tree_rebuild());
+        Painting::request_document_repaint(element.document(), InvalidateDisplayList::No);
+    }
+    if (invalidation.needs_layout_tree_rebuild()) {
+        if (installed_by_render_state) {
+            // NB: The layout tree build the render state marked is a rendering update's to run.
+            Painting::request_document_repaint(element.document(), InvalidateDisplayList::No);
+        } else {
+            element.set_needs_layout_tree_rebuild(read, DOM::SetNeedsLayoutTreeUpdateReason::StyleChange, invalidation.layout_tree_rebuild_root());
+        }
+    } else if (invalidation.white_space_collapse_changed) {
+        element.set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::WhitespaceTextBoxChange);
+    }
 }
 
 static void apply_document_style_invalidation_after_style_change(DOM::Document& document, RequiredInvalidationAfterStyleChange const& invalidation)
 {
-    if (invalidation.needs_repaint())
+    if (invalidation.cursor_changed)
+        document.set_cursor_may_be_stale();
+    if (!invalidation.needs_repaint())
+        return;
+    if (invalidation.invalidates_hit_test_display_list())
         document.set_needs_to_record_display_list();
-    if (invalidation.accumulated_visual_contexts() == AccumulatedVisualContextInvalidation::Rebuild)
-        document.set_needs_accumulated_visual_contexts_update(true);
-    if (invalidation.needs_stacking_context_tree_rebuild())
-        document.invalidate_stacking_context_tree();
+    else
+        document.set_needs_to_record_display_list_keeping_hit_test_items_on_screen();
 }
 
-enum class StyleUpdateTraversal : u8 {
-    Normal,
-    TraverseDisplayNoneSubtrees,
-};
-
-enum class StyleInvalidationBehavior : u8 {
-    Apply,
-    Suppress,
-};
-
-class ScopedStyleComputerAncestorChain {
-public:
-    ScopedStyleComputerAncestorChain(StyleComputer& style_computer, DOM::Element& element)
-        : m_style_computer(style_computer)
-    {
-        for (auto* cursor = element.parent_or_shadow_host_element(); cursor; cursor = cursor->parent_or_shadow_host_element())
-            m_ancestors.append(*cursor);
-
-        for (size_t i = m_ancestors.size(); i > 0; --i)
-            m_style_computer->push_ancestor(m_ancestors[i - 1]);
-    }
-
-    ~ScopedStyleComputerAncestorChain()
-    {
-        for (auto& ancestor : m_ancestors)
-            m_style_computer->pop_ancestor(ancestor);
-    }
-
-    ScopedStyleComputerAncestorChain(ScopedStyleComputerAncestorChain const&) = delete;
-    ScopedStyleComputerAncestorChain& operator=(ScopedStyleComputerAncestorChain const&) = delete;
-
-private:
-    GC::Ref<StyleComputer> m_style_computer;
-    GC::RootVector<GC::Ref<DOM::Element>> m_ancestors;
-};
-
-struct StyleUpdateFrame {
-    StyleUpdateFrame(
-        DOM::Node& node,
-        bool needs_inherited_style_update,
-        bool recompute_elements_depending_on_custom_properties,
-        bool parent_display_changed,
-        bool ancestor_needs_descendant_style_recompute,
-        StyleUpdateTraversal traversal,
-        StyleInvalidationBehavior invalidation_behavior)
-        : node(node)
-        , needs_inherited_style_update(needs_inherited_style_update)
-        , recompute_elements_depending_on_custom_properties(recompute_elements_depending_on_custom_properties)
-        , parent_display_changed(parent_display_changed)
-        , ancestor_needs_descendant_style_recompute(ancestor_needs_descendant_style_recompute)
-        , traversal(traversal)
-        , invalidation_behavior(invalidation_behavior)
-    {
-    }
-
-    GC::Ref<DOM::Node> node;
-    GC::Ptr<DOM::Node> next_child;
-    RequiredInvalidationAfterStyleChange invalidation;
-    RequiredInvalidationAfterStyleChange node_invalidation;
-    bool needs_inherited_style_update { false };
-    bool recompute_elements_depending_on_custom_properties { false };
-    bool parent_display_changed { false };
-    bool ancestor_needs_descendant_style_recompute { false };
-    bool needs_full_style_update { false };
-    bool is_display_none { false };
-    bool children_need_inherited_style_update { false };
-    bool children_need_full_style_recompute { false };
-    bool descendant_style_recompute_needed { false };
-    bool skip_display_none_descent { false };
-    bool should_descend { false };
-    bool did_enter { false };
-    bool did_visit_shadow_root { false };
-    StyleUpdateTraversal traversal { StyleUpdateTraversal::Normal };
-    StyleInvalidationBehavior invalidation_behavior { StyleInvalidationBehavior::Apply };
-};
-
-static void enter_style_update_frame(StyleUpdateFrame& frame, StyleComputer& style_computer)
+// One element's computed style answers for another only while the inputs it was keyed on still mean what they meant. A
+// transaction boundary is exactly where they stop doing so: a declaration keyed on by identity may have been edited,
+// and a sheet may have come or gone. The engine resolves custom properties against the registrations in force, and an
+// @property rule registers through this cache. A registration change moves what every environment an element holds
+// hands down, which the engine is told again before the transaction derives records under them.
+static void prepare_for_style_engine_transaction(Layout::BegunRead const& read, DOM::Document& document)
 {
-    auto& node = *frame.node;
-    frame.needs_full_style_update = node.document().needs_full_style_update();
+    document.build_registered_properties_cache_for_style_update();
+    document.republish_custom_property_environments_for_style_update(read);
+    document.style_computer().sweep_custom_property_environments();
+}
 
-    if (node.is_element())
-        style_computer.push_ancestor(static_cast<DOM::Element const&>(node));
-
-    // NOTE: If the current node has `display:none`, we can disregard all invalidation
-    //       caused by its children, as they will not be rendered anyway.
-    //       We will still recompute style for the children, though.
-    bool did_change_custom_properties = false;
-    if (is<DOM::Element>(node)) {
-        auto& element = static_cast<DOM::Element&>(node);
-
-        // FIXME: We can avoid some unnecessary re-computations by, skipping if a) the contained if() functions don't
-        //        include media conditions, or b) the data used to resolve media queries hasn't changed.
-        bool const needs_style_update_due_to_if_media = element.style_uses_if_css_function();
-
-        if (frame.needs_full_style_update
-            || node.needs_style_update()
-            || (frame.traversal == StyleUpdateTraversal::TraverseDisplayNoneSubtrees && !element.computed_values())
-            || frame.parent_display_changed
-            || frame.ancestor_needs_descendant_style_recompute
-            || (frame.recompute_elements_depending_on_custom_properties && (element.style_uses_var_css_function() || element.style_uses_inherit_css_function()))
-            || needs_style_update_due_to_if_media) {
-            frame.node_invalidation = element.recompute_style(did_change_custom_properties);
-        } else {
-            if (frame.needs_inherited_style_update)
-                frame.node_invalidation = element.recompute_inherited_style(DOM::ScheduleAnimationUpdate::Yes);
-            if (frame.recompute_elements_depending_on_custom_properties && element.refresh_inherited_custom_property_data()) {
-                did_change_custom_properties = true;
-                element.invalidate_descendant_styles_depending_on_style_container_query();
-            }
+// Runs the next style update of this update_style() on the document's render state: the writes recorded since the last
+// one, or the update already computed beside the event loop where `flown`. The engine restyles what those writes can
+// reach, and the application takes the rows it answers.
+void StyleEngineFFI::web_css_run_style_update(StyleReactionApplication* application, bool flown)
+{
+    auto const& read = application->read;
+    auto& document = *application->document;
+    auto& style_engine = document.style_computer().style_engine();
+    auto& counters = document.style_update_statistics();
+    StyleEngine::StyleUpdateTimings transaction {};
+    if (flown) {
+        transaction = style_engine.drain_flown_style_update(read);
+    } else {
+        auto transaction_setup_started_at = MonotonicTime::now();
+        ++counters.style_engine_transaction_setups;
+        prepare_for_style_engine_transaction(read, document);
+        auto setup_microseconds = microseconds_since(transaction_setup_started_at);
+        counters.style_engine_transaction_setup_microseconds += setup_microseconds;
+        counters.style_update_submission_microseconds += setup_microseconds;
+        auto* root = document.document_element();
+        if (!root || root->style_node_id() == 0) {
+            style_engine.flush();
+            return;
         }
-        frame.is_display_none = element.computed_values()->display().is_none();
-
-        if (frame.invalidation_behavior == StyleInvalidationBehavior::Suppress)
-            element.set_needs_style_update(false);
-        else
-            apply_element_style_invalidation_after_style_change(element, frame.node_invalidation, !frame.node_invalidation.is_none(), !frame.needs_inherited_style_update);
+        transaction = style_engine.run_style_update(read, root->style_node_id());
     }
-
-    if (!node.is_element())
-        node.set_needs_style_update(false);
-    frame.invalidation |= frame.node_invalidation;
-
-    if (did_change_custom_properties)
-        frame.recompute_elements_depending_on_custom_properties = true;
-
-    frame.children_need_inherited_style_update = !frame.invalidation.is_none();
-    if (!node.is_element())
-        frame.children_need_inherited_style_update |= frame.needs_inherited_style_update;
-    // NB: When display changes to/from flex/grid/contents, children may need to be blockified or un-blockified.
-    //     This requires a full style recompute, not just inherited style update.
-    frame.children_need_full_style_recompute = frame.node_invalidation.needs_layout_tree_rebuild();
-    frame.descendant_style_recompute_needed = frame.ancestor_needs_descendant_style_recompute || frame.node_invalidation.recompute_descendant_styles;
-
-    // OPTIMIZATION: Descendants of a display:none element are not rendered and their computed style is not observable
-    //               except through on-demand reads, which call Document::update_style_for_element to refresh the path
-    //               lazily. We can therefore skip the descent entirely. The exception is when display itself just
-    //               changed or the document needs a full style update. In those cases descendants must be re-cascaded
-    //               eagerly.
-    frame.skip_display_none_descent = frame.traversal == StyleUpdateTraversal::Normal
-        && frame.is_display_none
-        && !frame.needs_full_style_update
-        && !frame.children_need_full_style_recompute;
-    if (frame.skip_display_none_descent
-        && (did_change_custom_properties
-            || frame.node_invalidation.inherited_style_changed
-            || frame.node_invalidation.recompute_descendant_styles))
-        node.set_child_needs_style_update(true);
-
-    frame.should_descend = !frame.skip_display_none_descent
-        && (frame.traversal == StyleUpdateTraversal::TraverseDisplayNoneSubtrees
-            || frame.needs_full_style_update
-            || node.child_needs_style_update()
-            || frame.children_need_inherited_style_update
-            || frame.recompute_elements_depending_on_custom_properties
-            || frame.children_need_full_style_recompute
-            || frame.descendant_style_recompute_needed);
-    frame.next_child = node.first_child();
-    frame.did_enter = true;
+    counters.style_update_submission_microseconds += transaction.submission_microseconds;
+    counters.style_update_bridge_microseconds += transaction.bridge_microseconds;
 }
 
-static bool should_update_style_for_child(StyleUpdateFrame const& frame, DOM::Node const& child, bool child_needs_inherited_style_update)
+bool StyleEngineFFI::web_css_has_pending_style_update(StyleReactionApplication* application)
 {
-    // NB: Style inheritance follows the flat tree, so a slotted element inherits from its assigned slot. If that
-    //     slot has no computed style (because it sits in a display:none subtree that style update skips), the
-    //     slotted element's style cannot be computed either. Skip it; on-demand reads refresh it lazily via
-    //     update_style_for_element, and assigned slottables are invalidated when the slot eventually gets style.
-    if (auto const* element = as_if<DOM::Element>(child)) {
-        if (auto const slot = element->assigned_slot_internal(); slot && !slot->computed_values())
-            return false;
-    }
-
-    if (frame.traversal == StyleUpdateTraversal::TraverseDisplayNoneSubtrees) {
-        if (auto const* element = as_if<DOM::Element>(child); element && !element->computed_values())
-            return true;
-    }
-
-    return frame.needs_full_style_update
-        || child.needs_style_update()
-        || child_needs_inherited_style_update
-        || child.child_needs_style_update()
-        || frame.recompute_elements_depending_on_custom_properties
-        || frame.children_need_full_style_recompute
-        || frame.descendant_style_recompute_needed;
+    auto& style_engine = application->document->style_computer().style_engine();
+    style_engine.note_waiting_arrivals_if_keys_moved(application->read);
+    return style_engine.has_pending_transaction(application->read);
 }
 
-static void finish_style_update_frame(StyleUpdateFrame& frame, StyleComputer& style_computer)
+void StyleEngineFFI::web_css_note_style_update_has_reactions(StyleReactionApplication* application)
 {
-    auto& node = *frame.node;
-    if (!frame.skip_display_none_descent)
-        node.set_child_needs_style_update(false);
-
-    if (node.is_element())
-        style_computer.pop_ancestor(static_cast<DOM::Element const&>(node));
+    application->document->note_style_stabilization_has_style_reactions();
 }
 
-static void push_style_update_frame_for_child(GC::ConservativeVector<StyleUpdateFrame, 32>& stack, StyleUpdateFrame const& parent_frame, DOM::Node& child, bool child_needs_inherited_style_update)
+void StyleEngineFFI::web_css_sample_animations_for_style_update(StyleReactionApplication* application)
 {
-    auto recompute_elements_depending_on_custom_properties = parent_frame.recompute_elements_depending_on_custom_properties;
-    auto children_need_full_style_recompute = parent_frame.children_need_full_style_recompute;
-    auto descendant_style_recompute_needed = parent_frame.descendant_style_recompute_needed;
-    auto traversal = parent_frame.traversal;
-    auto invalidation_behavior = parent_frame.invalidation_behavior;
-
-    stack.empend(
-        child,
-        child_needs_inherited_style_update,
-        recompute_elements_depending_on_custom_properties,
-        children_need_full_style_recompute,
-        descendant_style_recompute_needed,
-        traversal,
-        invalidation_behavior);
+    application->document->sample_animation_effects_needing_style_update();
 }
 
-[[nodiscard]] static RequiredInvalidationAfterStyleChange update_style_iteratively(
-    DOM::Node& root,
-    StyleComputer& style_computer,
-    bool needs_inherited_style_update,
-    bool recompute_elements_depending_on_custom_properties,
-    bool parent_display_changed,
-    bool ancestor_needs_descendant_style_recompute,
-    StyleUpdateTraversal traversal = StyleUpdateTraversal::Normal,
-    StyleInvalidationBehavior invalidation_behavior = StyleInvalidationBehavior::Apply)
+// A pass of the current style change event. The outer stabilization epoch advanced the transition generation once,
+// before any style, animation, or layout feedback ran.
+void StyleEngineFFI::web_css_begin_style_update_pass(StyleReactionApplication* application, bool first)
 {
-    GC::ConservativeVector<StyleUpdateFrame, 32> stack;
-    stack.empend(root, needs_inherited_style_update, recompute_elements_depending_on_custom_properties, parent_display_changed, ancestor_needs_descendant_style_recompute, traversal, invalidation_behavior);
+    if (first)
+        application->document->build_registered_properties_cache_for_style_update();
+    application->document->record_style_stabilization_pass(application->read);
+}
 
-    RequiredInvalidationAfterStyleChange root_invalidation;
-    while (!stack.is_empty()) {
-        auto& frame = stack.last();
-        if (!frame.did_enter)
-            enter_style_update_frame(frame, style_computer);
+// The host samples an element's animations over the record the engine computed once it is installed, as an animation
+// update samples them over the record an element holds, and publishes what they compose.
+static void sample_animations_for_installed_record(DOM::AbstractElement abstract_element)
+{
+    auto const& style = abstract_element.installed_style();
+    if (!style)
+        return;
+    Animations::AnimationUpdateContext::ElementData element_data { style, abstract_element.document().style_computer().reconstruct_computed_properties_for_animation(style) };
+    element_data.base_is_current = true;
+    Animations::AnimationUpdateContext context;
+    context.elements.set(abstract_element, move(element_data));
+    context.publish();
+}
 
-        if (frame.should_descend && !frame.did_visit_shadow_root) {
-            frame.did_visit_shadow_root = true;
+// No style update samples the animations of an element that is not displayed, nor those of its pseudo-elements. A read
+// below it samples them for itself, over the styles they hold.
+void StyleEngineFFI::web_css_sample_undisplayed_animations_for_read(StyleReactionApplication* application, DOM::Element* element)
+{
+    auto& style_computer = application->document->style_computer();
+    auto sample = [&](DOM::AbstractElement abstract_element) {
+        auto const& style = abstract_element.installed_style();
+        if (!style || (!style_computer.has_animations_to_compose(abstract_element) && !style.view().animated_overlay && !abstract_element.custom_property_data_is_animation_overlay()))
+            return;
+        if (element->has_inclusive_ancestor_with_display_none_ignoring_animations())
+            sample_animations_for_installed_record(abstract_element);
+    };
+    sample(DOM::AbstractElement { *element });
+    for (auto pseudo_element : DOM::Element::computed_pseudo_elements)
+        sample(DOM::AbstractElement { *element, pseudo_element });
+}
 
-            if (is<DOM::Element>(*frame.node)) {
-                if (auto shadow_root = static_cast<DOM::Element&>(*frame.node).shadow_root()) {
-                    bool shadow_tree_children_need_inherited_style_update = frame.node_invalidation.inherited_style_changed
-                        || (!frame.node_invalidation.is_none() && shadow_root->children_may_depend_on_non_inherited_property_inheritance());
-                    if (should_update_style_for_child(frame, *shadow_root, shadow_tree_children_need_inherited_style_update)) {
-                        push_style_update_frame_for_child(stack, frame, *shadow_root, shadow_tree_children_need_inherited_style_update);
-                        continue;
-                    }
+// What the style engine reads of an element it applies a reaction to.
+static StyleEngineFFI::FfiReactionElement describe_reaction_element(DOM::Element* element)
+{
+    if (!element)
+        return {};
+    auto const* box_values = element->style_group<ComputedValues::BoxValues>();
+    return {
+        .element = element,
+        .style_node = element->style_node_id().value(),
+        .has_style = element->has_style(),
+        .display_none = box_values && display_from_ffi_display(box_values->display).is_none(),
+    };
+}
+
+StyleEngineFFI::FfiReactionElement StyleEngineFFI::web_css_style_reaction_element(StyleReactionApplication* application, u32 style_node)
+{
+    return describe_reaction_element(application->document->style_computer().element_for_style_node(style_node).ptr());
+}
+
+// Swaps in the styles of a style installation, which the render side installed in the layout arena, and performs
+// the main-side effects of the elements whose styles move where they have any. Both are in tree order, and each
+// element's effects follow its swaps, which they name: an element's effects can clear the styles of its descendants,
+// which they name too, and whose swaps come after them.
+void StyleEngineFFI::web_css_install_styles(StyleReactionApplication* application, StyleSwap const* swaps, size_t swap_count, InstalledElementEffects const* effects, size_t effect_count, u32 const* cleared_descendants, size_t cleared_descendant_count, u32 document_damage)
+{
+    auto const& read = application->read;
+    auto& document = *application->document;
+    auto& style_computer = document.style_computer();
+    auto element_for = [&](u32 style_node) -> DOM::Element* {
+        auto element = style_computer.element_for_style_node(StyleNodeID { style_node });
+        if (!element || !element->is_connected() || &element->document() != &document)
+            return nullptr;
+        return element.ptr();
+    };
+    style_computer.begin_style_installation();
+    ScopeGuard end_style_installation = [&] { style_computer.end_style_installation(); };
+
+    ReadonlySpan<StyleSwap> all_swaps { swaps, swap_count };
+    ReadonlySpan<u32> all_cleared_descendants { cleared_descendants, cleared_descendant_count };
+    size_t next_swap = 0;
+    // Swaps in the styles up to the swap `end`, each element's at once.
+    auto swap_in_styles_until = [&](size_t end) {
+        VERIFY(end <= all_swaps.size());
+        while (next_swap < end) {
+            auto const style_node = all_swaps[next_swap].style_node;
+            auto* element = element_for(style_node);
+            auto const held_before = element && element->has_style() ? element->installed_style() : InstalledStyle {};
+            for (; next_swap < end && all_swaps[next_swap].style_node == style_node; ++next_swap) {
+                if (!element)
+                    continue;
+                auto const& swap = all_swaps[next_swap];
+                Optional<PseudoElement> pseudo_element;
+                if (swap.slot != NumericLimits<u8>::max())
+                    pseudo_element = static_cast<PseudoElement>(swap.slot);
+                if (pseudo_element == PseudoElement::Highlight) {
+                    element->swap_in_custom_highlight_style_record(StyleAtomID { swap.highlight_name }, swap.record);
+                    continue;
                 }
+                // A pseudo-element's transitions may start in a later pass too.
+                if (pseudo_element.has_value()) {
+                    DOM::AbstractElement abstract_element { *element, pseudo_element };
+                    if (auto const held = abstract_element.installed_style())
+                        style_computer.record_transition_baseline_for_later_passes(abstract_element, held);
+                }
+                element->swap_in_style_record(read, pseudo_element, swap.record);
+            }
+            // A later pass of this style update may start the element's transitions, against the style the element held
+            // before the update rather than this record, or from its starting style where it held none.
+            if (element && held_before != element->installed_style())
+                style_computer.record_transition_baseline_for_later_passes({ *element }, held_before);
+        }
+    };
+
+    // NB: No element holds children waiting to arrive where the document has none below it.
+    auto const reveal_waiting = document.descendant_style_arrival_pending() ? CSS::MainEffects::RevealWaiting : CSS::MainEffects::None;
+    for (auto const& element_effects : ReadonlySpan<InstalledElementEffects> { effects, effect_count }) {
+        auto main_effects = static_cast<CSS::MainEffects>(element_effects.effects);
+        main_effects &= ~CSS::MainEffects::RevealWaiting | reveal_waiting;
+        // NB: The swaps of an element with nothing else to do come with the next element's that has.
+        if (main_effects == CSS::MainEffects::None && element_effects.pseudo_elements_composed == 0)
+            continue;
+        swap_in_styles_until(element_effects.swaps_begin);
+        auto* element = element_for(element_effects.style_node);
+        // https://drafts.csswg.org/css-transitions-1/#starting
+        // The transition step compares the style the element held before its swaps with the record they install, so the
+        // record it held has to outlive its replacement until the step has read it. A step toward a record that declares
+        // no transitions still ends the ones the element runs. An element running transitions has animations, which the
+        // host composes.
+        // An element without a style to start transitions from starts them from its starting style.
+        bool const owes_a_transition_step = element && has_flag(main_effects, CSS::MainEffects::Animated)
+            && (has_flag(main_effects, CSS::MainEffects::TransitionStep) || element->has_existing_transitions({}));
+        InstalledStyle const held_before_swaps = element && element->has_style() ? element->installed_style() : InstalledStyle {};
+        InstalledStyle const before_change = owes_a_transition_step ? held_before_swaps : InstalledStyle {};
+        // So does that of a pseudo-element.
+        Array<InstalledStyle, DOM::Element::computed_pseudo_elements.size()> pseudo_element_before_change {};
+        if (element) {
+            for (size_t i = 0; i < pseudo_element_before_change.size(); ++i) {
+                auto pseudo_element = DOM::Element::computed_pseudo_elements[i];
+                if ((element_effects.pseudo_element_transition_steps >> to_underlying(pseudo_element)) & 1)
+                    pseudo_element_before_change[i] = element->installed_style(pseudo_element);
             }
         }
-
-        bool did_push_child = false;
-        while (frame.should_descend && frame.next_child) {
-            auto child = frame.next_child;
-            frame.next_child = child->next_sibling();
-
-            if (!should_update_style_for_child(frame, *child, frame.children_need_inherited_style_update))
-                continue;
-
-            push_style_update_frame_for_child(stack, frame, *child, frame.children_need_inherited_style_update);
-            did_push_child = true;
-            break;
+        // The pseudo-elements that are displayed before their swaps, ignoring animations: one that no longer is after
+        // them ends the animations it owns.
+        u16 pseudo_elements_displayed_before = 0;
+        if (element && element_effects.pseudo_elements_composed != 0 && element->has_css_animations_or_transitions()) {
+            for (auto pseudo_element : DOM::Element::computed_pseudo_elements) {
+                auto const& style = element->installed_style(pseudo_element);
+                if (style && !style.display_is_none_ignoring_animations())
+                    pseudo_elements_displayed_before |= static_cast<u16>(1 << to_underlying(pseudo_element));
+            }
         }
-        if (did_push_child)
+        // The effects compare the record the element moves to with the one it moves from, which the installation pins
+        // while the host applies it.
+        InstalledStyle const old_style { element_effects.old_record };
+        swap_in_styles_until(element_effects.swaps_end);
+
+        if (!element || !element->has_style())
             continue;
+        element->note_subtree_style_moved();
+        auto invalidation = decode_style_invalidation(element_effects.damage);
+        // A change of the element's display applies once the record holds the element's animations and its transition
+        // step has run.
+        Optional<DOM::Element::DisplayNoneState> display_none_before;
+        if (has_flag(main_effects, CSS::MainEffects::DisplayNoneFlip) && old_style)
+            display_none_before = DOM::Element::DisplayNoneState::of(*style_computer.computed_style_record_view(old_style), old_style);
+        element->apply_style_main_effects(read, main_effects, static_cast<CSS::LayoutTreeRebuildRoot>(element_effects.rebuild_root), invalidation, old_style);
+        if (has_flag(main_effects, CSS::MainEffects::HostBoxFacts))
+            apply_element_style_invalidation_after_style_change(read, *element, invalidation);
+        // https://drafts.csswg.org/css-transitions-2/#defining-before-change-style
+        // The host composes the element's animations over the record it installed, and its pseudo-elements, which
+        // inherit the composition, after it.
+        if (has_flag(main_effects, CSS::MainEffects::Animated)) {
+            DOM::AbstractElement abstract_element { *element };
+            if (has_flag(main_effects, CSS::MainEffects::AnimationPlan))
+                style_computer.apply_settled_animation_plan(read, abstract_element);
 
-        auto frame_invalidation = frame.invalidation;
-        finish_style_update_frame(frame, style_computer);
-        (void)stack.take_last();
-
-        if (stack.is_empty()) {
-            root_invalidation = frame_invalidation;
-            break;
+            // NB: The record the element moves from can be one the engine kept for it while the host held none, or only
+            //     one below display: none, as for an element displayed again below its ancestor.
+            if (document.is_in_style_stabilization_epoch())
+                style_computer.record_transition_stabilization_baseline(abstract_element, held_before_swaps);
+            StyleEngineFFI::style_engine_begin_composition_settling(style_computer.style_engine().host(), &read, element->style_node_id().value());
+            if (style_computer.has_animations_to_compose(abstract_element))
+                sample_animations_for_installed_record(abstract_element);
+            else
+                style_computer.stop_publishing_animated_custom_properties(abstract_element);
+            if (owes_a_transition_step) {
+                auto step_invalidation = style_computer.run_transition_step_for_installed_record(read, abstract_element, before_change);
+                apply_element_style_invalidation_after_style_change(read, *element, step_invalidation);
+                application->invalidation |= step_invalidation;
+            }
+            StyleEngineFFI::style_engine_end_composition_settling(style_computer.style_engine().host(), &read);
         }
-
-        auto& parent_frame = stack.last();
-        if (parent_frame.traversal == StyleUpdateTraversal::TraverseDisplayNoneSubtrees || !parent_frame.is_display_none)
-            parent_frame.invalidation |= frame_invalidation;
+        // The host composes the records swapped in for the element's pseudo-elements that owe the plan of their
+        // animations or the transition step, or whose element has animations, as it composes those it settles.
+        if (element_effects.pseudo_elements_composed != 0) {
+            application->invalidation |= element->compose_style_pseudo_element_records(read, element_effects.pseudo_elements_composed, element_effects.pseudo_element_transition_steps, pseudo_element_before_change, pseudo_elements_displayed_before);
+        }
+        if (display_none_before.has_value()) {
+            element->apply_display_none_change(*display_none_before);
+            // The animations and transitions the change terminated compose no more over the record.
+            if (element->installed_style().view().animated_overlay || element->custom_property_data_is_animation_overlay({}))
+                sample_animations_for_installed_record(DOM::AbstractElement { *element });
+        }
+        // The render side decided whether the element's descendants hold styles while it is hidden, and which of them
+        // do: those it found below the element in the tree the transaction was computed from. That can be another
+        // tree than the document's now, where a write made beside a transaction that flew moved an element in it.
+        if (has_flag(main_effects, CSS::MainEffects::ClearHiddenDescendants)) {
+            VERIFY(element_effects.cleared_descendants_begin <= element_effects.cleared_descendants_end);
+            VERIFY(element_effects.cleared_descendants_end <= all_cleared_descendants.size());
+            for (auto style_node : all_cleared_descendants.slice(element_effects.cleared_descendants_begin, element_effects.cleared_descendants_end - element_effects.cleared_descendants_begin)) {
+                if (auto* descendant = element_for(style_node))
+                    descendant->clear_computed_style_below_display_none(read);
+            }
+        }
+        if (has_flag(main_effects, CSS::MainEffects::VisibilityFlip))
+            document.throttled_animation_visibility_changed();
     }
+    swap_in_styles_until(all_swaps.size());
 
-    return root_invalidation;
+    auto invalidation = decode_style_invalidation(document_damage);
+    // The render side noted the boxes whose visual contexts the moves change, which the document updates ahead of
+    // its next paint.
+    if (invalidation.accumulated_visual_contexts() != AccumulatedVisualContextInvalidation::None || invalidation.needs_stacking_context_tree_rebuild())
+        document.set_needs_accumulated_visual_contexts_update();
+    if (invalidation.needs_repaint())
+        Painting::request_document_repaint(document, invalidation.invalidates_hit_test_display_list() ? InvalidateDisplayList::PaintCommandsAndHitTestList : InvalidateDisplayList::PaintCommands);
+    application->invalidation |= invalidation;
 }
 
-// The pending :has() flush is triggered by a document-level flag rather than the style invalidator queue, so
-// update_style() and the targeted path in update_style_for_element() have to consume it the same way. Keep that
-// in one place so the two paths cannot drift apart.
-static void flush_pending_has_invalidations(DOM::Document& document)
-{
-    if (document.consume_needs_invalidation_of_elements_affected_by_has())
-        Invalidation::invalidate_style_for_pending_has_mutations(document);
-}
-
-void update_style(DOM::Document& document)
+ContainerLayoutUpToDate lay_out_container_for_style_update(DOM::Document& document)
 {
     // NOTE: If our parent document needs a relayout, we must do that *first*. This is required as it may cause the
     // viewport to change which will can affect media query evaluation and the value of the `vw` unit.
-    if (auto navigable = document.navigable(); navigable && navigable->container() && &navigable->container()->document() != &document)
+    // OPTIMIZATION: A settled embedding chain has no relayout to do, and finding that out by laying it out publishes
+    //               its whole style environment.
+    if (auto navigable = document.navigable(); navigable && navigable->container() && &navigable->container()->document() != &document
+        && !embedding_document_chain_has_no_pending_style_or_layout_work(document))
         navigable->container()->document().update_layout(DOM::UpdateLayoutReason::ChildDocumentStyleUpdate);
+    return {};
+}
 
-    if (!document.browsing_context())
-        return;
+Optional<StyleUpdateInputs> begin_style_update_inputs(Layout::BegunRead const& read, DOM::Document& document, ContainerLayoutUpToDate)
+{
+    auto submission_started_at = MonotonicTime::now();
+    document.synchronize_dirty_style_attributes();
 
     // Fetch the viewport rect once, instead of repeatedly, during style computation.
     document.update_style_computer_viewport_rect();
 
-    document.update_animated_style_if_needed();
+    // An element may have rendering-only descendants that must join the transaction which first styles it. Prepare
+    // those descendants before selector inputs cross the transaction boundary.
+    document.style_computer().prepare_elements_for_style_computation();
 
-    // Associated with each top-level browsing context is a current transition generation that is incremented on each
-    // style change event. [CSS-Transitions-2]
-    document.increment_transition_generation();
-
-    flush_pending_has_invalidations(document);
-
-    if (!document.style_invalidator().has_pending_invalidations() && !document.needs_full_style_update() && !document.needs_style_update() && !document.child_needs_style_update() && !document.needs_media_rule_evaluation())
-        return;
-
-    // NOTE: If this is a document hosting <template> contents, style update is unnecessary.
-    if (document.created_for_appropriate_template_contents())
-        return;
-
+    // Media rules are evaluated before the transaction boundary below, because evaluating them is
+    // itself a source of inputs: a rule that starts or stops applying publishes its activation. A
+    // transaction taken ahead of that would leave those inputs for the next flush, so the flush that made
+    // a rule apply would not be the flush that recomputed the elements it applies to.
     if (document.needs_media_rule_evaluation())
         document.evaluate_media_rules_for_style_update();
 
-    if (!document.style_invalidator().has_pending_invalidations() && !document.needs_full_style_update() && !document.needs_style_update() && !document.child_needs_style_update())
+    // The user-agent and user sheets have no author-sheet attachment event, so compare their
+    // identities before deciding whether there is a transaction to take. Rendering opportunities
+    // call update_style() even for quiescent documents, and animation ticks do not themselves
+    // change selector or cascade inputs. Apply an animation-only update first, then take a
+    // transaction only if the resulting inherited-style feedback requires one.
+    record_non_author_stylesheets(document);
+    document.style_update_statistics().style_update_submission_microseconds += microseconds_since(submission_started_at);
+    // Settle the counter-style registry of each tree scope that may have moved before the engine answers any row: a
+    // record naming a counter style names the registry it was computed against, and a shadow tree can define its own.
+    // None of it depends on layout.
+    if (document.counter_style_scopes_need_update())
+        document.settle_counter_style_scopes(read);
+    if (document.has_completed_style_update()
+        && !document.style_computer().style_engine().has_pending_transaction(read)) {
+        if (!document.needs_animated_style_update())
+            return {};
+        document.sample_animation_effects_needing_style_update();
+        if (!document.style_computer().style_engine().has_pending_transaction(read))
+            return {};
+    }
+
+    return StyleUpdateInputs {};
+}
+
+static bool document_has_style_work(Layout::BegunRead const&, DOM::Document const&);
+
+template<typename FirstTransaction>
+static void update_style(Layout::BegunRead const& read, DOM::Document& document, FirstTransaction first_transaction)
+{
+    // NB: The style update of a read with no transaction in flight is compiled without the drain's steps.
+    constexpr bool drains_flown_transaction = IsSame<FirstTransaction, FlownStyleUpdate>;
+    auto style_update_started_at = MonotonicTime::now();
+    auto& timing_counters = document.style_update_statistics();
+    auto const submission_before = timing_counters.style_update_submission_microseconds;
+    auto const bridge_before = timing_counters.style_update_bridge_microseconds;
+    auto const apply_before = timing_counters.style_update_apply_microseconds;
+    ScopeGuard record_style_update_time = [&] {
+        auto whole = microseconds_since(style_update_started_at);
+        auto measured = timing_counters.style_update_submission_microseconds - submission_before
+            + timing_counters.style_update_bridge_microseconds - bridge_before
+            + timing_counters.style_update_apply_microseconds - apply_before;
+        timing_counters.style_update_microseconds += whole;
+        // NB: Counters are read only to attribute time, never to choose style work. The
+        //     intervals are disjoint; rounding each down leaves fractional time here too.
+        timing_counters.style_update_remainder_microseconds += whole - measured;
+    };
+    // NB: The drain of a transaction that flew reads the container's layout its seal read.
+    [[maybe_unused]] auto container_layout = [&] {
+        if constexpr (drains_flown_transaction)
+            return Empty {};
+        else
+            return lay_out_container_for_style_update(document);
+    }();
+    if constexpr (!drains_flown_transaction) {
+        if (!document.browsing_context() && first_transaction.document_without_browsing_context == DocumentWithoutBrowsingContext::Skip)
+            return;
+
+        // NOTE: If this is a document hosting <template> contents, style update is unnecessary.
+        if (document.created_for_appropriate_template_contents())
+            return;
+
+        // NB: A read of an element's style outside any transaction may have resolved fonts against an older table.
+        document.style_computer().style_engine().take_in_fonts_resolved_against_older_tables();
+    }
+
+    // A document that has no style work returns before anything below begins. Where LIBWEB_STYLE_SELFCHECK is set, it
+    // goes on, and the update must find that it has nothing to do: a source of style work that left no trace for the
+    // check is a missing flag.
+    bool has_no_style_work = false;
+    if constexpr (!drains_flown_transaction) {
+        has_no_style_work = !document_has_style_work(read, document);
+        if (has_no_style_work && !StyleEngineFFI::style_engine_self_check_is_enabled(document.style_computer().style_engine().host()))
+            return;
+    }
+
+    // What publishes by identity below (animations, the elements prepared for style) finds the nodes that connected
+    // since the last update under the identities they take here.
+    // NB: What connected beside the transaction that flew is the next transaction's.
+    if constexpr (!drains_flown_transaction) {
+        take_in_and_publish_pending_style_arrivals(document, HiddenChildArrivals::MayWait, read);
+        document.update_highlight_style_observability();
+    }
+    StyleUpdateScope style_update_scope { document.style_computer() };
+
+    document.begin_style_stabilization_epoch();
+    ScopeGuard end_stabilization_epoch = [&] {
+        document.end_style_stabilization_epoch();
+    };
+
+    // NB: The drain of a transaction that flew installs what was computed from the inputs it was sealed with, and is
+    //     due whatever became of the document since: what was recorded beside it is the next transaction's.
+    auto inputs = [&] {
+        if constexpr (drains_flown_transaction) {
+            document.update_style_computer_viewport_rect();
+            return Optional<StyleUpdateInputs> { move(first_transaction.sealed_inputs) };
+        } else {
+            return begin_style_update_inputs(read, document, container_layout);
+        }
+    }();
+    auto const self_check = [&] {
+        auto* root = document.document_element();
+        StyleEngineFFI::style_engine_self_check(document.style_computer().style_engine().host(), &read, root ? root->style_node_id().value() : 0);
+    };
+    // NB: An update behind one that flew and left nothing to do is the one that checks it.
+    auto const self_check_a_flown_update = [&] {
+        if constexpr (!drains_flown_transaction) {
+            if (StyleEngineFFI::style_engine_flown_update_awaits_self_check(document.style_computer().style_engine().host()))
+                self_check();
+        }
+    };
+    if (!inputs.has_value()) {
+        self_check_a_flown_update();
         return;
-
-    document.style_invalidator().invalidate(document);
-
-    document.build_registered_properties_cache_for_style_update();
-
-    RequiredInvalidationAfterStyleChange invalidation;
-    constexpr size_t max_style_update_passes = 8;
-    for (size_t style_update_pass = 0; style_update_pass < max_style_update_passes; ++style_update_pass) {
-        document.style_computer().reset_has_result_cache();
-        document.style_computer().reset_ancestor_filter();
-
-        invalidation |= update_style_iteratively(document, document.style_computer(), false, false, false, false);
-        document.set_needs_full_style_update(false);
-
-        if (!document.style_invalidator().has_pending_invalidations() && !document.needs_style_update() && !document.child_needs_style_update())
-            break;
-
-        document.style_invalidator().invalidate(document);
+    }
+    if (has_no_style_work) {
+        dbgln("Style update found work its document said it had none of");
+        VERIFY_NOT_REACHED();
     }
 
-    apply_document_style_invalidation_after_style_change(document, invalidation);
-    document.update_animated_style_if_needed();
-}
+    // The animations the update ticked are sampled before the transaction is taken, as they are ahead of the seal of
+    // one that flies: the records it computes inherit their values, and what they feed back joins the transaction.
+    if constexpr (!drains_flown_transaction)
+        document.sample_animation_effects_needing_style_update();
 
-void update_style_if_needed_for_element(DOM::Document& document, DOM::AbstractElement const& abstract_element)
-{
-    if (element_needs_style_update(document, abstract_element))
-        update_style(document);
-}
-
-static void mark_direct_children_for_style_update(DOM::Element& element)
-{
-    if (auto shadow_root = element.shadow_root()) {
-        shadow_root->for_each_child([](auto& child) {
-            child.set_needs_style_update(true);
-            return IterationDecision::Continue;
-        });
-    }
-
-    element.for_each_child([](auto& child) {
-        child.set_needs_style_update(true);
-        return IterationDecision::Continue;
+    // A style flush is a transaction boundary. Everything recorded since the last one crosses into StyleEngine as one
+    // batch.
+    // What was written beside the transaction that flew reaches the engine once the drain of its reactions has ended,
+    // as the next transaction's input.
+    ScopeGuard end_flown_style_drain = [&] {
+        if constexpr (drains_flown_transaction)
+            document.style_computer().style_engine().end_flown_style_drain();
+    };
+    ScopeGuard discard_style_engine_transaction_outputs = [&] {
+        document.style_computer().style_engine().discard_style_update_outputs();
+    };
+    StyleReactionApplication application { read, document };
+    auto applied = StyleEngineFFI::style_engine_update_style(document.style_computer().style_engine().host(), &read, &application, drains_flown_transaction);
+    timing_counters.style_engine_reaction_batch_runs += applied.batch_runs;
+    timing_counters.style_engine_reaction_elements += applied.reaction_elements;
+    timing_counters.style_engine_published_reactions += applied.published_reactions;
+    timing_counters.style_update_pass_guard_hits += applied.pass_guard_hits;
+    timing_counters.style_update_apply_microseconds += applied.apply_microseconds;
+    // NB: A control that makes its internal shadow tree as its style is installed, such as an input that got a box,
+    //     joins a shadow root in the middle of the update. Its scope settles here, so that the update leaves a settled
+    //     document behind it.
+    if (document.counter_style_scopes_need_update())
+        document.settle_counter_style_scopes(read);
+    constexpr auto assigned_slot_changes = drains_flown_transaction ? DOM::Document::AssignedSlotChanges::FlewPast : DOM::Document::AssignedSlotChanges::Recorded;
+    document.settle_elements_whose_assigned_slot_changed(assigned_slot_changes, read, [](DOM::Element& element) {
+        // The animations a slot change terminated compose no more over the record.
+        if (element.installed_style().view().animated_overlay || element.custom_property_data_is_animation_overlay({}))
+            sample_animations_for_installed_record(DOM::AbstractElement { element });
     });
+    if (!applied.had_reactions) {
+        self_check_a_flown_update();
+        return;
+    }
+
+    document.set_has_completed_style_update();
+    apply_document_style_invalidation_after_style_change(document, application.invalidation);
+    document.sample_animation_effects_needing_style_update();
+    if (auto* arena = document.layout_node_arena_if_created())
+        Layout::RustFFI::render_state_refresh_first_letter_styles(arena->host());
+
+    // NB: Where LIBWEB_STYLE_SELFCHECK is set, what the style engine installed is checked against a cold pass once the
+    //     update has settled. What was written beside a transaction that flew, such as the fonts that resolve
+    //     differently since, reaches the engine only once its drain has ended, as the next update's input: that
+    //     update checks. So does the one after an update that stopped at its limit of passes with what they fed back
+    //     still pending. An update that stopped with nothing left has settled.
+    auto const stopped_with_work_left = applied.pass_guard_hits != 0 && document.style_computer().style_engine().has_pending_transaction(read);
+    if (!drains_flown_transaction && !stopped_with_work_left && StyleEngineFFI::style_engine_self_check_is_enabled(document.style_computer().style_engine().host()))
+        self_check();
 }
 
-static void apply_targeted_style_invalidation(DOM::Element& element, RequiredInvalidationAfterStyleChange const& invalidation, bool did_change_custom_properties, bool descendant_style_recompute_needed)
+// Records what update_style() records before it runs the document's style update, and lets the update fly
+// beside the event loop where `blocker` is none: the next update_style() takes its reactions in, once it has landed,
+// against the inputs this answers.
+static Optional<StyleUpdateInputs> let_style_update_fly(Layout::BegunRead const& read, DOM::Document& document, Layout::RustFFI::FfiFlightBlocker blocker)
 {
-    apply_element_style_invalidation_after_style_change(element, invalidation, !invalidation.is_none() || did_change_custom_properties, true);
-
-    if (!invalidation.is_none() || did_change_custom_properties || descendant_style_recompute_needed || invalidation.recompute_descendant_styles)
-        mark_direct_children_for_style_update(element);
-
-    apply_document_style_invalidation_after_style_change(element.document(), invalidation);
+    if (!document.browsing_context() || document.created_for_appropriate_template_contents())
+        return {};
+    auto* root = document.document_element();
+    if (!root || root->style_node_id() == 0)
+        return {};
+    auto container_layout = lay_out_container_for_style_update(document);
+    auto& style_computer = document.style_computer();
+    style_computer.begin_style_update();
+    ScopeGuard end_style_update = [&] {
+        style_computer.end_style_update();
+    };
+    auto inputs = begin_style_update_inputs(read, document, container_layout);
+    if (!inputs.has_value())
+        return {};
+    // The animations the update ticked are sampled ahead of the seal, so that their values, and the inherited style
+    // they feed back, fly with the transaction.
+    document.sample_animation_effects_needing_style_update();
+    if (!style_computer.style_engine().has_pending_transaction(read))
+        return {};
+    prepare_for_style_engine_transaction(read, document);
+    if (!style_computer.style_engine().let_style_update_fly(*inputs, root->style_node_id(), blocker))
+        return {};
+    document.note_style_update_flew_past_assigned_slot_changes();
+    return inputs;
 }
 
-static RequiredInvalidationAfterStyleChange recompute_style_for_targeted_style_update(DOM::Element& element, bool& did_change_custom_properties)
+// The answer of the style engine to a read of an element's style.
+static bool answer_style_read(DOM::AbstractElement const& abstract_element, StyleEngineFFI::FfiTargetedStyleAnswer answer)
 {
-    if (element.parent())
-        return element.recompute_style(did_change_custom_properties);
-
-    auto new_style = element.document().style_computer().compute_style({ element }, did_change_custom_properties);
-    element.set_computed_style({}, move(new_style));
-    element.set_needs_style_update(false);
-    return {};
+    switch (answer) {
+    case StyleEngineFFI::FfiTargetedStyleAnswer::Unstyled:
+        return false;
+    case StyleEngineFFI::FfiTargetedStyleAnswer::Styled:
+        return true;
+    case StyleEngineFFI::FfiTargetedStyleAnswer::HeldStyle:
+        return abstract_element.has_style();
+    case StyleEngineFFI::FfiTargetedStyleAnswer::NeedsStyleUpdate:
+        break;
+    }
+    VERIFY_NOT_REACHED();
 }
 
-ComputedValues const* update_style_for_element(DOM::Document& document, DOM::AbstractElement const& abstract_element, StyleUpdateMode mode)
+// Whether take_in_pending_style_arrivals() may find a subtree to take in: one connected since, or children waiting in a
+// display:none subtree that the keys they were looked at against moved for.
+static bool subtree_arrivals_may_be_due(Layout::BegunRead const& read, DOM::Document const& document)
 {
-    // Refresh computed properties for an abstract element without requiring every unrelated dirty element in the
-    // document to be resolved. This walks the flat-tree inheritance chain and re-cascades from the rootmost stale
-    // element on the path back down to the target. Normal mode also re-cascades the target path under display:none
-    // ancestors, because the regular document traversal may leave those descendants stale.
+    if (!document.descendant_style_arrival_pending())
+        return false;
+    auto& style_engine = const_cast<DOM::Document&>(document).style_computer().style_engine();
+    return style_engine.has_pending_arrivals()
+        || style_engine.waiting_children_checked_against_keys_version() != style_engine.relational_arrival_keys(read).version;
+}
 
-    // Element-backed pseudo-elements read their computed style from the element that backs them (for example,
-    // ::details-content reads from the slot inside the details element's UA shadow tree). Point the targeted walk
-    // at the backing element: the originating element's inheritance chain wouldn't include its dirty bits.
-    if (abstract_element.pseudo_element().has_value() && is_element_reference_pseudo_element(*abstract_element.pseudo_element())) {
-        if (auto pseudo_element = abstract_element.element().get_pseudo_element(*abstract_element.pseudo_element()); pseudo_element.has_value()) {
-            if (auto const* element_reference = as_if<DOM::ElementReferencePseudoElement>(*pseudo_element))
-                return update_style_for_element(document, DOM::AbstractElement { element_reference->referenced_element() }, mode);
+// Whether anything is unsettled that a read of a style that an element holds has to wait for. That is all the sources
+// of style work in document_has_style_work() but two:
+// - What the host does not know the engine would answer, as this asks the engine instead.
+// - An element awaiting its first style work: on the chain of elements the read inherits through it holds no style,
+//   which sends the read to a style update, and elsewhere it has not told the engine anything a held style could read.
+static bool document_has_style_work_a_read_waits_for(Layout::BegunRead const& read, DOM::Document const& document)
+{
+    auto const& style_computer = document.style_computer();
+    auto const& style_engine = style_computer.style_engine();
+    // A rootless flush drains the pending inputs but preserves element style inputs for the first transaction with a
+    // document root, so has_pending_transaction() alone would report a settled engine still owing an element its
+    // recomputation.
+    return !document.has_completed_style_update()
+        || style_engine.has_recorded_input()
+        || style_engine.has_flown_style_update()
+        || subtree_arrivals_may_be_due(read, document)
+        || document.has_assigned_slot_change_notes()
+        || document.has_dirty_style_attributes()
+        || document.has_unreported_style_attributes_to_report()
+        || document.needs_highlight_style_update()
+        || document.needs_media_rule_evaluation()
+        || document.needs_animated_style_update()
+        || document.counter_style_scopes_need_update()
+        || style_computer.viewport_rect_for_style_environment() != document.viewport_rect()
+        || !non_author_stylesheets_are_recorded(document)
+        || style_engine.has_pending_transaction(read)
+        || StyleEngineFFI::style_engine_has_deferred_element_style_inputs(style_engine.host(), &read);
+}
+
+// Whether anything the document's style depends on may have moved since its last style update. Every source of style
+// work leaves a flag, an entry in a set, or a fact the style engine reports as it is recorded, so the answer takes no
+// walk of the document and no job on its render state: a style update that finds none of them has nothing to do, and
+// returns before it begins.
+static bool document_has_style_work(Layout::BegunRead const& read, DOM::Document const& document)
+{
+    // NB: Writes queued since the last job may have moved what the engine answers of itself, which only a job on the
+    //     render state finds out. They are style work as far as this check knows, and the update that follows asks.
+    auto const& style_engine = document.style_computer().style_engine();
+    return !StyleEngineFFI::style_engine_knows_engine_facts(style_engine.host())
+        || style_engine.has_elements_awaiting_initial_style_work()
+        || document_has_style_work_a_read_waits_for(read, document);
+}
+
+// Whether every embedding document up the container chain needs no style or layout work — so, bringing the embedding
+// chain up to date couldn't invalidate anything in this document.
+static bool embedding_document_chain_has_no_pending_style_or_layout_work(DOM::Document const& document)
+{
+    auto const* embedded_document = &document;
+    while (auto navigable = embedded_document->navigable()) {
+        auto container = navigable->container();
+        if (!container || &container->document() == embedded_document)
+            return true;
+        auto& embedding_document = container->document();
+        // The embedding document's state is that document's own read.
+        Layout::ForcedReadScope embedding_read { embedding_document };
+        if (document_has_style_work_a_read_waits_for(embedding_read, embedding_document)
+            || !embedding_document.layout_is_up_to_date()
+            || !container->has_style())
+            return false;
+        embedded_document = &embedding_document;
+    }
+    return true;
+}
+
+// The elements an element inherits its style through, from the element itself up to the root. Pseudo-element styles are
+// refreshed when the originating element is recomputed, so the chain of a pseudo-element starts at that.
+static StyleEngineFFI::FfiReactionElement first_element_of_inheritance_chain(DOM::AbstractElement const& abstract_element)
+{
+    auto& element = const_cast<DOM::Element&>(abstract_element.element());
+    if (abstract_element.pseudo_element().has_value())
+        return describe_reaction_element(const_cast<DOM::Element*>(element.element_to_inherit_style_from(abstract_element.pseudo_element()).ptr()));
+    return describe_reaction_element(&element);
+}
+
+static bool update_style_for_element(Layout::BegunRead const& read, DOM::Document& document, DOM::AbstractElement const& abstract_element, StyleUpdateMode mode)
+{
+    if (!abstract_element.element().is_connected())
+        return false;
+    document.ensure_style_engine_tracks_tree();
+
+    bool const element_or_synthetic_pseudo = !abstract_element.pseudo_element().has_value()
+        || CSS::is_synthetic_pseudo_element(*abstract_element.pseudo_element());
+
+    // OPTIMIZATION: When nothing style-related is pending anywhere that could affect this document, nothing below
+    //               runs a style update, and the scan of the inheritance chain answers the read directly where the
+    //               chain has style throughout, or a display:none element stops the read above every element without.
+    if (mode != StyleUpdateMode::Normal
+        && element_or_synthetic_pseudo
+        && abstract_element.element().style_node_id() != 0
+        && !document_has_style_work_a_read_waits_for(read, document)
+        && embedding_document_chain_has_no_pending_style_or_layout_work(document)) {
+        StyleReactionApplication application { read, document };
+        auto answer = StyleEngineFFI::style_engine_read_settled_inheritance_chain(document.style_computer().style_engine().host(), &read, &application, first_element_of_inheritance_chain(abstract_element), static_cast<StyleEngineFFI::FfiStyleUpdateMode>(mode));
+        if (answer != StyleEngineFFI::FfiTargetedStyleAnswer::NeedsStyleUpdate)
+            return answer_style_read(abstract_element, answer);
+    }
+
+    // OPTIMIZATION: Even when another subtree in the document has pending arrivals or departures (for example,
+    //               replacing innerHTML of a list before calling getComputedStyle() or focus() on an element
+    //               outside that list), a targeted read can still be answered directly from the element's settled
+    //               installed style when the document has no `:has()` selectors, no global invalidators are pending,
+    //               and no pending arrival or unpublished write touches the element's ancestor chain or its children,
+    //               nor moves whether a preceding sibling of the chain that a selector read as :empty is empty.
+    // NB: A departure is an unpublished projection write of the departed element and of its sibling neighbors, so a
+    //     departure that could move a match in the chain is seen through its old parent or its neighbor there.
+    if (mode != StyleUpdateMode::Normal
+        && element_or_synthetic_pseudo
+        && document.has_completed_style_update()
+        && !is<DOM::ShadowRoot>(abstract_element.element().root())) {
+        auto& style_computer = document.style_computer();
+        auto& style_engine = style_computer.style_engine();
+        if (!document.has_dirty_style_attributes_to_report()
+            && !document.has_unreported_style_attributes_to_report()
+            && !document.has_assigned_slot_change_notes()
+            && !document.needs_highlight_style_update()
+            && !document.needs_media_rule_evaluation()
+            && !document.needs_animated_style_update()
+            && !document.counter_style_scopes_need_update()
+            && style_computer.viewport_rect_for_style_environment() == document.viewport_rect()
+            && non_author_stylesheets_are_recorded(document)
+            && !style_engine.has_flown_style_update()
+            && embedding_document_chain_has_no_pending_style_or_layout_work(document)) {
+            Vector<u32, 16> chain_style_ids;
+            bool chain_settled = true;
+            bool target_is_display_none = false;
+            for (DOM::Element const* current = &abstract_element.element(); current; current = current->parent_element().ptr()) {
+                // NB: A child of a shadow host inherits through the slot it is assigned to in the host's shadow tree,
+                //     which this walk of the light tree does not see, so its read takes the slow path.
+                auto const* parent = current->parent_element().ptr();
+                auto id = current->style_node_id();
+                auto const& installed = current->installed_style();
+                if ((parent && parent->is_shadow_host()) || id == 0 || !installed || has_flag(installed.dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree)) {
+                    chain_settled = false;
+                    break;
+                }
+                auto const* groups = installed.groups();
+                if (!groups) {
+                    chain_settled = false;
+                    break;
+                }
+                auto display = CSS::display_from_ffi_display(CSS::style_record_group<CSS::ComputedValues::BoxValues>(groups).display);
+                if (display.is_none()) {
+                    if (current == &abstract_element.element() && !abstract_element.pseudo_element().has_value()) {
+                        target_is_display_none = true;
+                    } else {
+                        chain_settled = false;
+                        break;
+                    }
+                }
+                chain_style_ids.append(id.value());
+            }
+            if (chain_settled
+                && !StyleEngineFFI::style_engine_unpublished_writes_may_affect_chain(style_engine.host(), &read, chain_style_ids.data(), chain_style_ids.size())
+                && (!document.descendant_style_arrival_pending() || style_engine.pending_arrivals_cannot_affect_chain(read, chain_style_ids))) {
+                if (mode == StyleUpdateMode::StopAtDisplayNone && target_is_display_none)
+                    return false;
+                return true;
+            }
         }
     }
 
-    if (auto navigable = document.navigable(); navigable && navigable->container() && &navigable->container()->document() != &document)
-        navigable->container()->document().update_layout(DOM::UpdateLayoutReason::ChildDocumentStyleUpdate);
+    // A read of an element in a display:none subtree may be answered by the children waiting to arrive there.
+    auto const& read_element = abstract_element.element();
+    auto read_may_need_waiting_children = document.descendant_style_arrival_pending()
+        && read_element.has_inclusive_ancestor_with_display_none_ignoring_animations();
+    take_in_and_publish_pending_style_arrivals(document, read_may_need_waiting_children ? HiddenChildArrivals::TakeIn : HiddenChildArrivals::MayWait, read);
+    document.update_highlight_style_observability();
+    StyleUpdateScope style_update_scope { document.style_computer() };
+    // Refresh computed properties for an abstract element. An ordinary read first consumes the complete exact
+    // reaction batch. A reentrant layout read leaves that transaction untouched and walks the flat-tree inheritance
+    // chain, re-cascading from the rootmost stale element on the path back down to the target.
 
-    if (document.browsing_context()) {
+    bool embedding_document_layout_was_stale = false;
+    // OPTIMIZATION: An embedding chain with no style or layout work anywhere has nothing to bring up to date, and a
+    //               style and layout update of a settled document still publishes its whole environment to find that
+    //               out. A page that focuses elements in a frame asks this once per focus.
+    if (auto navigable = document.navigable(); navigable && navigable->container() && &navigable->container()->document() != &document
+        && !embedding_document_chain_has_no_pending_style_or_layout_work(document)) {
+        auto& container = *navigable->container();
+        auto& embedding_document = container.document();
+        // The container's style is the embedding document's own read, in which the style update that flew for the
+        // embedding document lands first.
+        Layout::ForcedReadScope embedding_read { embedding_document };
+        embedding_document.drain_flown_style_update(embedding_read);
+        update_style_for_element(embedding_read, embedding_document, DOM::AbstractElement { container }, StyleUpdateMode::OnlyIfNeeded);
+        embedding_document_layout_was_stale = !embedding_document.layout_is_up_to_date();
+        embedding_document.update_layout(DOM::UpdateLayoutReason::ChildDocumentStyleUpdate);
+    }
+
+    bool entered_stabilization_epoch = false;
+    ScopeGuard end_stabilization_epoch = [&] {
+        if (entered_stabilization_epoch)
+            document.end_style_stabilization_epoch();
+    };
+
+    bool ran_regular_style_update = false;
+    // NB: A document without a browsing context (for example, one from createHTMLDocument()) has no rendering
+    //     opportunities to publish its elements to the style engine. A targeted read runs its transaction here, so
+    //     the engine has the facts it matches the read element and its ancestors against.
+    if (document.browsing_context() || !document.created_for_appropriate_template_contents()) {
+        document.begin_style_stabilization_epoch();
+        entered_stabilization_epoch = true;
         document.update_style_computer_viewport_rect();
 
-        document.update_animated_style_if_needed();
+        if (document.style_computer().style_engine().has_pending_transaction(read) || document.needs_media_rule_evaluation())
+            document.note_style_stabilization_has_style_reactions();
 
         // Media query evaluation can enqueue normal style invalidations, so do it before deciding what pending
         // invalidation work needs to run.
         if (document.needs_media_rule_evaluation())
             document.evaluate_media_rules_for_style_update();
 
-        if (!document.is_running_update_layout()) {
-            if (document.needs_full_style_update()) {
-                // A full style update bypasses per-node dirty bits, so the targeted path below can't tell which
-                // ancestors are stale; run the whole traversal.
-                update_style(document);
-            } else {
-                // Pending invalidations only mark elements dirty. Flush them so the inheritance-chain walk below
-                // sees correct dirty bits, without recomputing style for every dirty element in the document the
-                // way a full update_style() would. Elements outside the chain stay dirty until the next regular
-                // style update. The chain recompute below is still a style change event, so it gets a fresh
-                // transition generation just like the full update_style() it replaces. [CSS-Transitions-2]
-                document.increment_transition_generation();
-                flush_pending_has_invalidations(document);
-                // NB: Unlike update_style(), the invalidator only needs to run when its queue is non-empty: the
-                //     unconditional walk it would otherwise do just propagates entire-subtree dirty flags, which
-                //     the inheritance-chain walk below already checks on the path.
-                if (document.style_invalidator().has_pending_invalidations())
-                    document.style_invalidator().invalidate(document);
-                document.build_registered_properties_cache_for_style_update();
-            }
+        auto const can_run_regular_style_update = !document.is_running_update_layout()
+            && (!document.has_completed_style_update()
+                || document.style_computer().style_engine().has_pending_transaction(read));
+        if (!can_run_regular_style_update)
+            document.sample_animation_effects_needing_style_update();
+        // NB: A style update stops after a number of passes with what they fed back still pending, as a chain of
+        //     custom property animations does that moves one level per pass. The read wants them all.
+        auto const stopped_passes = [&] { return document.style_update_statistics().style_update_pass_guard_hits; };
+        auto stopped_before = stopped_passes();
+        bool update = !document.is_running_update_layout()
+            && (can_run_regular_style_update || document.style_computer().style_engine().has_pending_transaction(read));
+        while (update) {
+            update_style(read, document, RecordedStyleUpdate { DocumentWithoutBrowsingContext::Update });
+            ran_regular_style_update = true;
+            update = stopped_passes() != exchange(stopped_before, stopped_passes())
+                && document.style_computer().style_engine().has_pending_transaction(read)
+                && !document.is_at_style_stabilization_bound(read);
         }
     }
 
-    // Single walk up the inheritance chain: collect each ancestor and remember the index of the topmost display:none
-    // entry seen. Pseudo-element styles are refreshed when the originating element is recomputed, so don't put the pseudo
-    // on the path.
-    GC::RootVector<GC::Ref<DOM::Element>> inheritance_chain;
-    if (!abstract_element.pseudo_element().has_value())
-        inheritance_chain.append(const_cast<DOM::Element&>(abstract_element.element()));
-
-    Optional<size_t> topmost_display_none_index;
-    Optional<size_t> topmost_element_requiring_style;
-    bool ancestor_needs_descendant_style_recompute = false;
-    for (auto cursor = abstract_element.element_to_inherit_style_from(); cursor.has_value(); cursor = cursor->element_to_inherit_style_from()) {
-        auto& ancestor = const_cast<DOM::Element&>(cursor->element());
-        inheritance_chain.append(ancestor);
-    }
-
-    for (size_t i = inheritance_chain.size(); i > 0; --i) {
-        auto& ancestor = inheritance_chain[i - 1];
-        if (!topmost_element_requiring_style.has_value()
-            && (ancestor_needs_descendant_style_recompute
-                || ancestor->needs_style_update()
-                || !ancestor->computed_values())) {
-            topmost_element_requiring_style = i - 1;
-        }
-
-        if (ancestor->entire_subtree_needs_style_update()) {
-            if (!topmost_element_requiring_style.has_value())
-                topmost_element_requiring_style = i - 1;
-            ancestor_needs_descendant_style_recompute = true;
-        }
-
-        if (auto const values = ancestor->computed_values(); values && values->display().is_none()) {
-            topmost_display_none_index = i - 1;
-            if (mode == StyleUpdateMode::StopAtDisplayNone && !topmost_element_requiring_style.has_value())
-                return nullptr;
+    // Element-backed pseudo-elements read their computed style from the element that backs them (for example,
+    // ::details-content reads from the slot inside the details element's UA shadow tree). Close the originating
+    // element's transaction before redirecting to the backing element, which can consume feedback from that
+    // transaction and is not in the originating element's inheritance chain.
+    if (abstract_element.pseudo_element().has_value() && is_element_reference_pseudo_element(*abstract_element.pseudo_element())) {
+        if (auto pseudo_element = abstract_element.element().get_pseudo_element(*abstract_element.pseudo_element()); pseudo_element.has_value()) {
+            if (auto const* element_reference = as_if<DOM::ElementReferencePseudoElement>(*pseudo_element))
+                return update_style_for_element(read, document, DOM::AbstractElement { element_reference->referenced_element() }, mode);
         }
     }
 
-    Optional<size_t> topmost_element_to_recompute = topmost_element_requiring_style;
-    if (mode == StyleUpdateMode::Normal && topmost_display_none_index.has_value()) {
-        if (!topmost_element_to_recompute.has_value() && *topmost_display_none_index > 0)
-            topmost_element_to_recompute = *topmost_display_none_index - 1;
+    if (ran_regular_style_update && mode != StyleUpdateMode::OnlyIfNeeded) {
+        auto const& style = abstract_element.installed_style();
+        // NB: An element moved below a display:none element holds the record it had where it stood.
+        if (style && !has_flag(style.dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree)
+            && !abstract_element.element().has_inclusive_ancestor_with_display_none_ignoring_animations())
+            return true;
     }
 
-    if (!topmost_element_to_recompute.has_value()) {
-        if (mode == StyleUpdateMode::Normal && !inheritance_chain.is_empty())
-            topmost_element_to_recompute = 0;
-        else
-            return abstract_element.computed_values();
-    }
-
-    document.style_computer().reset_has_result_cache();
-
-    // Re-cascading the inheritance chain requires the style computer's ancestor filter to reflect each recomputed
-    // element's DOM ancestors, so that descendant-combinator selectors match correctly. The filter is empty at this
-    // point because the normal top-down `update_style` traversal skipped the display:none subtree, so we have to seed
-    // it ourselves.
-    auto& style_computer = document.style_computer();
-    ScopedStyleComputerAncestorChain scoped_ancestor_chain { style_computer, inheritance_chain[*topmost_element_to_recompute] };
-
-    GC::RootVector<GC::Ref<DOM::Element>> pushed_path_ancestors;
-
-    ScopeGuard pop_path_ancestors = [&] {
-        for (auto& ancestor : pushed_path_ancestors)
-            style_computer.pop_ancestor(ancestor);
+    auto read_inheritance_chain = [&] {
+        StyleReactionApplication application { read, document };
+        document.style_computer().begin_inheritance_chain_read();
+        ScopeGuard end_inheritance_chain_read = [&] { document.style_computer().end_inheritance_chain_read(); };
+        auto answer = StyleEngineFFI::style_engine_update_style_for_inheritance_chain(document.style_computer().style_engine().host(), &read, &application, first_element_of_inheritance_chain(abstract_element), static_cast<StyleEngineFFI::FfiStyleUpdateMode>(mode), embedding_document_layout_was_stale);
+        apply_document_style_invalidation_after_style_change(document, application.invalidation);
+        return answer;
     };
-
-    bool descendant_style_recompute_needed = false;
-    for (size_t i = *topmost_element_to_recompute + 1; i > 0; --i) {
-        auto& element = inheritance_chain[i - 1];
-        bool did_change_custom_properties = false;
-        auto invalidation = recompute_style_for_targeted_style_update(element, did_change_custom_properties);
-        apply_targeted_style_invalidation(element, invalidation, did_change_custom_properties, descendant_style_recompute_needed);
-
-        descendant_style_recompute_needed |= invalidation.recompute_descendant_styles;
-
-        if (element->computed_values()->display().is_none()) {
-            if (mode == StyleUpdateMode::StopAtDisplayNone)
-                return nullptr;
-            descendant_style_recompute_needed = false;
+    auto answer = read_inheritance_chain();
+    // NB: An element of the chain would read an input the next style update has yet to take: one recorded beside the
+    //     last style update above, or as the style of an element above it on the chain was installed. A style update
+    //     takes it, and the chain is read again. A read that cannot run one, or that still finds input pending after
+    //     these rounds, answers what the element holds.
+    constexpr size_t style_update_rounds_of_a_chain_read = 4;
+    for (size_t round = 0; answer == StyleEngineFFI::FfiTargetedStyleAnswer::NeedsStyleUpdate; ++round) {
+        if (round == style_update_rounds_of_a_chain_read || !entered_stabilization_epoch || document.is_running_update_layout() || document.is_at_style_stabilization_bound(read)) {
+            dbgln("Style read of an element answers the style it holds, with style input still pending");
+            answer = StyleEngineFFI::FfiTargetedStyleAnswer::HeldStyle;
+            break;
         }
-
-        if (did_change_custom_properties || invalidation.needs_layout_tree_rebuild())
-            descendant_style_recompute_needed = true;
-
-        if (i > 1) {
-            style_computer.push_ancestor(element);
-            pushed_path_ancestors.append(element);
-        }
+        update_style(read, document, RecordedStyleUpdate { DocumentWithoutBrowsingContext::Update });
+        answer = read_inheritance_chain();
     }
-
-    return abstract_element.computed_values();
-}
-
-void update_style_for_subtree_including_display_none(DOM::Document& document, DOM::Element const& subtree_root)
-{
-    auto& root = const_cast<DOM::Element&>(subtree_root);
-
-    auto* update_root = &root;
-    for (auto* ancestor = &root; ancestor; ancestor = ancestor->parent_or_shadow_host_element()) {
-        if (!ancestor->computed_values())
-            update_root = ancestor;
-        if (auto const values = ancestor->computed_values(); values && values->display().is_none())
-            update_root = ancestor;
-    }
-
-    auto force_descendant_style_recompute = update_root->child_needs_style_update();
-
-    if (update_root->computed_values() && !update_root->needs_style_update() && !force_descendant_style_recompute)
-        return;
-
-    VERIFY(&update_root->document() == &document);
-
-    document.style_computer().reset_has_result_cache();
-
-    auto& style_computer = document.style_computer();
-    ScopedStyleComputerAncestorChain scoped_ancestor_chain { style_computer, *update_root };
-
-    (void)update_style_iteratively(*update_root, style_computer, false, false, false, force_descendant_style_recompute, StyleUpdateTraversal::TraverseDisplayNoneSubtrees, StyleInvalidationBehavior::Suppress);
-    document.update_animated_style_if_needed();
-}
-
-bool element_needs_style_update(DOM::Document const& document, DOM::AbstractElement const& abstract_element)
-{
-    // If there are document-level reasons to update style, we can't skip.
-    if (document.needs_full_style_update())
-        return true;
-    if (document.needs_animated_style_update())
-        return true;
-    if (document.needs_invalidation_of_elements_affected_by_has())
-        return true;
-    if (document.needs_media_rule_evaluation())
-        return true;
-    if (document.style_invalidator().has_pending_invalidations())
-        return true;
-
-    // Check the element itself.
-    if (abstract_element.element().needs_style_update())
-        return true;
-    if (abstract_element.element().entire_subtree_needs_style_update())
-        return true;
-
-    // Walk the inheritance ancestor chain. We use element_to_inherit_style_from()
-    // because style inheritance follows the flat tree (slotted elements inherit
-    // from their assigned slot, not their DOM parent). If any ancestor on the
-    // path has its style marked dirty, the target element's computed style could
-    // change via inherited properties, so we must update.
-    for (auto ancestor = abstract_element.element_to_inherit_style_from(); ancestor.has_value(); ancestor = ancestor->element_to_inherit_style_from()) {
-        if (ancestor->element().needs_style_update())
-            return true;
-        if (ancestor->element().entire_subtree_needs_style_update())
-            return true;
-    }
-
-    // If the navigable has a container and that container needs a style update, then we need one as well, since the
-    // container's style can affect this element (e.g. via media queries or viewport units).
-    if (auto navigable = document.navigable()) {
-        if (auto container = navigable->container()) {
-            if (element_needs_style_update(container->document(), DOM::AbstractElement { *container }))
-                return true;
-        }
-    }
-
-    return false;
+    return answer_style_read(abstract_element, answer);
 }
 
 }
 
 namespace Web::DOM {
 
+void Document::drain_style_update_that_flew(Layout::BegunRead const& read)
+{
+    // The animations dirtied beside the transaction are the next style update's, as are the writes made beside it: the
+    // drain samples those its own reactions create.
+    set_aside_effects_needing_animated_style_update();
+    bool needed_beside = exchange(m_needs_animated_style_update, false);
+    bool forced_beside = exchange(m_force_throttled_animation_style_update, false);
+    CSS::update_style(read, *this, CSS::FlownStyleUpdate { m_flown_style_update_inputs.release_value() });
+    restore_effects_needing_animated_style_update();
+    m_needs_animated_style_update |= needed_beside;
+    m_force_throttled_animation_style_update |= forced_beside;
+}
+
 void Document::update_style()
 {
-    CSS::update_style(*this);
+    Layout::ForcedReadScope read { style_computer().style_engine().render_document() };
+    drain_flown_style_update(read);
+    auto const stopped_passes = [&] { return style_update_statistics().style_update_pass_guard_hits; };
+    auto stopped_before = stopped_passes();
+    CSS::update_style(read, *this);
+    if (stopped_passes() == stopped_before)
+        return;
+
+    // NB: A style update stops after a number of passes with what they fed back still pending, as a chain of custom
+    //     property animations does that moves one level per pass. What reads the style next wants them all, such as a
+    //     tree build demanding a record, which reads current input only.
+    begin_style_stabilization_epoch();
+    ScopeGuard end_stabilization_epoch = [&] { end_style_stabilization_epoch(); };
+    stopped_before = stopped_passes();
+    while (style_computer().style_engine().has_pending_transaction(read) && !is_at_style_stabilization_bound(read)) {
+        CSS::update_style(read, *this);
+        if (stopped_passes() == exchange(stopped_before, stopped_passes()))
+            break;
+    }
 }
 
-void Document::update_style_if_needed_for_element(AbstractElement const& abstract_element)
+bool Document::has_style_work(Layout::BegunRead const& read) const
 {
-    CSS::update_style_if_needed_for_element(*this, abstract_element);
+    return CSS::document_has_style_work(read, *this);
 }
 
-CSS::ComputedValues const* Document::update_style_for_element(AbstractElement const& abstract_element)
+bool Document::let_style_update_fly(Layout::RustFFI::FfiFlightBlocker blocker)
 {
-    return CSS::update_style_for_element(*this, abstract_element);
+    if (blocker != Layout::RustFFI::FfiFlightBlocker::None || m_flown_style_update_inputs.has_value())
+        return false;
+    Layout::ForcedReadScope read { *this };
+    update_highlight_style_observability();
+    m_flown_style_update_inputs = CSS::let_style_update_fly(read, *this, blocker);
+    return m_flown_style_update_inputs.has_value();
 }
 
-CSS::ComputedValues const* Document::update_style_for_element(AbstractElement const& abstract_element, StyleUpdateMode mode)
+bool Document::update_style_for_element(AbstractElement const& abstract_element)
 {
-    return CSS::update_style_for_element(*this, abstract_element, mode);
+    return update_style_for_element(abstract_element, StyleUpdateMode::Normal);
 }
 
-bool Document::element_needs_style_update(AbstractElement const& abstract_element) const
+bool Document::update_style_for_element(AbstractElement const& abstract_element, StyleUpdateMode mode)
 {
-    return CSS::element_needs_style_update(*this, abstract_element);
+    Layout::ForcedReadScope read { style_computer().style_engine().render_document() };
+    drain_flown_style_update(read);
+    update_highlight_style_observability();
+    flush_throttled_animation_style_update_for_node(abstract_element.element());
+    auto result = CSS::update_style_for_element(read, *this, abstract_element, mode);
+    if (Gfx::request_wanted_pending_faces())
+        result = CSS::update_style_for_element(read, *this, abstract_element, mode);
+    return result;
 }
 
 }

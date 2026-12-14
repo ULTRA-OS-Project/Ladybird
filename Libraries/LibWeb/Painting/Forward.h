@@ -7,15 +7,15 @@
 #pragma once
 
 #include <AK/Types.h>
+#include <LibCompositing/Forward.h>
 
 namespace Web::Painting {
 
-class HitTestDisplayList;
-enum class CaretLineDirection : u8;
-enum class CaretLineEdge : u8;
-enum class CaretPositionMode : u8;
-enum class HitTestType : u8;
+class DocumentPaintState;
+class HitTestQuery;
+enum class HitTestItemsAdoption : u8;
 struct CaretPosition;
+struct DisplayListRecording;
 struct HitTestResult;
 
 }

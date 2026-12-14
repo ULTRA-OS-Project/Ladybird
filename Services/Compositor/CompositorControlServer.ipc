@@ -1,26 +1,39 @@
 #include <AK/Optional.h>
+#include <LibCompositing/Types.h>
+#include <LibCompositing/UIOverlays.h>
 #include <LibGfx/Point.h>
 #include <LibGfx/Size.h>
+#include <LibIPC/File.h>
 #include <LibIPC/TransportHandle.h>
-#include <LibWeb/Compositor/Types.h>
-#include <LibWeb/Page/InputEvent.h>
 
 endpoint CompositorControlServer
 {
-    init_transport(int peer_pid) => (int peer_pid)
+    set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation) =|
+
+    [RustReceiver] set_window_server_may_show_high_dynamic_range(bool may_show) =|
 
     connect_web_content() => (IPC::TransportHandle handle, i32 web_content_connection_id)
+    connect_render_clock(i32 web_content_connection_id, IPC::TransportHandle handle) =|
+    connect_video_presentation(i32 web_content_connection_id, IPC::TransportHandle handle) =|
+    create_presentation_connection(bool synthesizes_scroll_momentum, bool scrolls_elastically, Optional<u64> gpu_presentation_adapter_luid) => (IPC::TransportHandle handle, u64 presentation_id)
+    [RustReceiver] bind_presentation(Web::CompositorContextId context_id, u64 presentation_id) => ()
+    // The host handle's kind is None where the presentation has no remote layers.
+    [RustReceiver] create_remote_layer(u64 presentation_id, u64 remote_layer_id) => (Compositing::RemoteLayerHostHandle host_handle)
+    [RustReceiver] destroy_remote_layer(u64 remote_layer_id) =|
+    [RustReceiver] show_context_in_remote_layer(u64 remote_layer_id, Optional<Web::CompositorContextId> context_id) =|
+    [RustReceiver] set_remote_layer_fit(u64 remote_layer_id, Optional<Gfx::IntSize> fit_within) =|
+    [RustReceiver] begin_synchronized_resize(u64 remote_layer_id, u64 token) =|
+    [RustReceiver] await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize size) =|
+    [RustReceiver] commit_synchronized_resize(u64 remote_layer_id, u64 token) =|
 
-    create_context(Web::Compositor::CompositorContextId context_id, Optional<u64> page_id, i32 web_content_connection_id) => ()
+    create_context(Web::CompositorContextId context_id, Optional<u64> page_id, i32 web_content_connection_id) => ()
 
-    viewport_size_updated(Web::Compositor::CompositorContextId context_id, Gfx::IntSize viewport_size, Web::Compositor::WindowResizingInProgress window_resize_in_progress) =|
-    set_display_metadata(Web::Compositor::CompositorContextId context_id, Optional<u64> display_id, double refresh_rate) =|
+    [RustReceiver] viewport_size_updated(Web::CompositorContextId context_id, Gfx::IntSize viewport_size, double device_pixel_ratio, Compositing::WindowResizingInProgress window_resize_in_progress) =|
+    [RustReceiver] set_ui_overlays(Web::CompositorContextId context_id, Compositing::UIOverlays overlays) =|
+    [RustReceiver] set_display_metadata(Web::CompositorContextId context_id, Optional<u64> display_id, double refresh_rate, Optional<float> high_dynamic_range_headroom) =|
 
-    handle_mouse_event(Web::Compositor::CompositorContextId context_id, Web::MouseEvent event) => (bool handled)
-    dispatch_mouse_event_to_web_content(Web::Compositor::CompositorContextId context_id, Web::MouseEvent event) => (bool dispatched)
-    handle_pinch_event(Web::Compositor::CompositorContextId context_id, Web::PinchEvent event) => (bool handled)
-    async_scroll_by(Web::Compositor::CompositorContextId context_id, Gfx::FloatPoint position, Gfx::FloatPoint delta_in_device_pixels) => (bool handled)
-    presented_bitmap_ready_to_paint(Web::Compositor::CompositorContextId context_id, i32 bitmap_id) =|
-    set_client_gpu_presentation_capability(bool supported, u64 adapter_luid) =|
+    set_context_visibility(Web::CompositorContextId context_id, Compositing::ContextVisibility visibility) =|
+    [RustReceiver] set_context_presents_from_cpu_memory(Web::CompositorContextId context_id, bool presents_from_cpu_memory) =|
+    [RustReceiver] set_context_scales_frames_to_fit(Web::CompositorContextId context_id, bool scales_frames_to_fit) =|
     crash() =|
 }

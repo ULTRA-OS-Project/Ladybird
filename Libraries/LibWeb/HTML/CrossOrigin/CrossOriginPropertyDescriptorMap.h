@@ -7,40 +7,67 @@
 #pragma once
 
 #include <AK/Forward.h>
-#include <AK/Optional.h>
+#include <AK/HashMap.h>
 #include <AK/Traits.h>
-#include <AK/Utf16FlyString.h>
 #include <LibGC/Cell.h>
-#include <LibJS/Forward.h>
-#include <LibJS/Runtime/PropertyDescriptor.h>
-#include <LibJS/Runtime/PropertyKey.h>
+#include <LibGC/CellAllocator.h>
+#include <LibGC/NanBoxedValue.h>
+#include <LibGC/Ptr.h>
+#include <LibGC/Weak.h>
+#include <LibGC/WeakContainer.h>
+#include <LibWeb/Export.h>
+#include <LibWeb/Forward.h>
 
 namespace Web::HTML {
 
-struct CrossOriginProperty {
-    Utf16FlyString property;
-    Optional<bool> needs_get {};
-    Optional<bool> needs_set {};
-};
-
+// NB: The property of a key is the index of its entry in CrossOriginProperties(O), as only the property of an entry has
+//     a descriptor in the map.
 struct CrossOriginKey {
-    FlatPtr current_settings_object;
+    GC::Weak<EnvironmentSettingsObject> current_settings_object;
     FlatPtr relevant_settings_object;
-    JS::PropertyKey property_key;
+    u8 property;
 };
 
-struct CrossOriginCachedPropertyDescriptor {
-    explicit CrossOriginCachedPropertyDescriptor(JS::PropertyDescriptor descriptor)
-        : descriptor(move(descriptor))
-    {
-    }
-
-    void visit_edges(GC::Cell::Visitor& visitor) { descriptor.visit_edges(visitor); }
-
-    JS::PropertyDescriptor descriptor;
+// NB: A descriptor in the map is that of a method, whose [[Value]] is the first value, or that of an attribute, whose
+//     [[Get]] and [[Set]] are the two values, each a function or undefined. The Rust bindings make descriptors of them,
+//     see Libraries/LibWeb/Bindings/Rust/src/html/cross_origin.rs.
+class CrossOriginDescriptorValue : public GC::NanBoxedValue {
+public:
+    CrossOriginDescriptorValue() = default;
+    explicit CrossOriginDescriptorValue(u64 encoded) { m_value.encoded = encoded; }
+    u64 encoded() const { return m_value.encoded; }
 };
 
-using CrossOriginPropertyDescriptorMap = HashMap<CrossOriginKey, CrossOriginCachedPropertyDescriptor>;
+struct CrossOriginDescriptor {
+    CrossOriginDescriptorValue first;
+    CrossOriginDescriptorValue second;
+};
+
+// The [[CrossOriginPropertyDescriptorMap]] internal slot of a Location or Window object.
+// AD-HOC: The functions of a descriptor are of the realm of its key's current settings object, which they keep alive.
+//         An entry lives only while something else keeps that settings object alive, so that the map does not keep
+//         alive the document of every script that ever read a cross-origin property of the object.
+class WEB_API CrossOriginPropertyDescriptorMap final
+    : public GC::Cell
+    , public GC::WeakContainer {
+    GC_CELL(CrossOriginPropertyDescriptorMap, GC::Cell);
+    GC_DECLARE_ALLOCATOR(CrossOriginPropertyDescriptorMap);
+
+public:
+    using JSValueConversionIsForbidden = void;
+
+    Optional<CrossOriginDescriptor> get(CrossOriginKey const&) const;
+    void set(CrossOriginKey const&, CrossOriginDescriptor);
+
+private:
+    CrossOriginPropertyDescriptorMap();
+
+    virtual void visit_edges(Visitor&) override;
+    virtual GC::Cell const& owner_cell(Badge<GC::Heap>) const override { return *this; }
+    virtual void remove_dead_cells(Badge<GC::Heap>) override;
+
+    HashMap<CrossOriginKey, CrossOriginDescriptor> m_descriptors;
+};
 
 }
 
@@ -51,15 +78,15 @@ struct Traits<Web::HTML::CrossOriginKey> : public DefaultTraits<Web::HTML::Cross
     static unsigned hash(Web::HTML::CrossOriginKey const& key)
     {
         return pair_int_hash(
-            Traits<JS::PropertyKey>::hash(key.property_key),
-            pair_int_hash(ptr_hash(key.current_settings_object), ptr_hash(key.relevant_settings_object)));
+            key.property,
+            pair_int_hash(GC::weak_key_hash(key.current_settings_object.ptr().ptr()), ptr_hash(key.relevant_settings_object)));
     }
 
     static bool equals(Web::HTML::CrossOriginKey const& a, Web::HTML::CrossOriginKey const& b)
     {
-        return a.current_settings_object == b.current_settings_object
+        return a.current_settings_object.ptr() == b.current_settings_object.ptr()
             && a.relevant_settings_object == b.relevant_settings_object
-            && Traits<JS::PropertyKey>::equals(a.property_key, b.property_key);
+            && a.property == b.property;
     }
 };
 

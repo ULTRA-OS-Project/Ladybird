@@ -1,179 +1,257 @@
 /*
  * Copyright (c) 2021-2022, Dex♪ <dexes.ttp@gmail.com>
  * Copyright (c) 2023, Kenneth Myhra <kennethmyhra@serenityos.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/ByteBuffer.h>
-#include <AK/QuickSort.h>
+#include <LibFetch/ContentSecurityPolicy/FetchIntegration.h>
+#include <LibFetch/Fetch/Fetching/RequestHeaders.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/Fetch/Infrastructure/NetworkPartitionKey.h>
+#include <LibFetch/Fetch/Infrastructure/PortBlocking.h>
+#include <LibFetch/Loader/LoaderConfig.h>
+#include <LibFetch/MixedContent/AbstractOperations.h>
+#include <LibFetch/UpgradeInsecureRequests/AbstractOperations.h>
 #include <LibGC/Heap.h>
-#include <LibJS/Runtime/ArrayBuffer.h>
-#include <LibJS/Runtime/FunctionObject.h>
-#include <LibJS/Runtime/VM.h>
 #include <LibRequests/RequestClient.h>
+#include <LibRequests/WebSocket.h>
 #include <LibURL/Origin.h>
+#include <LibURL/URL.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
-#include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
-#include <LibWeb/DOM/Document.h>
-#include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/EventDispatcher.h>
-#include <LibWeb/DOM/IDLEventListener.h>
-#include <LibWeb/DOMURL/DOMURL.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP.h>
-#include <LibWeb/FileAPI/Blob.h>
-#include <LibWeb/HTML/CloseEvent.h>
-#include <LibWeb/HTML/EventHandler.h>
-#include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/MessageEvent.h>
-#include <LibWeb/HTML/MessagePort.h>
+#include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
+#include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
+#include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
-#include <LibWeb/WebIDL/AbstractOperations.h>
-#include <LibWeb/WebIDL/Buffers.h>
-#include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
-#include <LibWeb/WebSockets/WebSocket.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
+#include <LibWebSocket/WebSocket.h>
 
 namespace Web::WebSockets {
 
-GC_DEFINE_ALLOCATOR(WebSocket);
+// https://websockets.spec.whatwg.org/#websocket
+// The state and the algorithms of a WebSocket are in Rust, in Bindings/Rust/src/web_sockets/web_socket.rs. This cell
+// holds its connection to the RequestServer, which the WebSocket keeps, and which keeps the WebSocket in turn. It tells
+// the WebSocket what the protocol reports for as long as it lives.
+class WebSocketConnection final : public GC::Cell {
+    GC_CELL(WebSocketConnection, GC::Cell);
+    GC_DECLARE_ALLOCATOR(WebSocketConnection);
 
-// https://websockets.spec.whatwg.org/#dom-websocket-websocket
-WebIDL::ExceptionOr<GC::Ref<WebSocket>> WebSocket::create(HTML::WindowOrWorkerGlobalScopeMixin& global_scope, Utf16String const& url, Optional<Variant<Utf16String, Vector<Utf16String>>> const& protocols)
-{
-    auto web_socket = GC::Heap::the().allocate<WebSocket>(global_scope.this_impl());
-    global_scope.register_web_socket({}, web_socket);
-    auto& relevant_settings_object = HTML::relevant_settings_object(global_scope);
-
-    // 1. Let baseURL be this's relevant settings object's API base URL.
-    auto base_url = relevant_settings_object.api_base_url();
-
-    // 2. Let urlRecord be the result of applying the URL parser to url with baseURL.
-    auto url_record = DOMURL::parse(url.utf16_view(), base_url);
-
-    // 3. If urlRecord is failure, then throw a "SyntaxError" DOMException.
-    if (!url_record.has_value())
-        return WebIDL::SyntaxError::create("Invalid URL"_utf16);
-
-    // 4. If urlRecord’s scheme is "http", then set urlRecord’s scheme to "ws".
-    if (url_record->scheme() == "http"sv)
-        url_record->set_scheme("ws"_string);
-    // 5. Otherwise, if urlRecord’s scheme is "https", set urlRecord’s scheme to "wss".
-    else if (url_record->scheme() == "https"sv)
-        url_record->set_scheme("wss"_string);
-
-    // 6. If urlRecord’s scheme is not "ws" or "wss", then throw a "SyntaxError" DOMException.
-    if (!url_record->scheme().is_one_of("ws"sv, "wss"sv))
-        return WebIDL::SyntaxError::create("Invalid protocol"_utf16);
-
-    // 7. If urlRecord’s fragment is non-null, then throw a "SyntaxError" DOMException.
-    if (url_record->fragment().has_value())
-        return WebIDL::SyntaxError::create("Presence of URL fragment is invalid"_utf16);
-
-    Vector<Utf16String> protocols_sequence;
-    // 8. If protocols is a string, set protocols to a sequence consisting of just that string.
-    if (protocols.has_value() && protocols->has<Utf16String>())
-        protocols_sequence = { protocols.value().get<Utf16String>() };
-    else if (protocols.has_value() && protocols->has<Vector<Utf16String>>())
-        protocols_sequence = protocols.value().get<Vector<Utf16String>>();
-    else
-        protocols_sequence = {};
-
-    // 9. If any of the values in protocols occur more than once or otherwise fail to match the requirements for elements that comprise
-    //    the value of `Sec-WebSocket-Protocol` fields as defined by The WebSocket protocol, then throw a "SyntaxError" DOMException. [WSP]
-    auto sorted_protocols = protocols_sequence;
-    quick_sort(sorted_protocols);
-    for (size_t i = 0; i < sorted_protocols.size(); i++) {
-        // https://datatracker.ietf.org/doc/html/rfc6455
-        // The elements that comprise this value MUST be non-empty strings with characters in the range U+0021 to U+007E not including
-        // separator characters as defined in [RFC2616] and MUST all be unique strings.
-        auto protocol = sorted_protocols[i];
-        if (protocol.is_empty())
-            return WebIDL::SyntaxError::create("Found empty protocol name"_utf16);
-        if (i < sorted_protocols.size() - 1 && protocol == sorted_protocols[i + 1])
-            return WebIDL::SyntaxError::create("Found a duplicate protocol name in the specified list"_utf16);
-        for (auto code_point : protocol.utf16_view()) {
-            if (code_point < '\x21' || code_point > '\x7E')
-                return WebIDL::SyntaxError::create("Found invalid character in subprotocol name"_utf16);
-        }
+public:
+    explicit WebSocketConnection(GC::Ref<GC::Cell> web_socket)
+        : m_web_socket(web_socket)
+    {
     }
 
-    // 10. Set this's url to urlRecord.
-    web_socket->set_url(*url_record);
+    void establish(URL::URL const& url_record, Vector<Utf16String> protocols, HTML::EnvironmentSettingsObject& client);
+    void fail_to_connect();
 
-    // 11. Let client be this’s relevant settings object.
-    // 12. Run this step in parallel:
-    Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), [web_socket, url_record, protocols_sequence = move(protocols_sequence), client = GC::Ref { relevant_settings_object }]() {
-        // 1. Establish a WebSocket connection given urlRecord, protocols, and client. [FETCH]
-        // AD-HOC: We don't yet implement this method to spec, so it's possible for the connection to fail before we
-        //         make a Requests::WebSocket. If so, we need to manually error and close it.
-        if (web_socket->establish_web_socket_connection(*url_record, protocols_sequence, *client).is_error()) {
-            web_socket->on_error();
-            web_socket->on_close(to_underlying(::WebSocket::CloseStatusCode::AbnormalClosure), Utf16String {}, false);
-        }
-    }));
+    bool has_websocket() const { return m_websocket; }
+    Requests::WebSocket& websocket() { return *m_websocket; }
 
-    return web_socket;
+    void close(u16 code, ByteString reason)
+    {
+        m_close_requested = true;
+        if (m_websocket)
+            m_websocket->close(code, move(reason));
+    }
+
+private:
+    virtual void visit_edges(Cell::Visitor&) override;
+    virtual void finalize() override;
+
+    ErrorOr<void> establish_web_socket_connection(URL::URL const& url_record, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client);
+    ErrorOr<void> connect(NonnullRefPtr<Fetch::Infrastructure::Request> const&, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client, NonnullRefPtr<LoaderConfigSnapshot const> const&);
+
+    GC::Ref<GC::Cell> m_web_socket;
+    RefPtr<Requests::WebSocket> m_websocket;
+    bool m_close_requested { false };
+};
+
+GC_DEFINE_ALLOCATOR(WebSocketConnection);
+
+// Whether C++ may connect a WebSocket to the RequestServer, see MayConnect in Bindings/Rust/src/web_sockets/web_socket.rs.
+enum class MayConnect : u8 {
+    Yes,
+    ClosedBeforeConnecting,
+    Disappeared,
+};
+
+extern "C" {
+
+// Defined in Bindings/Rust/src/web_sockets/web_socket.rs.
+MayConnect web_web_socket_may_connect(void* web_socket);
+void web_web_socket_on_open(void* web_socket);
+void web_web_socket_on_message(void* web_socket, ReadonlyBytes message, bool is_text);
+void web_web_socket_on_message_bytes_transmitted(void* web_socket, u64 byte_count);
+void web_web_socket_on_closing_handshake_started(void* web_socket);
+void web_web_socket_on_error(void* web_socket);
+void web_web_socket_on_close(void* web_socket, u16 code, size_t reason, bool was_clean);
+
+// Called by Bindings/Rust/src/web_sockets/web_socket.rs.
+void* web_web_socket_create_connection(void* web_socket);
+void web_web_socket_establish_connection(void* connection, HTML::EnvironmentSettingsObject* settings, URL::FFI::RustUrl const* url, ReadonlyBytes protocols);
+bool web_web_socket_has_connection(void* connection);
+size_t web_web_socket_subprotocol_in_use(void* connection);
+void web_web_socket_close(void* connection, u16 code, ReadonlyBytes reason);
+void web_web_socket_send(void* connection, ReadonlyBytes bytes, bool is_text);
 }
 
-WebIDL::ExceptionOr<GC::Ref<WebSocket>> WebSocket::create_for_constructor(JS::Object& relevant_global_object, Utf16String const& url, Optional<Variant<Utf16String, Vector<Utf16String>>> const& protocols)
+static WebSocketConnection& connection_from_abi(void* connection)
 {
-    auto& global_scope = HTML::relevant_window_or_worker_global_scope(relevant_global_object);
-    return create(global_scope, url, protocols);
+    return *static_cast<WebSocketConnection*>(static_cast<GC::Cell*>(connection));
 }
 
-WebSocket::WebSocket(GC::Ref<DOM::EventTarget> relevant_global_object)
-    : EventTarget()
-    , m_global_object(relevant_global_object)
+void* web_web_socket_create_connection(void* web_socket)
 {
+    return static_cast<GC::Cell*>(GC::Heap::the().allocate<WebSocketConnection>(*static_cast<GC::Cell*>(web_socket)).ptr());
 }
 
-WebSocket::~WebSocket() = default;
-
-JS::Object& WebSocket::relevant_global_object() const
+void web_web_socket_establish_connection(void* connection, HTML::EnvironmentSettingsObject* settings, URL::FFI::RustUrl const* url, ReadonlyBytes protocol_bytes)
 {
-    return HTML::relevant_global_object(relevant_global_scope());
+    URL::URL url_record;
+    url_record.set_from_rust(*url);
+
+    Vector<Utf16String> protocols;
+    StringView { protocol_bytes }.for_each_split_view(' ', SplitBehavior::Nothing, [&](StringView protocol) {
+        protocols.append(Utf16String::from_utf8(protocol));
+    });
+
+    connection_from_abi(connection).establish(url_record, move(protocols), *settings);
 }
 
-void WebSocket::visit_edges(Cell::Visitor& visitor)
+bool web_web_socket_has_connection(void* connection)
+{
+    return connection_from_abi(connection).has_websocket();
+}
+
+size_t web_web_socket_subprotocol_in_use(void* connection)
+{
+    auto subprotocol = connection_from_abi(connection).websocket().subprotocol_in_use();
+    return Utf16String::from_utf8(StringView { subprotocol.bytes() }).into_raw();
+}
+
+void web_web_socket_close(void* connection, u16 code, ReadonlyBytes reason)
+{
+    connection_from_abi(connection).close(code, ByteString { reason });
+}
+
+void web_web_socket_send(void* connection, ReadonlyBytes bytes, bool is_text)
+{
+    auto& websocket = connection_from_abi(connection).websocket();
+    if (is_text)
+        websocket.send(StringView { bytes });
+    else
+        websocket.send(bytes, false);
+}
+
+void WebSocketConnection::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    visitor.visit(m_global_object);
+    visitor.visit(m_web_socket);
 }
 
 // https://html.spec.whatwg.org/multipage/server-sent-events.html#garbage-collection
-void WebSocket::finalize()
+void WebSocketConnection::finalize()
 {
     Base::finalize();
 
-    auto ready_state = this->ready_state();
-
     // If a WebSocket object is garbage collected while its connection is still open, the user agent must start the
     // WebSocket closing handshake, with no status code for the Close message. [WSP]
+    // NB: The WebSocket dies with this cell, so the state of the connection says whether it is still open.
+    if (!m_websocket || m_close_requested)
+        return;
+    auto ready_state = m_websocket->ready_state();
     if (ready_state != Requests::WebSocket::ReadyState::Closing && ready_state != Requests::WebSocket::ReadyState::Closed) {
         // FIXME: LibProtocol does not yet support sending empty Close messages, so we use default values for now
         m_websocket->close(1000);
     }
-
-    m_activity_root.release();
-    relevant_global_scope().unregister_web_socket({}, *this);
 }
 
-HTML::WindowOrWorkerGlobalScopeMixin& WebSocket::relevant_global_scope() const
+// https://websockets.spec.whatwg.org/#dom-websocket-websocket
+void WebSocketConnection::establish(URL::URL const& url_record, Vector<Utf16String> protocols, HTML::EnvironmentSettingsObject& client)
 {
-    return HTML::relevant_window_or_worker_global_scope(*m_global_object);
+    // 12. Run this step in parallel:
+    Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *this }, url_record, move(protocols), GC::Ref { client }), [](auto& connection, auto& url_record, auto& protocols, auto& client) {
+        // 1. Establish a WebSocket connection given urlRecord, protocols, and client. [FETCH]
+        // AD-HOC: We don't yet implement this method to spec, so it's possible for the connection to fail before we
+        //         make a Requests::WebSocket. If so, we need to manually error and close it.
+        if (connection->establish_web_socket_connection(url_record, protocols, *client).is_error())
+            connection->fail_to_connect();
+    }));
 }
 
-ErrorOr<void> WebSocket::establish_web_socket_connection(URL::URL const& url_record, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client)
+ErrorOr<void> WebSocketConnection::establish_web_socket_connection(URL::URL const& url_record, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client)
 {
-    // FIXME: Integrate properly with FETCH as per https://fetch.spec.whatwg.org/#websocket-opening-handshake
-    //        That means following https://websockets.spec.whatwg.org/#concept-websocket-establish
+    // 1. Let requestURL be a copy of url, with its scheme set to "http", if url's scheme is "ws"; otherwise to "https".
+    auto request_url = url_record;
+    request_url.set_scheme(url_record.scheme() == "ws"sv ? "http"sv : "https"sv);
+
+    // 2. Let request be a new request, whose URL is requestURL, client is client, service-workers mode is "none",
+    //    referrer is "no-referrer", mode is "websocket", credentials mode is "include", cache mode is "no-store", and
+    //    redirect mode is "error".
+    auto request = Fetch::Infrastructure::Request::create();
+    request->set_url(move(request_url));
+    request->set_client(client.address());
+    request->set_service_workers_mode(Fetch::Infrastructure::Request::ServiceWorkersMode::None);
+    request->set_referrer(Fetch::Infrastructure::Request::Referrer::NoReferrer);
+    request->set_mode(Fetch::Infrastructure::Request::Mode::WebSocket);
+    request->set_credentials_mode(Fetch::Infrastructure::Request::CredentialsMode::Include);
+    request->set_cache_mode(HTTP::CacheMode::NoStore);
+    request->set_redirect_mode(Fetch::Infrastructure::Request::RedirectMode::Error);
+
+    // FIXME: Fetch request as per the remaining steps of https://websockets.spec.whatwg.org/#concept-websocket-establish
+    // AD-HOC: Until the opening handshake goes through fetch, append `Accept-Language` and run the blocking checks
+    //         and the HSTS upgrade of main fetch here.
+    auto loader_config = current_loader_config();
+    Fetch::Fetching::append_accept_language_header_if_missing(*request, loader_config->config);
+
+    request->set_policy_container(client.policy_container()->clone());
+    request->set_client_snapshot(Fetch::Fetching::snapshot_client_context(client));
+    auto report_violation = ContentSecurityPolicy::violation_reporter_for_request(client, request);
+    ContentSecurityPolicy::report_content_security_policy_violations_for_request(request, report_violation);
+    UpgradeInsecureRequests::upgrade_request_to_a_potentially_trustworthy_url_if_appropriate(request);
+    if (Fetch::Infrastructure::block_bad_port(request) == Fetch::Infrastructure::RequestOrResponseBlocking::Blocked
+        || MixedContent::should_fetching_request_be_blocked_as_mixed_content(request) == Fetch::Infrastructure::RequestOrResponseBlocking::Blocked
+        || ContentSecurityPolicy::should_request_be_blocked_by_content_security_policy(request, report_violation) == ContentSecurityPolicy::Directives::Directive::Result::Blocked) {
+        return Error::from_string_literal("WebSocket connection was blocked");
+    }
+
+    auto host = Fetch::Fetching::host_to_match_against_known_hsts_hosts(*request);
+    if (!host.has_value())
+        return connect(request, protocols, client, loader_config);
+    if (ResourceLoader::is_preloaded_hsts_host(*host)) {
+        Fetch::Fetching::upgrade_request_to_https(*request);
+        return connect(request, protocols, client, loader_config);
+    }
+
+    auto network_isolation_key = Fetch::Fetching::determine_the_network_partition_key(client);
+    ResourceLoader::the().look_up_known_hsts_host(network_isolation_key, *host, [connection = GC::make_root(*this), request, protocols, client = GC::make_root(client), loader_config](bool is_known_hsts_host) {
+        if (is_known_hsts_host)
+            Fetch::Fetching::upgrade_request_to_https(*request);
+        if (connection->connect(request, protocols, *client, loader_config).is_error())
+            connection->fail_to_connect();
+    });
+    return {};
+}
+
+ErrorOr<void> WebSocketConnection::connect(NonnullRefPtr<Fetch::Infrastructure::Request> const& request, Vector<Utf16String> const& protocols, HTML::EnvironmentSettingsObject& client, NonnullRefPtr<LoaderConfigSnapshot const> const& loader_config)
+{
+    auto may_connect = web_web_socket_may_connect(m_web_socket.ptr());
+    if (may_connect == MayConnect::ClosedBeforeConnecting)
+        return Error::from_string_literal("The WebSocket was closed before it connected");
+
+    // AD-HOC: Connect to the URL that the request was upgraded to, if any, with its scheme mapped back to "ws" or
+    //         "wss".
+    auto connection_url = request->current_url();
+    connection_url.set_scheme(connection_url.scheme() == "http"sv ? "ws"sv : "wss"sv);
+
+    if (may_connect == MayConnect::Disappeared)
+        return Error::from_string_literal("The document of the WebSocket was unloaded before it connected");
 
     auto* window_or_worker = HTML::window_or_worker_global_scope_from_global_object(client.global_object());
     VERIFY(window_or_worker);
@@ -183,291 +261,54 @@ ErrorOr<void> WebSocket::establish_web_socket_connection(URL::URL const& url_rec
     for (auto const& protocol : protocols)
         TRY(protocol_byte_strings.try_append(protocol.to_utf8().to_byte_string()));
 
-    auto additional_headers = HTTP::HeaderList::create();
+    auto user_agent = Fetch::Infrastructure::default_user_agent_value(loader_config->config, request);
+    request->header_list()->append({ "User-Agent"sv, user_agent.to_byte_string() });
 
-    auto cookies = ([&] {
-        auto& page = Bindings::principal_host_defined_page(HTML::relevant_realm(relevant_global_object()));
-        return page.client().page_did_request_cookie(url_record, HTTP::Cookie::Source::Http).cookie;
-    })();
-
-    if (!cookies.is_empty()) {
-        additional_headers->append({ "Cookie"sv, cookies.to_byte_string() });
+    if (ResourceLoader::proxy_autoconfig_url().has_value()) {
+        dbgln("FIXME: Evaluate the PAC file to find the proxy for {}; failing the WebSocket connection", connection_url);
+        return Error::from_string_literal("PAC proxy configurations are not supported");
     }
 
-    additional_headers->append({ "User-Agent"sv, Fetch::Infrastructure::default_user_agent_value() });
-
-    auto request_client = ResourceLoader::the().request_client();
+    auto network_isolation_key = Fetch::Fetching::determine_the_network_partition_key(client);
+    auto request_client = ResourceLoader::the().request_client_for(network_isolation_key);
 
     // FIXME: We could put this request in a queue until the client connection is re-established.
     if (!request_client)
         return Error::from_string_literal("RequestServer is currently unavailable");
 
-    m_websocket = request_client->websocket_connect(url_record, origin_string, protocol_byte_strings, {}, additional_headers);
+    // NB: As for its requests, a worker's page has no top-level traversable or browser page ID.
+    auto& page = Bindings::principal_host_defined_page(client.realm());
+    auto originating_page_id = page.has_top_level_traversable() ? page.client().id().value() : 0;
+
+    m_websocket = request_client->websocket_connect(connection_url, move(network_isolation_key), origin_string, protocol_byte_strings, {}, *request->header_list(), originating_page_id, { .status = request->same_site_status(), .is_safe_method = true });
 
     m_websocket->on_open = GC::weak_callback(*this, [](auto& self) {
-        self.on_open();
+        web_web_socket_on_open(self.m_web_socket.ptr());
     });
     m_websocket->on_message = GC::weak_callback(*this, [](auto& self, auto message) {
-        self.on_message(move(message.data), message.is_text);
+        web_web_socket_on_message(self.m_web_socket.ptr(), message.data, message.is_text);
+    });
+    m_websocket->on_message_bytes_transmitted = GC::weak_callback(*this, [](auto& self, u64 byte_count) {
+        web_web_socket_on_message_bytes_transmitted(self.m_web_socket.ptr(), byte_count);
     });
     m_websocket->on_close = GC::weak_callback(*this, [](auto& self, auto code, auto reason, bool was_clean) {
-        self.on_close(code, Utf16String::from_utf8(StringView { reason.bytes() }), was_clean);
+        web_web_socket_on_close(self.m_web_socket.ptr(), code, Utf16String::from_utf8(StringView { reason.bytes() }).into_raw(), was_clean);
     });
     m_websocket->on_error = GC::weak_callback(*this, [](auto& self, auto) {
-        self.on_error();
+        web_web_socket_on_error(self.m_web_socket.ptr());
     });
     m_websocket->on_ready_state_change = GC::weak_callback(*this, [](auto& self) {
-        self.update_activity_root();
+        if (self.m_websocket->ready_state() == Requests::WebSocket::ReadyState::Closing)
+            web_web_socket_on_closing_handshake_started(self.m_web_socket.ptr());
     });
 
-    update_activity_root();
     return {};
 }
 
-bool WebSocket::should_be_kept_alive() const
+void WebSocketConnection::fail_to_connect()
 {
-    if (m_has_disappeared)
-        return false;
-
-    auto state = ready_state();
-    if (state == Requests::WebSocket::ReadyState::Connecting) {
-        return has_event_listener(HTML::EventNames::open)
-            || has_event_listener(HTML::EventNames::message)
-            || has_event_listener(HTML::EventNames::error)
-            || has_event_listener(HTML::EventNames::close);
-    }
-    if (state == Requests::WebSocket::ReadyState::Open) {
-        return has_event_listener(HTML::EventNames::message)
-            || has_event_listener(HTML::EventNames::error)
-            || has_event_listener(HTML::EventNames::close);
-    }
-    if (state == Requests::WebSocket::ReadyState::Closing) {
-        return has_event_listener(HTML::EventNames::error)
-            || has_event_listener(HTML::EventNames::close);
-    }
-    return false;
+    web_web_socket_on_error(m_web_socket.ptr());
+    web_web_socket_on_close(m_web_socket.ptr(), to_underlying(::WebSocket::CloseStatusCode::AbnormalClosure), Utf16String {}.into_raw(), false);
 }
-
-void WebSocket::update_activity_root()
-{
-    if (should_be_kept_alive())
-        m_activity_root.take(*this);
-    else
-        m_activity_root.release();
-}
-
-void WebSocket::event_listener_list_changed()
-{
-    update_activity_root();
-}
-
-// https://websockets.spec.whatwg.org/#dom-websocket-readystate
-Requests::WebSocket::ReadyState WebSocket::ready_state() const
-{
-    if (m_websocket)
-        return m_websocket->ready_state();
-    return Requests::WebSocket::ReadyState::Closed;
-}
-
-// https://websockets.spec.whatwg.org/#dom-websocket-extensions
-Utf16String WebSocket::extensions() const
-{
-    if (!m_websocket)
-        return {};
-    // https://websockets.spec.whatwg.org/#feedback-from-the-protocol
-    // FIXME: Change the extensions attribute's value to the extensions in use, if it is not the null value.
-    return {};
-}
-
-// https://websockets.spec.whatwg.org/#dom-websocket-protocol
-WebIDL::ExceptionOr<Utf16String> WebSocket::protocol() const
-{
-    if (!m_websocket)
-        return Utf16String {};
-    auto subprotocol = m_websocket->subprotocol_in_use();
-    return Utf16String::from_utf8(StringView { subprotocol.bytes() });
-}
-
-// https://websockets.spec.whatwg.org/#dom-websocket-close
-WebIDL::ExceptionOr<void> WebSocket::close(Optional<u16> code, Optional<Utf16String> reason)
-{
-    // 1. If code is present, but is neither an integer equal to 1000 nor an integer in the range 3000 to 4999, inclusive, throw an "InvalidAccessError" DOMException.
-    if (code.has_value() && *code != 1000 && (*code < 3000 || *code > 4999))
-        return WebIDL::InvalidAccessError::create("The close error code is invalid"_utf16);
-    // 2. If reason is present, then run these substeps:
-    String encoded_reason;
-    if (reason.has_value()) {
-        // 1. Let reasonBytes be the result of encoding reason.
-        encoded_reason = reason->to_utf8();
-
-        // 2. If reasonBytes is longer than 123 bytes, then throw a "SyntaxError" DOMException.
-        if (encoded_reason.bytes().size() > 123)
-            return WebIDL::SyntaxError::create("The close reason is longer than 123 bytes"_utf16);
-    }
-    // 3. Run the first matching steps from the following list:
-    auto state = ready_state();
-    // -> If this's ready state is CLOSING (2) or CLOSED (3)
-    if (state == Requests::WebSocket::ReadyState::Closing || state == Requests::WebSocket::ReadyState::Closed)
-        return {};
-    // -> If the WebSocket connection is not yet established [WSP]
-    // -> If the WebSocket closing handshake has not yet been started [WSP]
-    // -> Otherwise
-    // NB: All of these are handled by the WebSocket Protocol when calling close(). We still set the ready state to
-    //     CLOSING now though (which every case above expects), to prevent handling any messages from the remote server
-    //     in the meantime.
-    m_websocket->set_ready_state(Requests::WebSocket::ReadyState::Closing);
-    update_activity_root();
-
-    // FIXME: LibProtocol does not yet support sending empty Close messages, so we use default values for now
-    m_websocket->close(code.value_or(1000), encoded_reason.to_byte_string());
-    return {};
-}
-
-// https://websockets.spec.whatwg.org/#dom-websocket-send
-WebIDL::ExceptionOr<void> WebSocket::send(WebSocketSendData const& data)
-{
-    auto state = ready_state();
-    if (state == Requests::WebSocket::ReadyState::Connecting)
-        return WebIDL::InvalidStateError::create("Websocket is still CONNECTING"_utf16);
-    if (state == Requests::WebSocket::ReadyState::Open) {
-        ByteBuffer buffer_storage;
-        data.visit(
-            [this](Utf16String const& string) {
-                auto encoded_string = string.to_utf8();
-                m_websocket->send(encoded_string);
-            },
-            [this, &buffer_storage](auto const& buffer_source_value) {
-                WebIDL::BufferSource buffer_source { WebIDL::BufferSourceVariant { buffer_source_value } };
-                ReadonlyBytes buffer;
-
-                if (auto array_buffer = buffer_source.viewed_array_buffer(); array_buffer && !array_buffer->is_detached() && !buffer_source.is_out_of_bounds()) {
-                    buffer_storage = MUST(ByteBuffer::create_uninitialized(buffer_source.byte_length()));
-                    array_buffer->copy_to(buffer_source.byte_offset(), buffer_storage);
-                    buffer = buffer_storage;
-                }
-
-                m_websocket->send(buffer, false);
-            },
-            [this](GC::Ref<FileAPI::Blob> blob) {
-                m_websocket->send(blob->raw_bytes(), false);
-            });
-        // TODO : If the data cannot be sent, e.g. because it would need to be buffered but the buffer is full, the user agent must flag the WebSocket as full and then close the WebSocket connection.
-        // TODO : Any invocation of this method with a string argument that does not throw an exception must increase the bufferedAmount attribute by the number of bytes needed to express the argument as UTF-8.
-    }
-    return {};
-}
-
-// https://websockets.spec.whatwg.org/#feedback-from-the-protocol
-void WebSocket::on_open()
-{
-    update_activity_root();
-
-    // When the WebSocket connection is established, the user agent must queue a task to run these steps:
-    HTML::queue_a_task(HTML::Task::Source::WebSocket, nullptr, nullptr, GC::create_function(GC::Heap::the(), [this] {
-        // 1. Change the readyState attribute's value to OPEN (1).
-        // 2. Change the extensions attribute's value to the extensions in use, if it is not the null value. [WSP]
-        // 3. Change the protocol attribute's value to the subprotocol in use, if it is not the null value. [WSP]
-        dispatch_event(DOM::Event::create(HTML::EventNames::open, HighResolutionTime::current_high_resolution_time(relevant_global_object())));
-    }));
-}
-
-// https://websockets.spec.whatwg.org/#feedback-from-the-protocol
-void WebSocket::on_message(ByteBuffer message, bool is_text)
-{
-    if (m_websocket->ready_state() != Requests::WebSocket::ReadyState::Open)
-        return;
-
-    // When a WebSocket message has been received with type type and data data, the user agent must queue a task to follow these steps:
-    HTML::queue_a_task(HTML::Task::Source::WebSocket, nullptr, nullptr, GC::create_function(GC::Heap::the(), [this, message = move(message), is_text] {
-        auto& realm = HTML::relevant_realm(relevant_global_object());
-        if (is_text) {
-            auto text_message = ByteString(ReadonlyBytes(message));
-            HTML::MessageEventInit event_init;
-            event_init.data = JS::PrimitiveString::create(realm.vm(), Utf16String::from_utf8(StringView { text_message.bytes() }));
-            dispatch_event(HTML::MessageEvent::create(realm.global_object(), HTML::EventNames::message, event_init, m_url.origin()));
-            return;
-        }
-
-        if (m_binary_type == "blob"_utf16) {
-            // type indicates that the data is Binary and binaryType is "blob"
-            HTML::MessageEventInit event_init;
-            event_init.data = Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, FileAPI::Blob::create(move(message), "text/plain;charset=utf-8"_string));
-            dispatch_event(HTML::MessageEvent::create(realm.global_object(), HTML::EventNames::message, event_init, m_url.origin()));
-            return;
-        }
-
-        if (m_binary_type == "arraybuffer"_utf16) {
-            // type indicates that the data is Binary and binaryType is "arraybuffer"
-            HTML::MessageEventInit event_init;
-            event_init.data = JS::ArrayBuffer::create(realm, message);
-            dispatch_event(HTML::MessageEvent::create(realm.global_object(), HTML::EventNames::message, event_init, m_url.origin()));
-            return;
-        }
-
-        dbgln("Unsupported WebSocket message type {}", m_binary_type);
-        TODO();
-    }));
-}
-
-// https://websockets.spec.whatwg.org/#feedback-from-the-protocol
-void WebSocket::on_error()
-{
-    // When the WebSocket connection is closed, possibly cleanly, the user agent must queue a task to run the following substeps:
-    HTML::queue_a_task(HTML::Task::Source::WebSocket, nullptr, nullptr, GC::create_function(GC::Heap::the(), [this] {
-        dispatch_event(DOM::Event::create(HTML::EventNames::error, HighResolutionTime::current_high_resolution_time(relevant_global_object())));
-    }));
-}
-
-// https://websockets.spec.whatwg.org/#feedback-from-the-protocol
-void WebSocket::on_close(u16 code, Utf16String reason, bool was_clean)
-{
-    update_activity_root();
-
-    // When the WebSocket connection is closed, possibly cleanly, the user agent must queue a task to run the following substeps:
-    HTML::queue_a_task(HTML::Task::Source::WebSocket, nullptr, nullptr, GC::create_function(GC::Heap::the(), [this, code, reason = move(reason), was_clean] {
-        // 1. Change the readyState attribute's value to CLOSED. This is handled by the Protocol's WebSocket
-        // 2. If [needed], fire an event named error at the WebSocket object. This is handled by the Protocol's WebSocket
-        HTML::CloseEventInit event_init {};
-        event_init.was_clean = was_clean;
-        event_init.code = code;
-        event_init.reason = reason;
-        dispatch_event(HTML::CloseEvent::create(HTML::EventNames::close, event_init, HighResolutionTime::current_high_resolution_time(relevant_global_object())));
-    }));
-}
-
-// https://websockets.spec.whatwg.org/#make-disappear
-void WebSocket::make_disappear()
-{
-    m_has_disappeared = true;
-
-    // -> If the WebSocket connection is not yet established [WSP]
-    //    - Fail the WebSocket connection. [WSP]
-    // -> If the WebSocket closing handshake has not yet been started [WSP]
-    //    - Start the WebSocket closing handshake, with the status code to use in the WebSocket Close message being 1001. [WSP]
-    // -> Otherwise
-    //    - Do nothing.
-    // NOTE: All of these are handled by the WebSocket Protocol when calling close()
-    auto ready_state = this->ready_state();
-    if (ready_state == Requests::WebSocket::ReadyState::Closing || ready_state == Requests::WebSocket::ReadyState::Closed) {
-        m_activity_root.release();
-        return;
-    }
-
-    m_websocket->close(1001);
-    m_activity_root.release();
-}
-
-#undef __ENUMERATE
-#define __ENUMERATE(attribute_name, event_name)                       \
-    void WebSocket::set_##attribute_name(WebIDL::CallbackType* value) \
-    {                                                                 \
-        set_event_handler_attribute(event_name, value);               \
-    }                                                                 \
-    WebIDL::CallbackType* WebSocket::attribute_name()                 \
-    {                                                                 \
-        return event_handler_attribute(event_name);                   \
-    }
-ENUMERATE_WEBSOCKET_EVENT_HANDLERS(__ENUMERATE)
-#undef __ENUMERATE
 
 }

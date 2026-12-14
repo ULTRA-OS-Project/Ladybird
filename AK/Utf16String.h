@@ -20,6 +20,7 @@
 #include <AK/Utf16StringData.h>
 #include <AK/Utf16View.h>
 #include <AK/Utf8View.h>
+#include <AK/kmalloc.h>
 
 namespace AK {
 
@@ -28,26 +29,23 @@ namespace AK {
 // The data may or may not be heap-allocated, and may or may not be reference counted. As a memory optimization, if the
 // UTF-16 string is entirely ASCII, the string is stored as 8-bit bytes.
 class [[nodiscard]] Utf16String : public Detail::Utf16StringBase {
+    AK_MAKE_DEFAULT_COPYABLE(Utf16String);
+    AK_MAKE_DEFAULT_MOVABLE(Utf16String);
+
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     using Utf16StringBase::Utf16StringBase;
+    ALWAYS_INLINE ~Utf16String() = default;
 
     explicit constexpr Utf16String(Utf16StringBase&& base)
         : Utf16StringBase(move(base))
     {
     }
 
-    ALWAYS_INLINE static Utf16String from_utf8(StringView utf8_string)
-    {
-        VERIFY(Utf8View { utf8_string }.validate());
-        return from_utf8_without_validation(utf8_string);
-    }
+    static Utf16String from_utf8(StringView);
 
     ALWAYS_INLINE static Utf16String from_utf8(String const& utf8_string)
-    {
-        return from_utf8_without_validation(utf8_string);
-    }
-
-    ALWAYS_INLINE static Utf16String from_utf8(FlyString const& utf8_string)
     {
         return from_utf8_without_validation(utf8_string);
     }
@@ -57,13 +55,13 @@ public:
         Yes,
     };
     static Utf16String from_utf8_with_replacement_character(StringView, WithBOMHandling = WithBOMHandling::Yes);
+    static Utf16String from_wtf8_with_replacement_character(StringView);
 
-    ALWAYS_INLINE static ErrorOr<Utf16String> try_from_utf8(StringView utf8_string)
-    {
-        if (!Utf8View { utf8_string }.validate())
-            return Error::from_string_literal("Input was not valid UTF-8");
-        return from_utf8_without_validation(utf8_string);
-    }
+    static ErrorOr<Utf16String> try_from_utf8(StringView);
+
+    // Returns an empty Optional if the input is not well-formed UTF-8. Unlike try_from_utf8(), this also rejects WTF-8
+    // input that encodes lone surrogates.
+    static Optional<Utf16String> from_well_formed_utf8(StringView);
 
     static Utf16String from_utf8_without_validation(StringView);
     static Utf16String from_ascii_without_validation(ReadonlyBytes);
@@ -80,6 +78,13 @@ public:
         return raw();
     }
 
+    // Transfer this string's existing ownership reference to an FFI caller. The caller must
+    // eventually pass the raw value to adopt_raw() or unref_raw().
+    [[nodiscard]] FlatPtr into_raw() &&
+    {
+        return leak_raw(Badge<Utf16String> {});
+    }
+
     [[nodiscard]] static Utf16String from_raw(FlatPtr raw)
     {
         Utf16String string;
@@ -88,6 +93,19 @@ public:
         if (string.has_long_storage())
             string.data_without_union_member_assertion()->ref();
         return string;
+    }
+
+    // Adopt a raw value produced by into_raw() without changing its reference count. This consumes
+    // the caller's reference. Use from_raw() when the caller keeps its own reference.
+    [[nodiscard]] static Utf16String adopt_raw(FlatPtr raw)
+    {
+        return Utf16String { Detail::Utf16StringBase::adopt_raw(Badge<Utf16String> {}, raw) };
+    }
+
+    static void unref_raw(FlatPtr raw)
+    {
+        // Adopt the bridge's reference and let it drop.
+        auto string = adopt_raw(raw);
     }
 
     template<typename T>
@@ -182,8 +200,8 @@ public:
     {
         auto view = utf16_view();
 
-        if (view.has_ascii_storage()) {
-            if (!any_of(view.ascii_span(), is_ascii_upper_alpha))
+        if (view.has_latin1_storage()) {
+            if (!any_of(view.latin1_span(), is_ascii_upper_alpha))
                 return *this;
         } else {
             if (!any_of(view.utf16_span(), is_ascii_upper_alpha))
@@ -197,8 +215,8 @@ public:
     {
         auto view = utf16_view();
 
-        if (view.has_ascii_storage()) {
-            if (!any_of(view.ascii_span(), is_ascii_lower_alpha))
+        if (view.has_latin1_storage()) {
+            if (!any_of(view.latin1_span(), is_ascii_lower_alpha))
                 return *this;
         } else {
             if (!any_of(view.utf16_span(), is_ascii_lower_alpha))
@@ -257,7 +275,7 @@ public:
     ALWAYS_INLINE Utf16String escape_html_entities() const { return utf16_view().escape_html_entities(); }
 
     static Utf16String from_string_builder(Badge<Utf16StringBuilder>, Utf16StringBuilder& builder);
-    static ErrorOr<Utf16String> from_ipc_stream(Stream&, size_t length_in_code_units, bool is_ascii);
+    static ErrorOr<Utf16String> from_ipc_stream(Stream&, size_t length_in_code_units, bool has_latin1_storage);
 
     template<typename Callback>
     static Utf16String create_uninitialized_ascii(size_t length_in_code_units, Callback callback)

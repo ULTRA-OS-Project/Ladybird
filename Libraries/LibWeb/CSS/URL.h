@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include <AK/FlyString.h>
 #include <AK/String.h>
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16View.h>
@@ -31,13 +30,12 @@ public:
     static RequestURLModifier create_referrer_policy(ReferrerPolicyModifierValue);
 
     ~RequestURLModifier() = default;
-    void modify_request(GC::Ref<Fetch::Infrastructure::Request>) const;
+    void modify_request(NonnullRefPtr<Fetch::Infrastructure::Request>) const;
     Type type() const { return m_type; }
     using Value = Variant<CrossOriginModifierValue, ReferrerPolicyModifierValue, Utf16FlyString>;
     Value const& value() const { return m_value; }
     String to_string() const;
     Utf16String to_utf16_string() const;
-    bool operator==(RequestURLModifier const&) const;
 
 private:
     RequestURLModifier(Type, Value);
@@ -55,19 +53,19 @@ public:
     };
 
     URL(String url, Type = Type::Url, Vector<RequestURLModifier> = {});
+    URL(Utf16String url, Type = Type::Url, Vector<RequestURLModifier> = {});
     URL(Utf16View url, Type = Type::Url, Vector<RequestURLModifier> = {});
 
-    String const& url() const { return m_url; }
+    Utf16String const& url() const { return m_url; }
     Type type() const { return m_type; }
     Vector<RequestURLModifier> const& request_url_modifiers() const { return m_request_url_modifiers; }
 
     String to_string() const;
     Utf16String to_utf16_string() const;
-    bool operator==(URL const&) const;
 
 private:
     Type m_type;
-    String m_url;
+    Utf16String m_url;
     Vector<RequestURLModifier> m_request_url_modifiers;
 };
 

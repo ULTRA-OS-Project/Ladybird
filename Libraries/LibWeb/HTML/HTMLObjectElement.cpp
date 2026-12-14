@@ -4,14 +4,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Infrastructure/HTTP/MIME.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibWeb/CSS/ComputedProperties.h>
+#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/Invalidation/EmbeddedContentInvalidator.h>
+#include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleComputer.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
-#include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
-#include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentLoadEventDelayer.h>
 #include <LibWeb/DOM/DocumentLoading.h>
@@ -19,37 +21,35 @@
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/MIME.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
+#include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DecodedImageData.h>
+#include <LibWeb/HTML/HTMLEmbedElement.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/HTMLObjectElement.h>
 #include <LibWeb/HTML/ImageRequest.h>
-#include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/Navigable.h>
 #include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/PotentialCORSRequest.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/Layout/ImageBox.h>
-#include <LibWeb/Layout/NavigableContainerViewport.h>
+#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Loader/ResourceLoader.h>
-#include <LibWeb/MimeSniff/MimeType.h>
-#include <LibWeb/MimeSniff/Resource.h>
+#include <LibWebCommon/MimeSniff/MimeType.h>
+#include <LibWebCommon/MimeSniff/Resource.h>
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLObjectElement);
-
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name)
 {
-    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(relevant_global_object(element)));
+    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element)));
 }
 
-HTMLObjectElement::HTMLObjectElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : NavigableContainer(document, move(qualified_name))
+HTMLObjectElement::HTMLObjectElement(DOM::RustMadePrefix prefix)
+    : NavigableContainer(prefix)
 {
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element:potentially-delays-the-load-event
     set_potentially_delays_the_load_event(true);
@@ -73,12 +73,18 @@ void HTMLObjectElement::initialize_element()
     // - the element's node document changes whether it is fully active,
     // ...the user agent must queue an element task on the DOM manipulation task source given the object element to run
     // the following steps to (re)determine what the object element represents.
-    m_document_observer->set_document_became_active([this]() {
-        queue_element_task_to_run_object_representation_steps();
-    });
-    m_document_observer->set_document_became_inactive([this]() {
-        queue_element_task_to_run_object_representation_steps();
-    });
+    m_document_observer->set_document_became_active(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+        self.queue_element_task_to_run_object_representation_steps();
+    }));
+    m_document_observer->set_document_became_inactive(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+        self.queue_element_task_to_run_object_representation_steps();
+    }));
+}
+
+void HTMLObjectElement::finalize()
+{
+    Base::finalize();
+    unregister_with_decoded_image_data_if_needed();
 }
 
 void HTMLObjectElement::visit_edges(Cell::Visitor& visitor)
@@ -86,6 +92,7 @@ void HTMLObjectElement::visit_edges(Cell::Visitor& visitor)
     Base::visit_edges(visitor);
     visitor.visit(m_resource_request);
     visitor.visit(m_document_observer);
+    visitor.visit(m_document_of_queued_object_representation_task);
 }
 
 void HTMLObjectElement::adopted_from(DOM::Document& old_document)
@@ -98,8 +105,12 @@ void HTMLObjectElement::adopted_from(DOM::Document& old_document)
         delayer = DOM::DocumentLoadEventDelayer { document() };
 }
 
-void HTMLObjectElement::form_associated_element_attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const&, Optional<Utf16String> const&, Optional<Utf16FlyString> const&)
+void HTMLObjectElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_)
 {
+    Base::attribute_changed(name, old_value, value, namespace_);
+    if (namespace_.has_value())
+        return;
+
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element
     // Whenever one of the following conditions occur:
     if (
@@ -115,114 +126,24 @@ void HTMLObjectElement::form_associated_element_attribute_changed(Utf16FlyString
     }
 }
 
-void HTMLObjectElement::form_associated_element_was_removed(DOM::Node*)
+void HTMLObjectElement::removed_from(IsSubtreeRoot is_subtree_root, DOM::Node* old_ancestor, DOM::Node& old_root)
 {
+    Base::removed_from(is_subtree_root, old_ancestor, old_root);
     destroy_the_child_navigable();
 }
 
-bool HTMLObjectElement::is_presentational_hint(Utf16FlyString const& name) const
-{
-    if (Base::is_presentational_hint(name))
-        return true;
-
-    return first_is_one_of(name,
-        HTML::AttributeNames::align,
-        HTML::AttributeNames::border,
-        HTML::AttributeNames::height,
-        HTML::AttributeNames::hspace,
-        HTML::AttributeNames::vspace,
-        HTML::AttributeNames::width);
-}
-
-void HTMLObjectElement::apply_presentational_hints(Vector<CSS::StyleProperty>& properties) const
-{
-    Base::apply_presentational_hints(properties);
-    for_each_attribute([&](Utf16FlyString const& name, Utf16View value) {
-        if (name == HTML::AttributeNames::align) {
-            // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images
-            // When an embed, iframe, img, or object element, or an input element whose type attribute is in the Image Button state,
-            // has an align attribute whose value is an ASCII case-insensitive match for the string "center" or the string "middle",
-            // the user agent is expected to act as if the element's 'vertical-align' property was set to a value that aligns the
-            // vertical middle of the element with the parent element's baseline.
-            // FIXME: This should use legacy baseline-middle alignment instead of CSS vertical-align: middle,
-            //        as Firefox and Chrome do with engine-specific legacy values.
-            if (value.equals_ignoring_ascii_case(u"center"sv) || value.equals_ignoring_ascii_case(u"middle"sv))
-                properties.append({ .property_id = CSS::PropertyID::VerticalAlign, .value = CSS::KeywordStyleValue::create(CSS::Keyword::Middle) });
-        } else if (name == HTML::AttributeNames::border) {
-            if (auto parsed_value = parse_non_negative_integer(value); parsed_value.has_value()) {
-                auto width_style_value = CSS::LengthStyleValue::create(CSS::Length::make_px(*parsed_value));
-                properties.append({ .property_id = CSS::PropertyID::BorderTopWidth, .value = width_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderRightWidth, .value = width_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderBottomWidth, .value = width_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderLeftWidth, .value = width_style_value });
-
-                auto border_style_value = CSS::KeywordStyleValue::create(CSS::Keyword::Solid);
-                properties.append({ .property_id = CSS::PropertyID::BorderTopStyle, .value = border_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderRightStyle, .value = border_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderBottomStyle, .value = border_style_value });
-                properties.append({ .property_id = CSS::PropertyID::BorderLeftStyle, .value = border_style_value });
-            }
-        }
-        // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images:maps-to-the-dimension-property-3
-        else if (name == HTML::AttributeNames::height) {
-            if (auto parsed_value = parse_dimension_value(value)) {
-                properties.append({ .property_id = CSS::PropertyID::Height, .value = *parsed_value });
-            }
-        }
-        // https://html.spec.whatwg.org/multipage/rendering.html#attributes-for-embedded-content-and-images:maps-to-the-dimension-property
-        else if (name == HTML::AttributeNames::hspace) {
-            if (auto parsed_value = parse_dimension_value(value)) {
-                properties.append({ .property_id = CSS::PropertyID::MarginLeft, .value = *parsed_value });
-                properties.append({ .property_id = CSS::PropertyID::MarginRight, .value = *parsed_value });
-            }
-        } else if (name == HTML::AttributeNames::vspace) {
-            if (auto parsed_value = parse_dimension_value(value)) {
-                properties.append({ .property_id = CSS::PropertyID::MarginTop, .value = *parsed_value });
-                properties.append({ .property_id = CSS::PropertyID::MarginBottom, .value = *parsed_value });
-            }
-        } else if (name == HTML::AttributeNames::width) {
-            if (auto parsed_value = parse_dimension_value(value)) {
-                properties.append({ .property_id = CSS::PropertyID::Width, .value = *parsed_value });
-            }
-        }
-    });
-}
-
-// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-object-data
-Utf16String HTMLObjectElement::data() const
-{
-    auto data = get_attribute(HTML::AttributeNames::data);
-    if (!data.has_value())
-        return {};
-
-    auto maybe_url = document().encoding_parse_url(*data);
-    if (!maybe_url.has_value())
-        return {};
-
-    return utf16_string_from_url_ascii(maybe_url->to_string());
-}
-
-void HTMLObjectElement::set_data(Utf16View data)
-{
-    set_attribute_value(HTML::AttributeNames::data, data);
-}
-
-RefPtr<Layout::Node> HTMLObjectElement::create_layout_node(NonnullRefPtr<CSS::ComputedValues const> style)
+CSS::ElementBoxKind HTMLObjectElement::box_kind() const
 {
     switch (m_representation) {
     case Representation::Children:
-        return NavigableContainer::create_layout_node(style);
+        return NavigableContainer::box_kind();
     case Representation::ContentNavigable:
-        return make_ref_counted<Layout::NavigableContainerViewport>(document(), *this, style);
+        return CSS::ElementBoxKind::NavigableContainerViewport;
     case Representation::Image:
-        if (image_data())
-            return make_ref_counted<Layout::ImageBox>(document(), *this, style, *this);
-        break;
+        return image_data() ? CSS::ElementBoxKind::Image : CSS::ElementBoxKind::NoBox;
     default:
-        break;
+        return CSS::ElementBoxKind::NoBox;
     }
-
-    return nullptr;
 }
 
 bool HTMLObjectElement::has_ancestor_media_element_or_object_element_not_showing_fallback_content() const
@@ -248,13 +169,26 @@ void HTMLObjectElement::queue_element_task_to_run_object_representation_steps()
     if (!document().is_fully_active())
         return;
 
+    // OPTIMIZATION: A queued task that has not started yet reads the element's state when it runs, so another task
+    //               would only repeat its work. It would also fetch the resource a second time.
+    // NB: A task queued before the element moved to another document stays with that document, which may never run
+    //     it, so the element's new document queues a task of its own.
+    if (m_document_of_queued_object_representation_task.ptr() == &document())
+        return;
+    m_document_of_queued_object_representation_task = document();
+    auto task_number = ++m_object_representation_task_count;
+
     // This task being queued or actively running must delay the load event of the element's node document.
     m_document_load_event_delayer_for_object_representation_task.empend(document());
+    auto release_load_event_delay = GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+        self.m_document_load_event_delayer_for_object_representation_task.take_last();
+    });
 
-    queue_an_element_task(HTML::Task::Source::DOMManipulation, [this]() {
-        ScopeGuard guard { [&]() { m_document_load_event_delayer_for_object_representation_task.take_last(); } };
+    auto steps = GC::create_function(GC::Heap::the(), GC::captures(*this, release_load_event_delay, task_number), [](auto& self, auto& release_load_event_delay, auto task_number) {
+        ScopeGuard guard { [&] { release_load_event_delay->function()(); } };
+        if (self.m_object_representation_task_count == task_number)
+            self.m_document_of_queued_object_representation_task = nullptr;
 
-        auto& realm = HTML::relevant_realm(*this);
         // FIXME: 1. If the user has indicated a preference that this object element's fallback content be shown instead of the
         //           element's usual behavior, then jump to the step below labeled fallback.
 
@@ -265,27 +199,27 @@ void HTMLObjectElement::queue_element_task_to_run_object_representation_steps()
         //    fallback.
         // FIXME: Handle the element being in the stack of open elements.
         // FIXME: Handle the element not being rendered.
-        if (!document().browsing_context() || !document().is_fully_active()) {
-            run_object_representation_fallback_steps();
+        if (!self.document().browsing_context() || !self.document().is_fully_active()) {
+            self.run_object_representation_fallback_steps();
             return;
         }
-        if (has_ancestor_media_element_or_object_element_not_showing_fallback_content()) {
-            run_object_representation_fallback_steps();
+        if (self.has_ancestor_media_element_or_object_element_not_showing_fallback_content()) {
+            self.run_object_representation_fallback_steps();
             return;
         }
 
         // 3. If the data attribute is present and its value is not the empty string, then:
-        if (auto data = get_attribute(HTML::AttributeNames::data); data.has_value() && !data->is_empty()) {
+        if (auto data = self.get_attribute(HTML::AttributeNames::data); data.has_value() && !data->is_empty()) {
             // 1. If the type attribute is present and its value is not a type that the user agent supports, then the user
             //    agent may jump to the step below labeled fallback without fetching the content to examine its real type.
 
             // 2. Let url be the result of encoding-parsing a URL given the data attribute's value, relative to the element's node document.
-            auto url = document().encoding_parse_url(*data);
+            auto url = self.document().encoding_parse_url(*data);
 
             // 3. If url is failure, then fire an event named error at the element and jump to the step below labeled fallback.
             if (!url.has_value()) {
-                dispatch_event(create_event_for_element(*this, HTML::EventNames::error));
-                run_object_representation_fallback_steps();
+                self.dispatch_event(create_event_for_element(self, HTML::EventNames::error));
+                self.run_object_representation_fallback_steps();
                 return;
             }
 
@@ -294,45 +228,69 @@ void HTMLObjectElement::queue_element_task_to_run_object_representation_steps()
             //    "object", and whose use-URL-credentials flag is set.
             auto request = Fetch::Infrastructure::Request::create();
             request->set_url(url.release_value());
-            request->set_client(&document().relevant_settings_object());
+            request->set_client(self.document().relevant_settings_object().address());
             request->set_destination(Fetch::Infrastructure::Request::Destination::Object);
             request->set_credentials_mode(Fetch::Infrastructure::Request::CredentialsMode::Include);
             request->set_mode(Fetch::Infrastructure::Request::Mode::Navigate);
             request->set_initiator_type(Fetch::Infrastructure::Request::InitiatorType::Object);
             request->set_use_url_credentials(true);
 
-            Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input {};
-            fetch_algorithms_input.process_response = [this](GC::Ref<Fetch::Infrastructure::Response> response) {
-                auto& realm = HTML::relevant_realm(*this);
-                auto& global = document().relevant_settings_object().realm().global_object();
+            Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::DeliverStreamToConsumerAgent };
+            // NB: Each fetch releases its load event delay once, when its response is handled or when it's stopped,
+            //     whichever comes first. Anything that arrives for it after that is ignored.
+            auto fetch_id = ++self.m_last_resource_fetch_id;
+            self.m_pending_resource_fetches.set(fetch_id);
 
-                if (response->is_network_error() || !Fetch::Infrastructure::is_ok_status(response->status())) {
-                    resource_did_fail();
+            fetch_algorithms_input.process_response = GC::create_function(GC::Heap::the(), GC::captures(self, fetch_id), [](auto& self, auto fetch_id, GC::Ref<Fetch::Infrastructure::ResponseView> response) {
+                if (response->is_network_error()) {
+                    self.resource_did_fail(fetch_id);
                     return;
                 }
 
-                if (response->type() == Fetch::Infrastructure::Response::Type::Opaque || response->type() == Fetch::Infrastructure::Response::Type::OpaqueRedirect) {
-                    auto& filtered_response = static_cast<Fetch::Infrastructure::FilteredResponse&>(*response);
-                    response = filtered_response.internal_response();
+                if (!Fetch::Infrastructure::is_ok_status(response->status())) {
+                    // NB: Fetch only reports the response's timing once its body has been fully read, so read it without
+                    //     holding back the failure.
+                    if (auto body = response->body()) {
+                        auto ignore_chunk = GC::create_function(GC::Heap::the(), [](ByteBuffer) { });
+                        auto ignore_end_of_body = GC::create_function(GC::Heap::the(), [] { });
+                        auto ignore_body_error = GC::create_function(GC::Heap::the(), [](Streams::StreamError) { });
+                        (void)body->incrementally_read(HTML::relevant_settings_object(self), ignore_chunk, ignore_end_of_body, ignore_body_error, GC::Ref { self.document().relevant_settings_object() });
+                    }
+                    self.resource_did_fail(fetch_id);
+                    return;
                 }
 
-                auto on_data_read = GC::create_function(GC::Heap::the(), [this, response](ByteBuffer data) {
-                    resource_did_load(response, data);
+                if (response->type() == Fetch::Infrastructure::Response::Type::Opaque || response->type() == Fetch::Infrastructure::Response::Type::OpaqueRedirect)
+                    response = response->unsafe_response();
+
+                auto on_data_read = GC::create_function(GC::Heap::the(), GC::captures(self, response, fetch_id), [](auto& self, auto& response, auto fetch_id, ByteBuffer data) {
+                    self.resource_did_load(fetch_id, response, data);
                 });
-                auto on_error = GC::create_function(GC::Heap::the(), [this](JS::Value) {
-                    resource_did_fail();
+                auto on_error = GC::create_function(GC::Heap::the(), GC::captures(self, fetch_id), [](auto& self, auto fetch_id, Streams::StreamError) {
+                    self.resource_did_fail(fetch_id);
                 });
 
-                VERIFY(response->body());
-                response->body()->fully_read(realm, on_data_read, on_error, GC::Ref { global });
-            };
+                // NB: A response without a body, such as a 204, has nothing to read: Its data is empty.
+                if (!response->body()) {
+                    self.resource_did_load(fetch_id, response, {});
+                    return;
+                }
+                response->body()->fully_read(HTML::relevant_settings_object(self), on_data_read, on_error, GC::Ref { self.document().relevant_settings_object() });
+            });
 
             // 5. Fetch request.
-            (void)Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+            auto fetch_controller = Fetch::Fetching::fetch(HTML::relevant_settings_object(self), request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 
             //    Fetching the resource must delay the load event of the element's node document until the task that is
             //    queued by the networking task source once the resource has been fetched (defined next) has been run.
-            m_document_load_event_delayer_for_resource_load.empend(document());
+            self.m_document_load_event_delayer_for_resource_load.empend(self.document());
+
+            // AD-HOC: A stopped fetch, such as one of a document that was stopped, never processes its response. Stop
+            //         delaying the load event on it then, as if the user agent had given up on loading it.
+            fetch_controller->set_stop_steps(GC::create_function(GC::Heap::the(), GC::captures(GC::Weak { self }, fetch_id), [](auto& weak_self, auto fetch_id) {
+                if (auto object = weak_self.ptr(); object && object->m_pending_resource_fetches.remove(fetch_id))
+                    object->m_document_load_event_delayer_for_resource_load.take_last();
+            }));
 
             // 6. If the resource is not yet available (e.g. because the resource was not available in the cache, so that
             //    loading the resource required making a request over the network), then jump to the step below labeled
@@ -343,13 +301,25 @@ void HTMLObjectElement::queue_element_task_to_run_object_representation_steps()
             // NOTE: The request is always asynchronous, even if it is cached or succeeded/failed immediately. Allow the
             //       response callback to invoke the fallback steps. This prevents the fallback layout from flashing very
             //       briefly between here and the resource loading.
+            return;
         }
+
+        self.run_object_representation_fallback_steps();
     });
+
+    auto discard_steps = GC::create_function(GC::Heap::the(), GC::captures(*this, release_load_event_delay, task_number), [](auto& self, auto& release_load_event_delay, auto task_number) {
+        if (self.m_object_representation_task_count == task_number)
+            self.m_document_of_queued_object_representation_task = nullptr;
+        release_load_event_delay->function()();
+    });
+    queue_an_element_task(HTML::Task::Source::DOMManipulation, move(steps), discard_steps);
 }
 
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element:concept-event-fire-2
-void HTMLObjectElement::resource_did_fail()
+void HTMLObjectElement::resource_did_fail(u64 fetch_id)
 {
+    if (!m_pending_resource_fetches.remove(fetch_id))
+        return;
     ScopeGuard guard { [&]() { m_document_load_event_delayer_for_resource_load.take_last(); } };
 
     // 3.7. If the load failed (e.g. there was an HTTP 404 error, there was a DNS error), fire an event named error at
@@ -359,8 +329,10 @@ void HTMLObjectElement::resource_did_fail()
 }
 
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#object-type-detection
-void HTMLObjectElement::resource_did_load(Fetch::Infrastructure::Response const& response, ReadonlyBytes data)
+void HTMLObjectElement::resource_did_load(u64 fetch_id, Fetch::Infrastructure::ResponseView const& response, ReadonlyBytes data)
 {
+    if (!m_pending_resource_fetches.remove(fetch_id))
+        return;
     ScopeGuard guard { [&]() { m_document_load_event_delayer_for_resource_load.take_last(); } };
 
     // 3.8. Determine the resource type, as follows:
@@ -443,14 +415,34 @@ void HTMLObjectElement::resource_did_load(Fetch::Infrastructure::Response const&
 }
 
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element:plugin-11
-void HTMLObjectElement::run_object_representation_handler_steps(Fetch::Infrastructure::Response const& response, MimeSniff::MimeType const& resource_type, ReadonlyBytes data)
+void HTMLObjectElement::run_object_representation_handler_steps(Fetch::Infrastructure::ResponseView const& response, MimeSniff::MimeType const& resource_type, ReadonlyBytes data)
 {
     // 3.9. Handler: Handle the content as given by the first of the following cases that matches:
 
     // -> If the resource type is an XML MIME type, or if the resource type does not start with "image/"
     if (can_load_document_with_type(resource_type) && (resource_type.is_xml() || !resource_type.is_image())) {
+        // AD-HOC: The spec does not stop an object from embedding the document that contains it, so the nesting never
+        //         ends and the load event never fires. Matching other engines, allow one level of self-reference and
+        //         show the fallback content at the second.
+        if (response.url().has_value() && !url_matches_about_blank(*response.url())) {
+            size_t navigables_with_same_url = 0;
+            for (auto const& navigable : document().inclusive_ancestor_navigables()) {
+                if (auto url = navigable->active_document_url(); url.has_value() && url->equals(*response.url(), URL::ExcludeFragment::Yes))
+                    ++navigables_with_same_url;
+            }
+            if (navigables_with_same_url >= 2) {
+                run_object_representation_fallback_steps();
+                return;
+            }
+        }
+
         // If the object element's content navigable is null, then create a new child navigable for the element.
-        if (!m_content_navigable && in_a_document_tree()) {
+        // AD-HOC: The spec only gets here for an element "in a document", a legacy term that its use here hasn't been
+        //         updated for shadow trees:
+        //         https://dom.spec.whatwg.org/#in-a-document
+        //         So an object in a shadow tree gets its navigable once it's connected, the same as one in the document
+        //         tree.
+        if (!m_content_navigable && is_connected()) {
             create_new_child_navigable();
         }
 
@@ -463,7 +455,7 @@ void HTMLObjectElement::run_object_representation_handler_steps(Fetch::Infrastru
         // If response's URL does not match about:blank, then navigate the element's content navigable to response's URL
         // using the element's node document, with historyHandling set to "replace".
         if (response.url().has_value() && !url_matches_about_blank(*response.url())) {
-            MUST(as<HTML::LocalNavigable>(*m_content_navigable).navigate({
+            MUST(m_content_navigable->navigate({
                 .url = *response.url(),
                 .source_document = document(),
                 .history_handling = NavigationHistoryBehavior::Replace,
@@ -484,7 +476,10 @@ void HTMLObjectElement::run_object_representation_handler_steps(Fetch::Infrastru
         // The object element represents the specified image.
         // If the image cannot be rendered, e.g. because it is malformed or in an unsupported format, jump to the step
         // below labeled fallback.
+        // AD-HOC: The spec only jumps to fallback here. But an empty image is a resource that failed to load, so fire
+        //         error first, as for any other.
         if (data.is_empty()) {
+            dispatch_event(create_event_for_element(*this, HTML::EventNames::error));
             run_object_representation_fallback_steps();
             return;
         }
@@ -508,9 +503,9 @@ void HTMLObjectElement::run_object_representation_completed_steps(Representation
     //       queue an element task on the DOM manipulation task source given the object element to fire an event named
     //       load at the element.
     if (representation != Representation::ContentNavigable) {
-        queue_an_element_task(HTML::Task::Source::DOMManipulation, [&]() {
-            dispatch_event(create_event_for_element(*this, HTML::EventNames::load));
-        });
+        queue_an_element_task(HTML::Task::Source::DOMManipulation, GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+            self.dispatch_event(create_event_for_element(self, HTML::EventNames::load));
+        }));
     }
 
     update_layout_and_child_objects(representation);
@@ -531,7 +526,7 @@ void HTMLObjectElement::run_object_representation_fallback_steps()
 void HTMLObjectElement::load_image()
 {
     // FIXME: This currently reloads the image instead of reusing the resource we've already downloaded.
-    auto data = get_attribute_value_view(HTML::AttributeNames::data).value_or({});
+    auto data = attribute(HTML::AttributeNames::data).value_or({});
     auto url = document().encoding_parse_url(data);
 
     if (!url.has_value()) {
@@ -541,20 +536,29 @@ void HTMLObjectElement::load_image()
 
     m_document_load_event_delayer_for_resource_load.empend(document());
 
-    m_resource_request = HTML::SharedResourceRequest::get_or_create(document(), *url);
+    unregister_with_decoded_image_data_if_needed();
+    m_resource_request = HTML::SharedResourceRequest::get_or_create(document(), *url, HTML::CORSSettingAttribute::NoCORS);
+    // An image representation has a box only once the new request has image data.
+    CSS::record_element_box_kind(*this);
+    CSS::record_element_replaced_content_input(*this);
     m_resource_request->add_callbacks(
-        [this] {
-            run_object_representation_completed_steps(Representation::Image);
-            m_document_load_event_delayer_for_resource_load.take_last();
-        },
-        [this] {
-            run_object_representation_fallback_steps();
-            m_document_load_event_delayer_for_resource_load.take_last();
-        });
+        GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+            self.register_with_decoded_image_data_if_needed();
+            CSS::record_element_replaced_content_input(self);
+            self.run_object_representation_completed_steps(Representation::Image);
+            self.m_document_load_event_delayer_for_resource_load.take_last();
+        }),
+        GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+            self.run_object_representation_fallback_steps();
+            self.m_document_load_event_delayer_for_resource_load.take_last();
+        }),
+        GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+            self.m_document_load_event_delayer_for_resource_load.take_last();
+        }));
 
     if (m_resource_request->needs_fetching()) {
         auto request = HTML::create_potential_CORS_request(*url, Fetch::Infrastructure::Request::Destination::Image, HTML::CORSSettingAttribute::NoCORS);
-        request->set_client(&document().relevant_settings_object());
+        request->set_client(document().relevant_settings_object().address());
         m_resource_request->fetch_resource(request);
     }
 }
@@ -566,13 +570,22 @@ void HTMLObjectElement::update_layout_and_child_objects(Representation represent
             object.queue_element_task_to_run_object_representation_steps();
             return IterationDecision::Continue;
         });
+        if (m_representation != Representation::Children) {
+            for_each_in_subtree_of_type<HTMLEmbedElement>([](auto& embed) {
+                embed.ancestor_object_started_showing_fallback_content();
+                return TraversalDecision::Continue;
+            });
+        }
     }
 
     m_representation = representation;
-    CSS::Invalidation::invalidate_style_after_object_representation_change(*this);
+    // The representation decides which box the element asks for, and what that box is sized from.
+    CSS::record_element_box_kind(*this);
+    CSS::record_element_replaced_content_input(*this);
 
-    if (auto parent_element = this->parent_element())
-        parent_element->set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::HTMLObjectElementUpdateLayoutAndChildObjects);
+    // NB: The parent is a shadow root for an object at the top of a shadow tree, so it's not always an element.
+    if (auto parent = this->parent())
+        parent->set_needs_layout_tree_update(true, DOM::SetNeedsLayoutTreeUpdateReason::HTMLObjectElementUpdateLayoutAndChildObjects);
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex
@@ -580,6 +593,19 @@ i32 HTMLObjectElement::default_tab_index_value() const
 {
     // See the base function for the spec comments.
     return 0;
+}
+
+void HTMLObjectElement::set_natural_size_of_content_document(CSS::SizeWithAspectRatio const& natural_size)
+{
+    m_natural_size_of_content_document = natural_size;
+    CSS::record_element_replaced_content_input(*this);
+    set_needs_layout_update(DOM::SetNeedsLayoutReason::EmbeddedDocumentResized);
+}
+
+// NB: An object whose box is not an image box shows its document or its fallback content instead of its image.
+bool HTMLObjectElement::decoded_image_data_may_be_rendered() const
+{
+    return has_layout_box() && box_kind() == CSS::ElementBoxKind::Image;
 }
 
 GC::Ptr<DecodedImageData> HTMLObjectElement::image_data() const

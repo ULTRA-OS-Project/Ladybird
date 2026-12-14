@@ -1,5 +1,10 @@
+-webkit-font-smoothing: auto
 -webkit-text-fill-color: rgb(0, 0, 0)
+-webkit-text-security: none
+-webkit-text-stroke-color: rgb(0, 0, 0)
+-webkit-text-stroke-width: 0px
 accent-color: auto
+block-ellipsis: no-ellipsis
 border-collapse: separate
 border-spacing: 0px
 caption-side: top
@@ -21,8 +26,14 @@ font-feature-settings: normal
 font-kerning: auto
 font-language-override: normal
 font-optical-sizing: auto
+font-palette: normal
 font-size: 16px
+font-size-adjust: none
 font-style: normal
+font-synthesis-position: auto
+font-synthesis-small-caps: auto
+font-synthesis-style: auto
+font-synthesis-weight: auto
 font-variant-alternates: normal
 font-variant-caps: normal
 font-variant-east-asian: normal
@@ -33,8 +44,13 @@ font-variant-position: normal
 font-variation-settings: normal
 font-weight: 400
 font-width: 100%
+forced-color-adjust: auto
+hyphenate-character: auto
+hyphens: manual
 image-rendering: auto
+interpolate-size: numeric-only
 letter-spacing: normal
+line-break: auto
 line-height: normal
 list-style-image: none
 list-style-position: outside
@@ -59,11 +75,14 @@ stroke-opacity: 1
 stroke-width: 1px
 tab-size: 8
 text-align: start
+text-align-last: auto
 text-anchor: start
-text-decoration-line: none
+text-box-edge: auto
 text-decoration-skip-ink: auto
+text-emphasis-position: over
 text-indent: 0px
 text-justify: auto
+text-orientation: mixed
 text-rendering: auto
 text-shadow: none
 text-transform: none
@@ -77,9 +96,15 @@ widows: 2
 word-break: normal
 word-spacing: 0px
 writing-mode: horizontal-tb
+-webkit-box-align: stretch
+-webkit-box-flex: 0
+-webkit-box-ordinal-group: 1
+-webkit-box-orient: horizontal
+-webkit-box-pack: start
 align-content: normal
 align-items: normal
 align-self: auto
+alignment-baseline: baseline
 anchor-name: none
 anchor-scope: none
 animation-composition: replace
@@ -90,6 +115,8 @@ animation-fill-mode: none
 animation-iteration-count: 1
 animation-name: none
 animation-play-state: running
+animation-range-end: normal
+animation-range-start: normal
 animation-timeline: auto
 animation-timing-function: ease
 appearance: none
@@ -106,7 +133,9 @@ background-position-x: 0%
 background-position-y: 0%
 background-repeat: repeat
 background-size: auto
-block-size: 1404px
+baseline-shift: 0px
+baseline-source: auto
+block-size: 100px
 border-block-end-color: rgb(0, 0, 0)
 border-block-end-style: none
 border-block-end-width: 0px
@@ -137,6 +166,7 @@ border-left-width: 0px
 border-right-color: rgb(0, 0, 0)
 border-right-style: none
 border-right-width: 0px
+border-shape: none
 border-start-end-radius: 0px
 border-start-start-radius: 0px
 border-top-color: rgb(0, 0, 0)
@@ -145,29 +175,48 @@ border-top-right-radius: 0px
 border-top-style: none
 border-top-width: 0px
 bottom: auto
+box-decoration-break: slice
 box-shadow: none
 box-sizing: content-box
+break-after: auto
+break-before: auto
+break-inside: auto
 clear: none
 clip: auto
 clip-path: none
 column-count: auto
+column-fill: balance
 column-gap: normal
 column-height: auto
+column-rule-break: normal
+column-rule-color: rgb(0, 0, 0)
+column-rule-inset-cap-end: 0px
+column-rule-inset-cap-start: 0px
+column-rule-inset-junction-end: 0px
+column-rule-inset-junction-start: 0px
+column-rule-style: none
+column-rule-visibility-items: normal
+column-rule-width: 3px
 column-span: none
 column-width: auto
 contain: none
+contain-intrinsic-block-size: none
+contain-intrinsic-height: none
+contain-intrinsic-inline-size: none
+contain-intrinsic-width: none
 container-name: none
 container-type: normal
 content: normal
 content-visibility: visible
-corner-bottom-left-shape: round
-corner-bottom-right-shape: round
-corner-end-end-shape: round
-corner-end-start-shape: round
-corner-start-end-shape: round
-corner-start-start-shape: round
-corner-top-left-shape: round
-corner-top-right-shape: round
+continue: auto
+corner-bottom-left-shape: superellipse(1)
+corner-bottom-right-shape: superellipse(1)
+corner-end-end-shape: superellipse(1)
+corner-end-start-shape: superellipse(1)
+corner-start-end-shape: superellipse(1)
+corner-start-start-shape: superellipse(1)
+corner-top-left-shape: superellipse(1)
+corner-top-right-shape: superellipse(1)
 counter-increment: none
 counter-reset: none
 counter-set: none
@@ -175,7 +224,9 @@ cx: 0px
 cy: 0px
 d: none
 display: block
+field-sizing: fixed
 filter: none
+fit-tolerance: normal
 flex-basis: auto
 flex-direction: row
 flex-grow: 0
@@ -194,8 +245,8 @@ grid-row-start: auto
 grid-template-areas: none
 grid-template-columns: none
 grid-template-rows: none
-height: 2548px
-inline-size: 784px
+height: 100px
+inline-size: 600px
 inset-block-end: auto
 inset-block-start: auto
 inset-inline-end: auto
@@ -213,6 +264,12 @@ margin-inline-start: 8px
 margin-left: 8px
 margin-right: 8px
 margin-top: 8px
+mask-border-mode: alpha
+mask-border-outset: 0
+mask-border-repeat: stretch
+mask-border-slice: 0
+mask-border-source: none
+mask-border-width: auto
 mask-clip: border-box
 mask-composite: add
 mask-image: none
@@ -225,6 +282,7 @@ mask-type: luminance
 max-block-size: none
 max-height: none
 max-inline-size: none
+max-lines: none
 max-width: none
 min-block-size: auto
 min-height: auto
@@ -233,6 +291,11 @@ min-width: auto
 mix-blend-mode: normal
 object-fit: fill
 object-position: 50% 50%
+offset-anchor: auto
+offset-distance: 0px
+offset-path: none
+offset-position: normal
+offset-rotate: auto
 opacity: 1
 order: 0
 outline-color: rgb(0, 0, 0)
@@ -251,6 +314,10 @@ overflow-clip-margin-top: 0px
 overflow-inline: visible
 overflow-x: visible
 overflow-y: visible
+overscroll-behavior-block: auto
+overscroll-behavior-inline: auto
+overscroll-behavior-x: auto
+overscroll-behavior-y: auto
 padding-block-end: 0px
 padding-block-start: 0px
 padding-bottom: 0px
@@ -260,7 +327,7 @@ padding-left: 0px
 padding-right: 0px
 padding-top: 0px
 perspective: none
-perspective-origin: 50% 50%
+perspective-origin: 300px 50px
 position: static
 position-anchor: normal
 position-area: none
@@ -272,6 +339,16 @@ resize: none
 right: auto
 rotate: none
 row-gap: normal
+row-rule-break: normal
+row-rule-color: rgb(0, 0, 0)
+row-rule-inset-cap-end: 0px
+row-rule-inset-cap-start: 0px
+row-rule-inset-junction-end: 0px
+row-rule-inset-junction-start: 0px
+row-rule-style: none
+row-rule-visibility-items: normal
+row-rule-width: 3px
+rule-overlap: row-over-column
 rx: auto
 ry: auto
 scale: none
@@ -292,6 +369,9 @@ scroll-padding-inline-start: auto
 scroll-padding-left: auto
 scroll-padding-right: auto
 scroll-padding-top: auto
+scroll-snap-align: none
+scroll-snap-stop: normal
+scroll-snap-type: none
 scroll-timeline-axis: block
 scroll-timeline-name: none
 scrollbar-gutter: auto
@@ -302,7 +382,9 @@ shape-outside: none
 stop-color: rgb(0, 0, 0)
 stop-opacity: 1
 table-layout: auto
+text-box-trim: none
 text-decoration-color: rgb(0, 0, 0)
+text-decoration-line: none
 text-decoration-style: solid
 text-decoration-thickness: auto
 text-overflow: clip
@@ -311,7 +393,7 @@ top: auto
 touch-action: auto
 transform: none
 transform-box: view-box
-transform-origin: 50% 50% 0px
+transform-origin: 300px 50px
 transform-style: flat
 transition-behavior: normal
 transition-delay: 0s
@@ -326,10 +408,12 @@ vertical-align: baseline
 view-timeline-axis: block
 view-timeline-inset: auto
 view-timeline-name: none
+view-transition-class: none
 view-transition-name: none
 white-space-trim: none
-width: 784px
+width: 600px
 will-change: auto
 x: 0px
 y: 0px
 z-index: auto
+zoom: 1

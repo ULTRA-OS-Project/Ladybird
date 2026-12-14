@@ -1,14 +1,14 @@
 // https://html.spec.whatwg.org/multipage/semantics.html#htmlstyleelement
-[Exposed=Window]
+[Exposed=Window, RustBindings]
 interface HTMLStyleElement : HTMLElement {
     [HTMLConstructor] constructor();
 
-    attribute boolean disabled;
-    [CEReactions, Reflect] attribute Utf16DOMString media;
-    [FIXME, SameObject, PutForwards=value] readonly attribute DOMTokenList blocking;
+    [ImplementedIn=Rust] attribute boolean disabled;
+    [CEReactions, Reflect] attribute DOMString media;
+    [SameObject, PutForwards=value, ImplementedIn=Rust] readonly attribute DOMTokenList blocking;
 
     // Obsolete
-    [Reflect] attribute Utf16DOMString type;
+    [Reflect] attribute DOMString type;
 };
 
 HTMLStyleElement includes LinkStyle;

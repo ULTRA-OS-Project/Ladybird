@@ -1,0 +1,39 @@
+[
+    {
+        "sites": [
+            "https://cnn.com",
+            "https://di.se",
+            "https://dn.se",
+            "https://expressen.se"
+        ],
+        "user_agent": [
+            "hide_Ladybird"
+        ]
+    },
+    {
+        "sites": [
+            "https://twitch.tv"
+        ],
+        "user_agent": [
+            "hide_Ladybird",
+            "hide_Chromium"
+        ]
+    },
+    {
+        "origins": [
+            "https://meet.google.com"
+        ],
+        "max_chromium_major_version": 121,
+        "hide_selectors": [
+            "[role=banner]:has(a[href=\"https://support.google.com/a/answer/33864\"])"
+        ]
+    },
+    {
+        "sites": [
+            "https://kde.org"
+        ],
+        "user_agent": [
+            "hide_Chromium"
+        ]
+    }
+]

@@ -1,14 +1,14 @@
 AccumulatedVisualContext Tree:
-  [0] transform=[1,0,0,1,0,0] origin=(0,0) (ViewportPaintable(Viewport<#document>))
-    [1] scroll (PaintableWithLines(BlockContainer<PRE>#out))
+  spatial:
+    [s0] transform=[1,0,0,1,0,0] origin=(0,0) (Viewport<#document>)
+      [s1] scroll (Viewport<#document>)
+  effects:
+    [e0 in s0] effects=[]
+
+Layers (for a window server that shows tiles and filters what is below layers):
+  [L0] base space=viewport
+  [L1] canvas #0 space=viewport region=[5,5 38x38] can be shown by the window server: clip=[0,0 800x600]
 
 DisplayList:
-SaveLayer@0
-  CompositorWheelHitTestTarget@0 target_scroll_node_index=0 rect=[0,0 800x600]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=0 rect=[0,0 800x53]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=0 rect=[8,8 784x32]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=0 rect=[8,8 784x32]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=0 rect=[8,8 32x32]
-  DrawCanvas@1 dst_rect=[8,8 32x32] content_generation=0
-Restore@0
+L1 DrawCanvas@s1/e0 dst_rect=[8,8 32x32] canvas_id=canvas1 scaling_mode=Bilinear owner=CanvasBox<CANVAS>#canvas phase=foreground
 

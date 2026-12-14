@@ -11,15 +11,19 @@
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibGfx/Forward.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/CSS/Filter.h>
-#include <LibWeb/CSS/PreferredColorScheme.h>
-#include <LibWeb/CSS/StyleValues/TransformationStyleValue.h>
+#include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 #include <LibWeb/DOM/PseudoElement.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/PixelUnits.h>
+#include <LibWebCommon/CSS/PreferredColorScheme.h>
+#include <LibWebCommon/PixelUnits.h>
 
 namespace Web::ViewTransition {
+
+// A translate() <transform-function> style value built as a bare Rust handle: captured transforms
+// are only stored and (eventually) serialized into the dynamic view transition style sheet, so no
+// C++ wrapper facade is needed.
+CSS::RustStyleValueHandle make_translation_transform(CSSPixels x, CSSPixels y);
 
 // https://drafts.csswg.org/css-view-transitions-1/#named-view-transition-pseudo
 class NamedViewTransitionPseudoElement
@@ -28,8 +32,6 @@ class NamedViewTransitionPseudoElement
     GC_DECLARE_ALLOCATOR(NamedViewTransitionPseudoElement);
 
     NamedViewTransitionPseudoElement(CSS::PseudoElement, Utf16FlyString);
-
-    CSS::PseudoElement m_type;
 
     // Several of the view transition pseudo-elements are named view transition pseudo-elements, which are
     // functional tree-abiding view transition pseudo-elements associated with a view transition name.
@@ -49,20 +51,19 @@ class ReplacedNamedViewTransitionPseudoElement
 };
 
 // https://drafts.csswg.org/css-view-transitions-1/#captured-element
-struct CapturedElement : public JS::Cell {
-    GC_CELL(CapturedElement, JS::Cell)
+struct CapturedElement : public GC::Cell {
+    GC_CELL(CapturedElement, GC::Cell)
     GC_DECLARE_ALLOCATOR(CapturedElement);
 
     Optional<Gfx::DecodedImageFrame> old_image {};
     CSSPixels old_width = 0;
     CSSPixels old_height = 0;
-    // FIXME: Make this an identity transform function by default.
-    NonnullRefPtr<CSS::TransformationStyleValue const> old_transform = CSS::TransformationStyleValue::identity_transformation(CSS::TransformFunction::Translate);
+    CSS::RustStyleValueHandle old_transform = make_translation_transform(0, 0);
     Optional<CSS::WritingMode> old_writing_mode {};
     Optional<CSS::Direction> old_direction {};
     // FIXME: old_text_orientation
     Optional<CSS::MixBlendMode> old_mix_blend_mode {};
-    CSS::Filter old_backdrop_filter {};
+    CSS::RustStyleValueHandle old_backdrop_filter {};
     Optional<CSS::PreferredColorScheme> old_color_scheme {};
     GC::Ptr<DOM::Element> new_element {};
 
@@ -73,7 +74,7 @@ struct CapturedElement : public JS::Cell {
     GC::Ptr<CSS::CSSStyleRule> image_animation_name_rule {};
 
 private:
-    virtual void visit_edges(JS::Cell::Visitor&) override;
+    virtual void visit_edges(GC::Cell::Visitor&) override;
 };
 
 // https://drafts.csswg.org/css-view-transitions-1/#callbackdef-viewtransitionupdatecallback
@@ -119,8 +120,9 @@ public:
     void schedule_the_update_callback();
 
     // https://drafts.csswg.org/css-view-transitions-1/#skip-the-view-transition
-    void skip_the_view_transition(JS::Value reason);
-    void skip_the_view_transition(GC::Ref<WebIDL::DOMException> reason);
+    // NB: The reason is a DOMException, or the reason that a promise was rejected with.
+    using SkipReason = Variant<GC::Ref<WebIDL::DOMException>, GC::Ref<WebIDL::Promise>>;
+    void skip_the_view_transition(SkipReason reason);
 
     // https://drafts.csswg.org/css-view-transitions-1/#handle-transition-frame
     void handle_transition_frame();

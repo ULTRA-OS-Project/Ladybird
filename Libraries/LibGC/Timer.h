@@ -18,14 +18,11 @@ class GC_API Timer : public Cell {
     GC_DECLARE_ALLOCATOR(Timer);
 
 public:
-    static constexpr bool OVERRIDES_FINALIZE = true;
-
     explicit Timer();
     virtual ~Timer() override;
     virtual void finalize() override;
 
     void start(u64 timeout_ms, GC::Ref<GC::Function<void()>> on_timeout);
-    void start_repeating(u64 interval_ms, GC::Ref<GC::Function<void()>> on_timeout);
     void restart();
     void stop_and_fire_timeout_handler();
     void stop();

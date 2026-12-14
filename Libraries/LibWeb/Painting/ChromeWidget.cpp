@@ -4,25 +4,61 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibWeb/DOM/Document.h>
+#include <LibWeb/Layout/Node.h>
+#include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/ChromeWidget.h>
-#include <LibWeb/Painting/Paintable.h>
+#include <LibWeb/Painting/ResizeHandle.h>
 
 namespace Web::Painting {
 
-ChromeWidget::ChromeWidget(Paintable& paintable)
-    : m_paintable(paintable)
+ChromeWidgetRegistry::ChromeWidgetRegistry() = default;
+
+ChromeWidgetRegistry::~ChromeWidgetRegistry()
+{
+    clear();
+}
+
+NonnullRefPtr<ResizeHandle> ChromeWidgetRegistry::get_or_create_resize_handle(Layout::NodeArena& arena, Compositing::RustFFI::NodeSlotId slot)
+{
+    return m_resize_handles.ensure(slot.index, [&] { return ResizeHandle::create(arena, slot); });
+}
+
+void ChromeWidgetRegistry::drop_widgets_for_slot(Compositing::RustFFI::NodeSlotId slot)
+{
+    if (auto resize_handle = m_resize_handles.take(slot.index); resize_handle.has_value())
+        resize_handle.value()->detach({});
+}
+
+void ChromeWidgetRegistry::clear()
+{
+    for (auto& entry : m_resize_handles)
+        entry.value->detach({});
+    m_resize_handles.clear();
+}
+
+ChromeWidget::ChromeWidget(Layout::NodeArena& arena, Compositing::RustFFI::NodeSlotId slot)
+    : m_arena(arena)
+    , m_slot(slot)
 {
 }
 
-RefPtr<Paintable> ChromeWidget::paintable() const
+Layout::Node* ChromeWidget::layout_node() const
 {
-    return m_paintable.strong_ref();
+    Layout::ForcedReadScope read { m_arena->render_document() };
+    return layout_node_for_committed_slot(read, *m_arena, m_slot);
 }
 
-void ChromeWidget::detach_from_paintable(Badge<Paintable>)
+void ChromeWidget::detach(Badge<ChromeWidgetRegistry>)
 {
-    m_paintable.clear();
-    did_detach_from_paintable();
+    did_detach();
+    m_slot = Compositing::RustFFI::NodeSlotId_INVALID;
+}
+
+PhysicalResizeAxes physical_resize_axes(Layout::Node const& node)
+{
+    auto axes = Layout::RustFFI::layout_row_paintable_physical_resize_axes(node.document_host(), committed_row_slot(node));
+    return { axes.horizontal, axes.vertical };
 }
 
 }

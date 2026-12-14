@@ -11,15 +11,16 @@
 #include <AK/NonnullOwnPtr.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
-#include <LibMedia/DecoderError.h>
 #include <LibMedia/Export.h>
 #include <LibMedia/Forward.h>
 #include <LibMedia/MediaStream.h>
 #include <LibMedia/TimeRanges.h>
+#include <LibMediaCodecs/DecoderError.h>
 
 #include "Document.h"
 #include "SampleIterator.h"
 #include "Streamer.h"
+#include "TrackBlockContext.h"
 
 namespace Media::Matroska {
 
@@ -43,10 +44,13 @@ public:
     static DecoderErrorOr<SegmentInformation> parse_segment_information_element(Streamer&);
     static DecoderErrorOr<NonnullRefPtr<TrackEntry>> parse_track_entry(Streamer&);
     static DecoderErrorOr<Cluster> parse_cluster_element(Streamer&, u64 timestamp_scale);
-    static DecoderErrorOr<Block> parse_simple_block(Streamer&, AK::Duration cluster_timestamp, u64 segment_timestamp_scale, TrackBlockContexts const&);
-    static DecoderErrorOr<Block> parse_block_group(Streamer&, AK::Duration cluster_timestamp, u64 segment_timestamp_scale, TrackBlockContexts const&);
+    // Empty for a block that came without alpha.
+    static DecoderErrorOr<Optional<FixedArray<u8>>> read_alpha_of_block(Streamer&, Block const&);
+    static DecoderErrorOr<Block> parse_simple_block(Streamer&, AK::Duration cluster_timestamp, u64 segment_timestamp_scale, TrackBlockContexts&);
+    static DecoderErrorOr<Block> parse_block_group(Streamer&, AK::Duration cluster_timestamp, u64 segment_timestamp_scale, TrackBlockContexts&);
 
     Optional<AK::Duration> duration() const { return m_segment_information.duration(); }
+    bool is_webm() const { return m_header.has_value() && m_header->doc_type == "webm"sv; }
 
     DecoderErrorOr<void> for_each_track(TrackEntryCallback);
     DecoderErrorOr<void> for_each_track_of_type(TrackEntry::TrackType, TrackEntryCallback);
@@ -61,7 +65,9 @@ public:
 
     static size_t find_cue_point_index_at_or_before(Vector<TrackCuePoint> const&, Optional<AK::Duration> total_duration, AK::Duration target);
 
-    HashMap<u64, BufferedRangesScan> buffered_time_ranges_by_track_number(NonnullRefPtr<MediaStreamCursor> const&, Vector<MediaStream::ByteRange> const& byte_ranges) const;
+    AK::Duration earliest_possible_position(NonnullRefPtr<MediaStreamCursor> const&) const;
+
+    Vector<BufferedRangesScan> buffered_time_ranges_by_track(NonnullRefPtr<MediaStreamCursor> const&, Vector<MediaStream::ByteRange> const& byte_ranges) const;
 
 private:
     Reader() = default;
@@ -77,6 +83,7 @@ private:
     DecoderErrorOr<void> parse_tracks(Streamer&);
     void fix_track_quirks();
     void fix_ffmpeg_webm_quirk();
+    void synthesize_missing_aac_configurations();
 
     DecoderErrorOr<void> parse_cues(Streamer&);
 

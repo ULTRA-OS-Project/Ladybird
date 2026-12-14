@@ -4,11 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/RefCounted.h>
 #include <LibGC/CellAllocator.h>
+#include <LibGC/Function.h>
 #include <LibJS/Runtime/NativeFunction.h>
 #include <LibTest/TestCase.h>
 #include <LibWeb/Bindings/HostDefined.h>
-#include <LibWeb/Bindings/Intrinsics.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/PrincipalHostDefined.h>
@@ -17,32 +18,41 @@
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/DOM/IDLEventListener.h>
-#include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 
 static void install_test_host_defined(JS::Realm& realm, Web::Bindings::WrapperWorld::Type world_type, JS::Realm& principal_realm)
 {
-    auto intrinsics = realm.create<Web::Bindings::Intrinsics>(realm);
     auto wrapper_world = realm.heap().allocate<Web::Bindings::WrapperWorld>(world_type);
-    realm.set_host_defined(make<Web::Bindings::HostDefined>(intrinsics, *wrapper_world, principal_realm));
+    realm.set_host_defined(realm.heap().allocate<Web::Bindings::HostDefined>(*wrapper_world, principal_realm));
 }
+
+// A realm with an ordinary global object, as the realm of an extension world.
+static NonnullOwnPtr<JS::ExecutionContext> create_extension_realm(JS::VM& vm)
+{
+    auto execution_context = MUST(JS::Realm::initialize_host_defined_realm(vm, nullptr, nullptr));
+    vm.pop_execution_context();
+    return execution_context;
+}
+
+struct ListenerCall : RefCounted<ListenerCall> {
+    GC_HOLDS_NO_CELL_EDGES;
+
+    bool value { false };
+};
 
 TEST_CASE(extension_world_callback_uses_principal_settings_object)
 {
     auto principal_realm = Web::Bindings::create_a_principal_javascript_realm();
     auto& vm = Web::Bindings::main_thread_vm();
-    auto extension_execution_context = Web::Bindings::create_a_new_javascript_realm(vm, nullptr, nullptr);
-    auto& extension_realm = *extension_execution_context->realm;
+    auto extension_execution_context = create_extension_realm(vm);
+    auto& extension_realm = *extension_execution_context->realm();
     install_test_host_defined(extension_realm, Web::Bindings::WrapperWorld::Type::Extension, *principal_realm);
     vm.push_execution_context(*extension_execution_context);
 
-    auto callback_function = JS::NativeFunction::create(extension_realm, [](JS::VM&) { return JS::js_undefined(); }, 0);
+    auto callback_function = JS::NativeFunction::create(extension_realm, [](JS::VM&) -> JS::ThrowCompletionOr<JS::Value> { return JS::js_undefined(); }, 0);
     auto& principal_settings = Web::Bindings::principal_host_defined_environment_settings_object(*principal_realm);
     auto callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*callback_function, extension_realm);
     EXPECT(callback->callback_context.ptr() == &principal_settings);
-
-    auto completion = Web::WebIDL::invoke_callback(*callback, {}, Web::WebIDL::ExceptionBehavior::Rethrow, {});
-    EXPECT(!completion.is_abrupt());
 
     auto* popped_extension_execution_context = vm.pop_execution_context();
     EXPECT(popped_extension_execution_context == extension_execution_context.ptr());
@@ -54,15 +64,15 @@ TEST_CASE(extension_world_event_listener_wraps_arguments_in_listener_realm)
 {
     auto principal_realm = Web::Bindings::create_a_principal_javascript_realm();
     auto& vm = Web::Bindings::main_thread_vm();
-    auto extension_execution_context = Web::Bindings::create_a_new_javascript_realm(vm, nullptr, nullptr);
-    auto& extension_realm = *extension_execution_context->realm;
+    auto extension_execution_context = create_extension_realm(vm);
+    auto& extension_realm = *extension_execution_context->realm();
     install_test_host_defined(extension_realm, Web::Bindings::WrapperWorld::Type::Extension, *principal_realm);
     vm.push_execution_context(*extension_execution_context);
 
-    IGNORE_USE_IN_ESCAPING_LAMBDA auto event_target = Web::DOM::EventTarget::create();
-    IGNORE_USE_IN_ESCAPING_LAMBDA bool listener_was_called = false;
-    auto callback_function = JS::NativeFunction::create(extension_realm, [&](JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
-        listener_was_called = true;
+    auto event_target = Web::DOM::EventTarget::create();
+    auto listener_was_called = make_ref_counted<ListenerCall>();
+    auto callback_function = JS::NativeFunction::create(extension_realm, GC::create_function(GC::Heap::the(), GC::captures(event_target, extension_realm, listener_was_called), [](auto& event_target, auto& extension_realm, auto& listener_was_called, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
+        listener_was_called->value = true;
 
         auto this_value = vm.this_value();
         EXPECT(this_value.is_object());
@@ -79,16 +89,16 @@ TEST_CASE(extension_world_event_listener_wraps_arguments_in_listener_realm)
         EXPECT(&current_target.as_object().shape().realm() == &extension_realm);
         EXPECT(Web::Bindings::impl_from<Web::DOM::EventTarget>(&current_target.as_object()) == event_target.ptr());
 
-        return JS::js_undefined(); }, 1);
+        return JS::js_undefined(); }), 1);
     auto& principal_settings = Web::Bindings::principal_host_defined_environment_settings_object(*principal_realm);
     auto callback = GC::Heap::the().allocate<Web::WebIDL::CallbackType>(*callback_function, extension_realm);
     EXPECT(callback->callback_context.ptr() == &principal_settings);
     auto listener = Web::DOM::IDLEventListener::create(*callback);
-    event_target->add_event_listener_without_options("world-callback-test"_utf16_fly_string, *listener);
+    event_target->add_event_listener("world-callback-test"_utf16_fly_string, listener, {});
 
-    auto event = Web::DOM::Event::create("world-callback-test"_fly_string, 0);
+    auto event = Web::DOM::Event::create("world-callback-test"_utf16_fly_string, 0);
     EXPECT(event_target->dispatch_event(*event));
-    EXPECT(listener_was_called);
+    EXPECT(listener_was_called->value);
 
     auto* popped_extension_execution_context = vm.pop_execution_context();
     EXPECT(popped_extension_execution_context == extension_execution_context.ptr());

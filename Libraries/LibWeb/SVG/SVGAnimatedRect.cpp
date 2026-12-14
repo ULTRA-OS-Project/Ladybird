@@ -1,69 +1,27 @@
 /*
- * Copyright (c) 2024, Andreas Kling <andreas@ladybird.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
 #include <LibWeb/SVG/SVGAnimatedRect.h>
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGAnimatedRect);
+extern "C" {
+// Defined in Bindings/Rust/src/svg/svg_animated_rect.rs.
+SVGAnimatedRect* web_rust_svg_animated_rect_create();
+void web_rust_svg_animated_rect_set(SVGAnimatedRect*, double x, double y, double width, double height);
+}
 
 GC::Ref<SVGAnimatedRect> SVGAnimatedRect::create()
 {
-    return GC::Heap::the().allocate<SVGAnimatedRect>();
+    return *web_rust_svg_animated_rect_create();
 }
 
-SVGAnimatedRect::SVGAnimatedRect()
-    : m_base_val(Geometry::DOMRect::create({ 0, 0, 0, 0 }))
-    , m_anim_val(Geometry::DOMRect::create({ 0, 0, 0, 0 }))
+void SVGAnimatedRect::set(Gfx::DoubleRect const& rect)
 {
-}
-
-SVGAnimatedRect::~SVGAnimatedRect() = default;
-
-void SVGAnimatedRect::visit_edges(Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_base_val);
-    visitor.visit(m_anim_val);
-}
-
-GC::Ptr<Geometry::DOMRect> SVGAnimatedRect::base_val() const
-{
-    if (m_nulled)
-        return nullptr;
-    return m_base_val;
-}
-
-GC::Ptr<Geometry::DOMRect> SVGAnimatedRect::anim_val() const
-{
-    if (m_nulled)
-        return nullptr;
-    return m_anim_val;
-}
-
-void SVGAnimatedRect::set_nulled(bool nulled)
-{
-    m_nulled = nulled;
-}
-
-void SVGAnimatedRect::set_base_val(Gfx::DoubleRect const& rect)
-{
-    m_base_val->set_x(rect.x());
-    m_base_val->set_y(rect.y());
-    m_base_val->set_width(rect.width());
-    m_base_val->set_height(rect.height());
-}
-
-void SVGAnimatedRect::set_anim_val(Gfx::DoubleRect const& rect)
-{
-    m_anim_val->set_x(rect.x());
-    m_anim_val->set_y(rect.y());
-    m_anim_val->set_width(rect.width());
-    m_anim_val->set_height(rect.height());
+    web_rust_svg_animated_rect_set(this, rect.x(), rect.y(), rect.width(), rect.height());
 }
 
 }

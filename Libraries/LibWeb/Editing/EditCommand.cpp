@@ -17,6 +17,7 @@
 #include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLElement.h>
+#include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/WebIDL/DOMException.h>
 
 namespace Web::Editing {
@@ -84,7 +85,7 @@ bool RemoveNodeCommand::unapply()
 {
     if (!m_parent || !m_parent->is_editable_or_editing_host())
         return false;
-    auto reference_child = m_old_next_sibling && m_old_next_sibling->parent() == m_parent ? m_old_next_sibling : nullptr;
+    auto reference_child = m_old_next_sibling && m_old_next_sibling->parent() == m_parent.ptr() ? m_old_next_sibling : nullptr;
     if (m_parent->ensure_pre_insertion_validity(m_node, reference_child).is_error())
         return false;
     m_parent->insert_before(m_node, reference_child);
@@ -93,7 +94,8 @@ bool RemoveNodeCommand::unapply()
 
 bool RemoveNodeCommand::is_lasting_node_removal() const
 {
-    return !m_node->parent();
+    // INTEROP: Removing an exhausted text run does not interrupt a sequence of typed backspaces in Chromium.
+    return !m_node->parent() && !is<DOM::Text>(*m_node);
 }
 
 bool RemoveNodeCommand::reapply()
@@ -154,7 +156,11 @@ bool ReplaceDataCommand::replay(Utf16String const& from, Utf16String const& to)
         return false;
 
     if (control) {
-        MUST(control->set_range_text(to, m_offset, m_offset + length, Bindings::SelectionMode::Preserve));
+        // NB: Replaying an edit moves the cursor because the value changed, as the edit did, so it fires no select event.
+        MUST(control->set_range_text(to, m_offset, m_offset + length, Bindings::SelectionMode::Preserve, HTML::SelectionSource::ValueChange));
+        // NB: History edits also create a pending change, while its input event is dispatched once by EditingHistory.
+        if (auto* textarea = dynamic_cast<HTML::HTMLTextAreaElement*>(control))
+            textarea->record_user_edit(current_data);
         return true;
     }
     return !m_node->replace_data(m_offset, length, to).is_error();

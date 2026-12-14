@@ -6,41 +6,23 @@
 
 #pragma once
 
+#include <LibWeb/Bindings/CSSNestedDeclarations.h>
 #include <LibWeb/CSS/CSSRule.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
-#include <LibWeb/CSS/Parser/Types.h>
+#include <LibWeb/CSS/Selector.h>
 
 namespace Web::CSS {
 
 class CSSNestedDeclarations final : public CSSRule {
-    WEB_WRAPPABLE(CSSNestedDeclarations, CSSRule);
-    GC_DECLARE_ALLOCATOR(CSSNestedDeclarations);
+    WEB_RUST_INTERFACE(CSSNestedDeclarations, css_nested_declarations)
 
 public:
-    [[nodiscard]] static GC::Ref<CSSNestedDeclarations> create(Parser::Parser&, Vector<Parser::Declaration> const&);
-    [[nodiscard]] static GC::Ref<CSSNestedDeclarations> create(CSSStyleProperties&);
+    SelectorList absolutized_selectors() const;
+    RustDeclarationBlock declaration() const;
 
-    virtual ~CSSNestedDeclarations() override = default;
-
-    SelectorList const& absolutized_selectors() const;
-    [[nodiscard]] Utf16FlyString const& qualified_layer_name() const { return parent_layer_internal_qualified_name(); }
-    CSSStyleProperties const& declaration() const { return m_declaration; }
-
-    GC::Ref<CSSStyleProperties> style();
+    GC::Ref<CSSStyleProperties> style() const;
 
     CSSStyleRule const& parent_style_rule() const;
-
-private:
-    CSSNestedDeclarations(CSSStyleProperties&);
-
-    virtual void visit_edges(Cell::Visitor&) override;
-    virtual Utf16String serialized() const override;
-    virtual void clear_caches() override;
-    virtual void dump(StringBuilder&, int indent_levels) const override;
-
-    GC::Ref<CSSStyleProperties> m_declaration;
-    GC::Ptr<CSSStyleRule const> mutable m_parent_style_rule;
-    mutable Optional<SelectorList> m_cached_absolutized_selectors;
 };
 
 template<>

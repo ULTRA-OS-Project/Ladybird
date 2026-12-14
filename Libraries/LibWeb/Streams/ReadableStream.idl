@@ -24,10 +24,11 @@ dictionary ReadableStreamIteratorOptions {
 };
 
 // https://streams.spec.whatwg.org/#readablestream
-[Exposed=*, Transferable, DefinesAsyncIteratorReturn]
+[Exposed=*, Transferable, DefinesAsyncIteratorReturn, ImplementedIn=Rust]
 interface ReadableStream {
     constructor(optional object underlyingSource, optional QueuingStrategy strategy = {});
 
+    // FIXME: asyncIterable should be a async_sequence<any>.
     [NeedsCallerRealm] static ReadableStream from(any asyncIterable);
 
     readonly attribute boolean locked;

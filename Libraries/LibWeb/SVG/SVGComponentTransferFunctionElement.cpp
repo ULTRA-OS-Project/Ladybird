@@ -4,16 +4,15 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Math.h>
 #include <LibWeb/SVG/AttributeNames.h>
-#include <LibWeb/SVG/AttributeParser.h>
+#include <LibWeb/SVG/AttributeParsing.h>
 #include <LibWeb/SVG/SVGComponentTransferFunctionElement.h>
-#include <LibWeb/SVG/SVGNumber.h>
-#include <LibWeb/SVG/SVGNumberList.h>
 
 namespace Web::SVG {
 
-SVGComponentTransferFunctionElement::SVGComponentTransferFunctionElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGElement(document, move(qualified_name))
+SVGComponentTransferFunctionElement::SVGComponentTransferFunctionElement(DOM::RustMadePrefix prefix)
+    : SVGElement(prefix)
 {
 }
 
@@ -39,13 +38,8 @@ void SVGComponentTransferFunctionElement::attribute_changed(Utf16FlyString const
 {
     Base::attribute_changed(name, old_value, value, namespace_);
 
-    // FIXME: Support reflection instead of invalidating the enumeration.
-    if (name == AttributeNames::type)
-        m_type = {};
-
-    // FIXME: Support reflection instead of invalidating the list.
-    if (name == AttributeNames::tableValues)
-        m_table_values = {};
+    if (name == AttributeNames::tableValues && m_table_values)
+        m_table_values->synchronize();
 
     // Clear our cached color table on any attribute change.
     m_cached_color_table.clear();
@@ -54,7 +48,6 @@ void SVGComponentTransferFunctionElement::attribute_changed(Utf16FlyString const
 void SVGComponentTransferFunctionElement::visit_edges(Visitor& visitor)
 {
     Base::visit_edges(visitor);
-    visitor.visit(m_type);
     visitor.visit(m_table_values);
     visitor.visit(m_slope);
     visitor.visit(m_intercept);
@@ -67,26 +60,22 @@ void SVGComponentTransferFunctionElement::visit_edges(Visitor& visitor)
 // https://drafts.fxtf.org/filter-effects-1/#element-attrdef-fecomponenttransfer-type
 GC::Ref<SVGAnimatedEnumeration> SVGComponentTransferFunctionElement::type()
 {
-    if (!m_type)
-        m_type = SVGAnimatedEnumeration::create(to_underlying(type_from_attribute()));
-    return *m_type;
+    static constexpr Array keywords {
+        SVGAnimatedEnumeration::Keyword { "identity"sv, to_underlying(Type::Identity) },
+        SVGAnimatedEnumeration::Keyword { "table"sv, to_underlying(Type::Table) },
+        SVGAnimatedEnumeration::Keyword { "discrete"sv, to_underlying(Type::Discrete) },
+        SVGAnimatedEnumeration::Keyword { "linear"sv, to_underlying(Type::Linear) },
+        SVGAnimatedEnumeration::Keyword { "gamma"sv, to_underlying(Type::Gamma) },
+    };
+    return svg_animated_enumeration_for_attribute(AttributeNames::type, keywords, to_underlying(Type::Identity));
 }
 
 // https://www.w3.org/TR/filter-effects-1/#dom-svgcomponenttransferfunctionelement-tablevalues
 // https://drafts.fxtf.org/filter-effects-1/#element-attrdef-fecomponenttransfer-tablevalues
 GC::Ref<SVGAnimatedNumberList> SVGComponentTransferFunctionElement::table_values()
 {
-    if (!m_table_values) {
-        auto numbers = AttributeParser::parse_table_values(get_attribute_value(AttributeNames::tableValues));
-
-        Vector<GC::Ref<SVGNumber>> items;
-        items.ensure_capacity(numbers.size());
-        for (auto number : numbers)
-            items.unchecked_append(SVGNumber::create(number, SVGNumber::ReadOnly::Yes));
-
-        auto number_list = SVGNumberList::create(move(items), ReadOnlyList::Yes);
-        m_table_values = SVGAnimatedNumberList::create(number_list);
-    }
+    if (!m_table_values)
+        m_table_values = SVGAnimatedNumberList::create(*this, AttributeNames::tableValues);
     return *m_table_values;
 }
 
@@ -95,7 +84,7 @@ GC::Ref<SVGAnimatedNumberList> SVGComponentTransferFunctionElement::table_values
 GC::Ref<SVGAnimatedNumber> SVGComponentTransferFunctionElement::slope()
 {
     if (!m_slope)
-        m_slope = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::slope, {}, {} }, 1.f);
+        m_slope = SVGAnimatedNumber::create(*this, AttributeNames::slope, 1.f);
     return *m_slope;
 }
 
@@ -104,7 +93,7 @@ GC::Ref<SVGAnimatedNumber> SVGComponentTransferFunctionElement::slope()
 GC::Ref<SVGAnimatedNumber> SVGComponentTransferFunctionElement::intercept()
 {
     if (!m_intercept)
-        m_intercept = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::intercept, {}, {} }, 0.f);
+        m_intercept = SVGAnimatedNumber::create(*this, AttributeNames::intercept, 0.f);
     return *m_intercept;
 }
 
@@ -113,7 +102,7 @@ GC::Ref<SVGAnimatedNumber> SVGComponentTransferFunctionElement::intercept()
 GC::Ref<SVGAnimatedNumber> SVGComponentTransferFunctionElement::amplitude()
 {
     if (!m_amplitude)
-        m_amplitude = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::amplitude, {}, {} }, 1.f);
+        m_amplitude = SVGAnimatedNumber::create(*this, AttributeNames::amplitude, 1.f);
     return *m_amplitude;
 }
 
@@ -122,7 +111,7 @@ GC::Ref<SVGAnimatedNumber> SVGComponentTransferFunctionElement::amplitude()
 GC::Ref<SVGAnimatedNumber> SVGComponentTransferFunctionElement::exponent()
 {
     if (!m_exponent)
-        m_exponent = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::exponent, {}, {} }, 1.f);
+        m_exponent = SVGAnimatedNumber::create(*this, AttributeNames::exponent, 1.f);
     return *m_exponent;
 }
 
@@ -131,7 +120,7 @@ GC::Ref<SVGAnimatedNumber> SVGComponentTransferFunctionElement::exponent()
 GC::Ref<SVGAnimatedNumber> SVGComponentTransferFunctionElement::offset()
 {
     if (!m_offset)
-        m_offset = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::offset, {}, {} }, 0.f);
+        m_offset = SVGAnimatedNumber::create(*this, AttributeNames::offset, 0.f);
     return *m_offset;
 }
 
@@ -142,12 +131,7 @@ SVGComponentTransferFunctionElement::Type SVGComponentTransferFunctionElement::t
 
 Vector<float> SVGComponentTransferFunctionElement::table_float_values()
 {
-    Vector<float> values;
-    auto table_numbers = table_values()->base_val()->items();
-    values.ensure_capacity(table_numbers.size());
-    for (auto& svg_number : table_numbers)
-        values.unchecked_append(svg_number->value());
-    return values;
+    return table_values()->base_val_values();
 }
 
 // https://drafts.fxtf.org/filter-effects/#element-attrdef-fecomponenttransfer-type
@@ -244,7 +228,7 @@ ReadonlyBytes SVGComponentTransferFunctionElement::color_table()
         auto exponent = this->exponent()->base_val();
         auto offset = this->offset()->base_val();
         for (int i = 0; i < 256; ++i)
-            result.data()[i] = to_u8(amplitude * pow(i / 255.f, exponent) + offset);
+            result.data()[i] = to_u8(amplitude * AK::pow<float>(i / 255.f, exponent) + offset);
         break;
     }
     }

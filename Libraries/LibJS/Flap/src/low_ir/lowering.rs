@@ -14,11 +14,10 @@ use crate::bytecode::{BytecodeFieldId, HandlerLayout as BytecodeHandlerLayout};
 use crate::frontend::layout::{KnownLayoutConstant, LayoutConstantCategory, LayoutConstants};
 use crate::hash::{HashMap, HashSet};
 use crate::intrinsic::{
-    AddressOperation, AggregateOperation, AssertionOperation, BranchOperation, BytecodeOperation, CallOperation,
-    CheckedIntegerOperation, ClassificationOperation, ComparisonDomain, ComparisonRelation, ControlOperation,
-    FieldWidth, FloatConversion, FloatingPointOperation, IntegerBinaryOperation, IntegerComparisonOperation,
-    IntegerSignedness, Intrinsic, LowLevelOperation, MemoryOperation, OperandLoad, OperandOperation, OperandStore,
-    ValueOperation,
+    AddressOperation, BranchOperation, BytecodeOperation, CallOperation, CheckedIntegerOperation,
+    ClassificationOperation, ComparisonDomain, ComparisonRelation, ControlOperation, FieldWidth, FloatConversion,
+    FloatingPointOperation, IntegerBinaryOperation, IntegerComparisonOperation, IntegerSignedness, Intrinsic,
+    LowLevelOperation, MemoryOperation, OperandLoad, OperandOperation, OperandStore, ValueOperation,
 };
 use crate::ssa::{
     BlockId, BlockLayout, Constant, Edge, Function, InstructionId, Operation, Terminator, ValueDefinition, ValueId,
@@ -169,6 +168,12 @@ fn lower_handler_internal(
             } else if let Some((instruction, _, _)) = selected_int32_pair(function, condition) {
                 folded_instructions.insert(instruction);
             }
+        }
+        if matches!(instruction.operation, Operation::Intrinsic(Intrinsic::Assertion(_)))
+            && let Some(branch) = selected_assertion_branch(function, instruction.inputs[0])
+        {
+            folded_instructions.insert(branch.instruction);
+            folded_instructions.extend(branch.folded_inputs);
         }
         if let Some((instruction, _)) = folded_bitwise_not_source(function, instruction) {
             folded_instructions.insert(instruction);
@@ -414,6 +419,74 @@ fn lower_blocks(
                     )
                 })
                 .map(|offset| instruction_index + 1 + offset);
+            if matches!(
+                function.instructions[instruction_id.0].operation,
+                Operation::Intrinsic(Intrinsic::IntegerComparison(_))
+            ) {
+                let condition = function.instructions[instruction_id.0].results[0];
+                let destination = value_operand(function, condition)?;
+                let true_label = Label::new(format!(".comparison_{}_true", instruction_id.0));
+                let done_label = Label::new(format!(".comparison_{}_done", instruction_id.0));
+                emit!(body; MachineOperation::Move(IntegerWidth::U64) => [destination.clone(), Operand::Immediate(0)];);
+                emit_selected_conditional_branch(
+                    function,
+                    constants,
+                    &format!("comparison_{}", instruction_id.0),
+                    block_body_start,
+                    condition,
+                    &true_label,
+                    select_branch(function, condition),
+                    &mut body,
+                )?;
+                emit!(body;
+                    MachineOperation::Control(ControlOperation::JumpLabel) => [Operand::Label(done_label.clone())];
+                    MachineOperation::Label => [Operand::Label(true_label)];
+                    MachineOperation::Move(IntegerWidth::U64) => [destination, Operand::Immediate(1)];
+                    MachineOperation::Label => [Operand::Label(done_label)];
+                );
+                instruction_index += 1;
+                continue;
+            }
+            if matches!(
+                function.instructions[instruction_id.0].operation,
+                Operation::Intrinsic(Intrinsic::Assertion(_))
+            ) {
+                let condition = function.instructions[instruction_id.0].inputs[0];
+                let failure_label = Label::new(format!(".assert_predicate_failure_{}", instruction_id.0));
+                if let Operand::Immediate(value) = value_operand(function, condition)? {
+                    if value == 0 {
+                        body.push(machine_instruction(
+                            MachineOperation::AssertFailure,
+                            vec![Operand::Label(failure_label)],
+                        ));
+                    }
+                } else if selected_assertion_branch(function, condition).is_some() {
+                    emit_conditional_branch(
+                        function,
+                        constants,
+                        &format!("assert_{}", instruction_id.0),
+                        block_body_start,
+                        condition,
+                        &failure_label,
+                        &mut body,
+                    )?;
+                    let branch = body.last_mut().unwrap();
+                    let MachineOperation::Branch(operation) = branch.opcode else {
+                        unreachable!()
+                    };
+                    branch.opcode = MachineOperation::AssertBranch(operation.inverted().unwrap());
+                } else {
+                    body.push(machine_instruction(
+                        MachineOperation::AssertBranch(BranchOperation::Zero {
+                            width: IntegerWidth::U64,
+                            condition: ZeroCondition::Zero,
+                        }),
+                        vec![value_operand(function, condition)?, Operand::Label(failure_label)],
+                    ));
+                }
+                instruction_index += 1;
+                continue;
+            }
             if let Some(failure) = function.instructions[instruction_id.0].operation.guard_failure() {
                 let name = format!("guard_{}", instruction_id.0);
                 let continue_label = Label::new(format!(".ssa_{name}_pass"));
@@ -547,6 +620,7 @@ fn lower_blocks(
         return Err("preferred switch tail was not placed in the scheduled block order".to_string());
     }
     super::optimize::propagate_single_assignment_copies(&mut body);
+    super::optimize::eliminate_duplicate_nonzero_assertions(&mut body);
     super::optimize::fuse_scaled_addresses(&mut body);
     super::optimize::select_copy_add_immediates(&mut body);
     super::optimize::fuse_indexed_offset_stores(&mut body);
@@ -1224,14 +1298,25 @@ enum SelectedBranchInput {
     Layout(KnownLayoutConstant),
 }
 
+fn selected_assertion_branch(function: &FunctionUses<'_>, condition: ValueId) -> Option<SelectedBranch> {
+    let branch = selected_branch(function, condition)?;
+    let MachineOperation::Branch(operation) = branch.operation else {
+        return None;
+    };
+    (branch.early_branches.is_empty() && operation.inverted().is_some()).then_some(branch)
+}
+
 fn selected_branch(function: &FunctionUses<'_>, condition: ValueId) -> Option<SelectedBranch> {
+    if value_use_count(function, condition) != 1 {
+        return None;
+    }
     let mut branch = select_branch(function, condition)?;
     fold_load_into_branch(function, &mut branch);
     Some(branch)
 }
 
 fn select_branch(function: &FunctionUses<'_>, condition: ValueId) -> Option<SelectedBranch> {
-    let (instruction, operation) = single_use_instruction(function, condition)?;
+    let (instruction, operation) = defining_instruction(function, condition)?;
     let (comparison, classification) = match &operation.operation {
         Operation::Intrinsic(Intrinsic::IntegerComparison(comparison)) => (Some(*comparison), None),
         Operation::Intrinsic(Intrinsic::Classification(classification)) => (None, Some(*classification)),
@@ -1252,6 +1337,19 @@ fn select_branch(function: &FunctionUses<'_>, condition: ValueId) -> Option<Sele
             None
         };
         if let Some(value) = nonzero_value {
+            if function.values[value.0].ty == Type::Bool
+                && let Some(mut branch) = selected_branch(function, value)
+                && branch.early_branches.is_empty()
+                && let MachineOperation::Branch(inner) = branch.operation
+                && let Some(inverted) = inner.inverted()
+            {
+                if comparison == Some(IntegerComparisonOperation::Equal) {
+                    branch.operation = MachineOperation::Branch(inverted);
+                }
+                branch.folded_inputs.push(branch.instruction);
+                branch.instruction = instruction;
+                return Some(branch);
+            }
             let mut branch = SelectedBranch::new(
                 instruction,
                 MachineOperation::branch_zero(
@@ -1432,6 +1530,9 @@ fn select_branch(function: &FunctionUses<'_>, condition: ValueId) -> Option<Sele
                 ComparisonDomain::Value => return None,
             },
         ),
+        IntegerComparisonOperation::Float(comparison) => {
+            MachineOperation::Branch(BranchOperation::OrderedFloat(comparison))
+        }
         IntegerComparisonOperation::BitsSet => {
             MachineOperation::branch_bits(MemoryWidth::DoubleWord, TestCondition::Set)
         }
@@ -1971,11 +2072,7 @@ fn lower_edge_copies(
         let ty = copies[0].2.clone();
         let temporary = Operand::VirtualRegister(VirtualRegister::with_class(
             format!("ssa_edge_temporary_{}", *temporary_index),
-            if is_fpr(&ty) {
-                RegisterClass::FloatingPoint
-            } else {
-                RegisterClass::GeneralPurpose
-            },
+            ty.register_class().unwrap_or(RegisterClass::GeneralPurpose),
         ));
         *temporary_index += 1;
         output.push(copy_instruction(temporary.clone(), destination.clone(), &ty));
@@ -2021,12 +2118,33 @@ fn lower_memory_operation(
     inputs: &[Operand],
     output: &mut Vec<Instruction>,
 ) -> Result<(), String> {
-    if operation == MemoryOperation::Load64NonZero {
+    if matches!(
+        operation,
+        MemoryOperation::Load64NonZero | MemoryOperation::LoadNonnullCellPointer
+    ) {
         let ([destination], [address]) = (results, inputs) else {
             return Err("'load64_nonzero' requires one result and one address".to_string());
         };
         emit!(output; MachineOperation::load(MemoryWidth::DoubleWord, false) => [destination.clone(), address.clone()];);
-        emit!(output; MachineOperation::Assertion(AssertionOperation::NonZero) => [destination.clone()];);
+        emit!(output; MachineOperation::AssertNonzero => [destination.clone()];);
+    } else if operation == MemoryOperation::LoadCellPointer {
+        let ([destination], [address]) = (results, inputs) else {
+            return Err("'load_cell_ptr' requires one result and one address".to_string());
+        };
+        emit!(output; MachineOperation::load(MemoryWidth::DoubleWord, false) => [destination.clone(), address.clone()];);
+    } else if matches!(
+        operation,
+        MemoryOperation::LoadCompressedCellPointer | MemoryOperation::LoadNonnullCompressedCellPointer
+    ) {
+        let ([destination], [address]) = (results, inputs) else {
+            return Err("'load_compressed_cell_ptr' requires one result and one address".to_string());
+        };
+        let nullable = operation == MemoryOperation::LoadCompressedCellPointer;
+        emit!(output; MachineOperation::load(MemoryWidth::Word, false) => [destination.clone(), address.clone()];);
+        if !nullable {
+            emit!(output; MachineOperation::AssertNonzero => [destination.clone()];);
+        }
+        emit!(output; MachineOperation::DecompressCellPointer { nullable } => [destination.clone(), destination.clone()];);
     } else {
         output.push(machine_instruction(
             MachineOperation::Memory(operation),
@@ -2052,7 +2170,9 @@ fn lower_field_access_pair(
     let (Some(first_pair), Some(second_pair)) = (first_access.pair, second_access.pair) else {
         return Ok(false);
     };
-    if first_access.kind != second_access.kind
+    if first_access.kind.width() != second_access.kind.width()
+        || first_access.kind.writes() != second_access.kind.writes()
+        || first_access.kind.nonzero() != second_access.kind.nonzero()
         || first_pair.id != second_pair.id
         || first_pair.order > 1
         || second_pair.order != 1 - first_pair.order
@@ -2093,7 +2213,7 @@ fn lower_field_access_pair(
     ));
     if first_access.kind.nonzero() {
         for result in [first_result, second_result] {
-            emit!(output; MachineOperation::Assertion(AssertionOperation::NonZero) => [result.clone()];);
+            emit!(output; MachineOperation::AssertNonzero => [result.clone()];);
         }
     }
     Ok(true)
@@ -2138,7 +2258,16 @@ fn lower_instruction(
         Operation::Intrinsic(Intrinsic::Value(ValueOperation::ExtractTag { rematerialized: false })) => {
             let [destination] = require_results(&results, "extract_tag")?;
             let [value] = require_inputs(&inputs, "extract_tag")?;
-            emit!(output; MachineOperation::ExtractTag => [destination.clone(), value.clone()];);
+            let constant = match value {
+                Operand::Immediate(value) | Operand::ValueConstant(value) => Some(*value),
+                Operand::LayoutConstant(value) => Some(value.value()),
+                _ => None,
+            };
+            if let Some(value) = constant {
+                emit!(output; MachineOperation::Move(IntegerWidth::U64) => [destination.clone(), Operand::Immediate(((value as u64) >> 48) as i64)];);
+            } else {
+                emit!(output; MachineOperation::ExtractTag => [destination.clone(), value.clone()];);
+            }
         }
         Operation::Intrinsic(Intrinsic::Operand(OperandOperation::Copy)) => {
             let [Operand::BytecodeField(destination), Operand::BytecodeField(source)] = inputs.as_slice() else {
@@ -2151,7 +2280,8 @@ fn lower_instruction(
             let destination_index = Operand::VirtualRegister(destination_index_register.clone());
             let source_index = Operand::VirtualRegister(source_index_register.clone());
             let value = Operand::VirtualRegister(format!("ssa_move_operand_{}_value", instruction_id.0).into());
-            emit!(output; MachineOperation::load_pair(PairWidth::Word) => [destination_index.clone(), source_index.clone(), bytecode_field_memory(destination), bytecode_field_memory(source)];);
+            emit!(output; MachineOperation::load(OPERAND_FIELD_WIDTH, false) => [destination_index.clone(), bytecode_field_memory(destination)];);
+            emit!(output; MachineOperation::load(OPERAND_FIELD_WIDTH, false) => [source_index.clone(), bytecode_field_memory(source)];);
             emit!(output;
                 MachineOperation::load(MemoryWidth::DoubleWord, false) => [value.clone(), Operand::Address(MemoryAddress {
                         base: AddressRegister::Interpreter(InterpreterRegister::Values),
@@ -2175,7 +2305,7 @@ fn lower_instruction(
                 return Err("'load' requires one bytecode operand field".to_string());
             };
             let index = operand_load_index(instruction_id, 0);
-            emit!(output; MachineOperation::load(MemoryWidth::Word, false) => [index.clone(), bytecode_field_memory(field)];);
+            emit!(output; MachineOperation::load(OPERAND_FIELD_WIDTH, false) => [index.clone(), bytecode_field_memory(field)];);
             emit!(output; MachineOperation::load(MemoryWidth::DoubleWord, false) => [destination.clone(), indexed_value_memory(&index)?];);
         }
         Operation::Intrinsic(Intrinsic::Operand(OperandOperation::Decode)) => {
@@ -2183,7 +2313,7 @@ fn lower_instruction(
             let [Operand::BytecodeField(field)] = inputs.as_slice() else {
                 return Err("'decode_operand' requires one bytecode field".to_string());
             };
-            emit!(output; MachineOperation::load(MemoryWidth::Word, false) => [destination.clone(), bytecode_field_memory(field)];);
+            emit!(output; MachineOperation::load(OPERAND_FIELD_WIDTH, false) => [destination.clone(), bytecode_field_memory(field)];);
         }
         Operation::Intrinsic(Intrinsic::Operand(OperandOperation::Load(
             OperandLoad::Index | OperandLoad::RematerializedIndex,
@@ -2331,6 +2461,17 @@ fn lower_instruction(
             {
                 emit!(output; MachineOperation::Move(IntegerWidth::U64) => [destination.clone(), lhs.clone()];);
                 emit!(output; MachineOperation::IntegerBinary { operation: IntegerBinaryOperation::Binary(BinaryOperation::And), width: IntegerWidth::U16 } => [destination.clone(), rhs.clone()];);
+            } else if function.exact_u32_arithmetic
+                && !operation.supports_narrow_result()
+                && function.values[instruction.results[0].0].ty == Type::U32
+            {
+                let lhs = folded_32bit_operation_source(function, instruction.inputs[0])
+                    .map(|(_, source)| value_operand(function, source))
+                    .unwrap_or_else(|| Ok(lhs.clone()))?;
+                let rhs = folded_32bit_operation_source(function, instruction.inputs[1])
+                    .map(|(_, source)| value_operand(function, source))
+                    .unwrap_or_else(|| Ok(rhs.clone()))?;
+                emit!(output; narrow_integer_operation(machine_operation) => [destination.clone(), lhs, rhs];);
             } else if operation.supports_narrow_result()
                 && integer_result_can_stay_narrow(function, instruction.results[0])
             {
@@ -2373,6 +2514,68 @@ fn lower_instruction(
                 results.into_iter().chain(inputs).collect(),
             ));
         }
+        Operation::Intrinsic(Intrinsic::Atomic(operation))
+            if operation.kind() == crate::intrinsic::AtomicOperationKind::Fence =>
+        {
+            output.push(machine_instruction(MachineOperation::Atomic(*operation), Vec::new()));
+        }
+        Operation::Intrinsic(Intrinsic::Atomic(operation))
+            if operation.kind() == crate::intrinsic::AtomicOperationKind::Load =>
+        {
+            let [destination] = require_results(&results, operation.name())?;
+            let [memory] = require_inputs(&inputs, operation.name())?;
+            output.push(machine_instruction(
+                MachineOperation::Atomic(*operation),
+                vec![destination.clone(), memory.clone()],
+            ));
+        }
+        Operation::Intrinsic(Intrinsic::Atomic(operation)) => {
+            // The old value comes back in the register the operand was in.
+            let [destination] = require_results(&results, operation.name())?;
+            let (memory, operand, replacement) = match inputs.as_slice() {
+                [memory, operand] => (memory.clone(), operand.clone(), None),
+                [memory, operand, replacement] => (memory.clone(), operand.clone(), Some(replacement.clone())),
+                _ => return Err(format!("'{}' expects a memory operand and values", operation.name())),
+            };
+            emit!(output; MachineOperation::Move(IntegerWidth::U64) => [destination.clone(), operand];);
+            let mut operands = vec![destination.clone(), memory];
+            operands.extend(replacement);
+            output.push(machine_instruction(MachineOperation::Atomic(*operation), operands));
+        }
+        Operation::Intrinsic(Intrinsic::Vector(operation)) => {
+            if operation.kind() == crate::intrinsic::VectorOperationKind::Binary {
+                let [destination] = require_results(&results, operation.name())?;
+                let [lhs, rhs] = require_inputs(&inputs, operation.name())?;
+                emit!(output; MachineOperation::FloatMove => [destination.clone(), lhs.clone()];);
+                emit!(output; MachineOperation::Vector(*operation) => [destination.clone(), rhs.clone()];);
+            } else {
+                output.push(machine_instruction(
+                    MachineOperation::Vector(*operation),
+                    results.into_iter().chain(inputs).collect(),
+                ));
+            }
+        }
+        Operation::Intrinsic(Intrinsic::Numeric(operation)) => {
+            use crate::intrinsic::NumericOperation::*;
+            match operation {
+                RotateLeft32 | RotateRight32 | RotateLeft64 | RotateRight64 => {
+                    let [destination] = require_results(&results, operation.name())?;
+                    let [value, count] = require_inputs(&inputs, operation.name())?;
+                    emit!(output; MachineOperation::Move(IntegerWidth::U64) => [destination.clone(), value.clone()];);
+                    emit!(output; MachineOperation::Numeric(*operation) => [destination.clone(), count.clone()];);
+                }
+                AddFloat32 | SubtractFloat32 | MultiplyFloat32 | DivideFloat32 => {
+                    let [destination] = require_results(&results, operation.name())?;
+                    let [lhs, rhs] = require_inputs(&inputs, operation.name())?;
+                    emit!(output; MachineOperation::FloatMove => [destination.clone(), lhs.clone()];);
+                    emit!(output; MachineOperation::Numeric(*operation) => [destination.clone(), rhs.clone()];);
+                }
+                _ => output.push(machine_instruction(
+                    MachineOperation::Numeric(*operation),
+                    results.into_iter().chain(inputs).collect(),
+                )),
+            }
+        }
         Operation::Intrinsic(Intrinsic::Operand(OperandOperation::LoadPair)) => {
             let [lhs, rhs] = require_results(&results, "load_operand_pair")?;
             let [Operand::BytecodeField(lhs_field), Operand::BytecodeField(rhs_field)] = inputs.as_slice() else {
@@ -2380,7 +2583,8 @@ fn lower_instruction(
             };
             let lhs_index = operand_load_index(instruction_id, 0);
             let rhs_index = operand_load_index(instruction_id, 1);
-            emit!(output; MachineOperation::load_pair(PairWidth::Word) => [lhs_index.clone(), rhs_index.clone(), bytecode_field_memory(lhs_field), bytecode_field_memory(rhs_field)];);
+            emit!(output; MachineOperation::load(OPERAND_FIELD_WIDTH, false) => [lhs_index.clone(), bytecode_field_memory(lhs_field)];);
+            emit!(output; MachineOperation::load(OPERAND_FIELD_WIDTH, false) => [rhs_index.clone(), bytecode_field_memory(rhs_field)];);
             emit!(output; MachineOperation::load(MemoryWidth::DoubleWord, false) => [lhs.clone(), indexed_value_memory(&lhs_index)?];);
             emit!(output; MachineOperation::load(MemoryWidth::DoubleWord, false) => [rhs.clone(), indexed_value_memory(&rhs_index)?];);
         }
@@ -2398,27 +2602,6 @@ fn lower_instruction(
                 temporary
             };
             emit!(output; MachineOperation::Control(ControlOperation::GotoHandler) => [target];);
-        }
-        Operation::Intrinsic(Intrinsic::Aggregate(AggregateOperation::Copy16)) => {
-            let [destination, source] = require_inputs(&inputs, "copy16_field")?;
-            let suffix = output.len();
-            let destination_address = Operand::VirtualRegister(format!("ssa_copy16_{suffix}_destination").into());
-            let source_address = Operand::VirtualRegister(format!("ssa_copy16_{suffix}_source").into());
-            let low = Operand::VirtualRegister(format!("ssa_copy16_{suffix}_low").into());
-            let high = Operand::VirtualRegister(format!("ssa_copy16_{suffix}_high").into());
-            emit!(output; MachineOperation::LoadEffectiveAddress => [destination_address.clone(), destination.clone()];);
-            emit!(output; MachineOperation::LoadEffectiveAddress => [source_address.clone(), source.clone()];);
-            emit!(output; MachineOperation::load_pair(PairWidth::DoubleWord) => [low.clone(), high.clone(), offset_memory(&source_address, 0)?, offset_memory(&source_address, 8)?];);
-            emit!(output; MachineOperation::store_pair(PairWidth::DoubleWord) => [offset_memory(&destination_address, 0)?, offset_memory(&destination_address, 8)?, low, high];);
-        }
-        Operation::Intrinsic(Intrinsic::Aggregate(AggregateOperation::Zero16)) => {
-            let [destination] = require_inputs(&inputs, "zero16_field")?;
-            let suffix = output.len();
-            let destination_address = Operand::VirtualRegister(format!("ssa_zero16_{suffix}_destination").into());
-            let zero = Operand::VirtualRegister(format!("ssa_zero16_{suffix}_zero").into());
-            emit!(output; MachineOperation::IntegerBinary { operation: IntegerBinaryOperation::Binary(BinaryOperation::Xor), width: IntegerWidth::U64 } => [zero.clone(), zero.clone()];);
-            emit!(output; MachineOperation::LoadEffectiveAddress => [destination_address.clone(), destination.clone()];);
-            emit!(output; MachineOperation::store_pair(PairWidth::DoubleWord) => [offset_memory(&destination_address, 0)?, offset_memory(&destination_address, 8)?, zero.clone(), zero];);
         }
         Operation::Intrinsic(Intrinsic::Bytecode(operation @ BytecodeOperation::Load(field_width))) => {
             let [destination] = require_results(&results, operation.name())?;
@@ -2455,6 +2638,7 @@ fn lower_instruction(
                 CallOperation::BinarySlowPath => 4,
                 CallOperation::JumpSlowPath => 5,
                 CallOperation::Helper => 2,
+                CallOperation::HelperWithTwoArguments => 3,
             };
             if inputs.len() != expected_inputs || results.len() != operation.result_count() {
                 return Err(format!("'{}' has invalid SSA operand arity", operation.name()));
@@ -2470,8 +2654,8 @@ fn lower_instruction(
                 operation.name()
             ));
         }
-        Operation::Intrinsic(Intrinsic::Assertion(operation)) => {
-            output.push(machine_instruction(MachineOperation::Assertion(*operation), inputs));
+        Operation::Intrinsic(Intrinsic::Assertion(_)) => {
+            return Err("an assertion is lowered with its block".to_string());
         }
         Operation::Intrinsic(Intrinsic::Value(operation)) => {
             let machine_operation = value_machine_operation(*operation)
@@ -2492,7 +2676,7 @@ fn lower_instruction(
                     .map(|(_, source)| value_operand(function, source))
                     .unwrap_or_else(|| value_operand(function, *rhs))?;
                 output.push(machine_instruction(
-                    MachineOperation::Modulo,
+                    MachineOperation::Modulo(IntegerWidth::U32),
                     vec![remainder.clone(), lhs, rhs],
                 ));
             } else {
@@ -2865,16 +3049,6 @@ fn value_operand(function: &FunctionUses<'_>, value: ValueId) -> Result<Operand,
     })
 }
 
-fn offset_memory(base: &Operand, offset: i64) -> Result<Operand, String> {
-    let base = address_register(base).ok_or_else(|| "indexed memory requires a register base".to_string())?;
-    Ok(Operand::Address(MemoryAddress {
-        base,
-        index: None,
-        scale: None,
-        displacement: (offset != 0).then_some(AddressDisplacement::Immediate(offset)),
-    }))
-}
-
 fn address_register(operand: &Operand) -> Option<AddressRegister> {
     match operand {
         Operand::VirtualRegister(register) => Some(AddressRegister::Virtual(register.clone())),
@@ -3164,7 +3338,29 @@ fn emit_conditional_branch(
     then_label: &Label,
     body: &mut Vec<Instruction>,
 ) -> Result<(), String> {
-    let branch = selected_branch(function, condition);
+    emit_selected_conditional_branch(
+        function,
+        constants,
+        name,
+        block_body_start,
+        condition,
+        then_label,
+        selected_branch(function, condition),
+        body,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_selected_conditional_branch(
+    function: &FunctionUses<'_>,
+    constants: &LayoutConstants,
+    name: &str,
+    block_body_start: usize,
+    condition: ValueId,
+    then_label: &Label,
+    branch: Option<SelectedBranch>,
+    body: &mut Vec<Instruction>,
+) -> Result<(), String> {
     if let Some((_, lhs, rhs)) = selected_int32_pair(function, condition) {
         let failure_label = Label::new(format!(".ssa_edge_{name}_else"));
         emit!(body;
@@ -3343,22 +3539,37 @@ fn value_machine_operation(operation: ValueOperation) -> Option<MachineOperation
         | ValueOperation::ReinterpretUint64AsValue => MachineOperation::Move(IntegerWidth::U64),
         ValueOperation::BoxInt32 { clean } => MachineOperation::BoxInt32 { clean },
         ValueOperation::BoxFloat64 | ValueOperation::ValueToFloat64 => MachineOperation::FloatMove,
-        ValueOperation::UnboxInt32 { .. } | ValueOperation::UnboxBoolean => MachineOperation::UnboxInt32,
+        ValueOperation::UnboxInt32 { .. } | ValueOperation::UnboxBoolean | ValueOperation::Int32ToInt64 => {
+            MachineOperation::UnboxInt32
+        }
         ValueOperation::ExtractTag { .. } => MachineOperation::ExtractTag,
         ValueOperation::ToInt32 | ValueOperation::ToUint32 => MachineOperation::Move(IntegerWidth::U32),
         ValueOperation::UnboxObject => MachineOperation::UnboxObject,
-        ValueOperation::BoxNumber | ValueOperation::LogicalNot => return None,
+        ValueOperation::BoxNumber => return None,
     })
 }
 
 fn low_level_machine_operation(operation: LowLevelOperation) -> MachineOperation {
     match operation {
         LowLevelOperation::LoadLabel => MachineOperation::LoadLabel,
-        LowLevelOperation::DivideModulo => MachineOperation::Modulo,
+        LowLevelOperation::DivideModulo => MachineOperation::Modulo(IntegerWidth::U32),
+        LowLevelOperation::Modulo64 => MachineOperation::Modulo(IntegerWidth::U64),
         LowLevelOperation::Move => MachineOperation::Move(IntegerWidth::U64),
         LowLevelOperation::LoadEffectiveAddress => MachineOperation::LoadEffectiveAddress,
         LowLevelOperation::LoadVm => MachineOperation::LoadVm,
         LowLevelOperation::Increment32Memory => MachineOperation::Increment32Memory,
+        LowLevelOperation::Or8Memory => MachineOperation::MemoryUpdate {
+            operation: BinaryOperation::Or,
+            width: MemoryWidth::Byte,
+        },
+        LowLevelOperation::Or32Memory => MachineOperation::MemoryUpdate {
+            operation: BinaryOperation::Or,
+            width: MemoryWidth::Word,
+        },
+        LowLevelOperation::Subtract32Memory => MachineOperation::MemoryUpdate {
+            operation: BinaryOperation::Subtract,
+            width: MemoryWidth::Word,
+        },
         LowLevelOperation::ClearBit => MachineOperation::ClearBit,
         LowLevelOperation::ToggleBit => MachineOperation::ToggleBit,
         LowLevelOperation::Negate => MachineOperation::Negate,
@@ -3380,6 +3591,9 @@ fn machine_instruction(operation: MachineOperation, operands: Vec<Operand>) -> I
         operands,
     }
 }
+
+/// How wide the loads of operand fields are, which `metadata::OPERAND_SIZE` lays out.
+const OPERAND_FIELD_WIDTH: MemoryWidth = MemoryWidth::Byte;
 
 fn bytecode_field_memory(field: &BytecodeFieldId) -> Operand {
     Operand::Address(MemoryAddress {
@@ -3406,8 +3620,12 @@ fn operand_load_index(instruction: InstructionId, result_index: usize) -> Operan
     Operand::VirtualRegister(format!("ssa_operand_load_{}_{}_index", instruction.0, result_index).into())
 }
 
+/// Whether values of `ty` live in floating-point registers, which vectors do too.
 fn is_fpr(ty: &Type) -> bool {
-    ty.register_class() == Some(RegisterClass::FloatingPoint)
+    matches!(
+        ty.register_class(),
+        Some(RegisterClass::FloatingPoint | RegisterClass::Vector)
+    )
 }
 
 fn layout_operand(constants: &LayoutConstants, known: KnownLayoutConstant) -> Result<Operand, String> {

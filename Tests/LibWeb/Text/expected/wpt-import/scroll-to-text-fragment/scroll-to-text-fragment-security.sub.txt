@@ -1,0 +1,10 @@
+Harness status: OK
+
+Found 5 tests
+
+5 Pass
+Pass	Test that a text fragment directive requires a user activation (user_activation=true).
+Pass	Test that a text fragment directive requires a user activation (user_activation=false).
+Pass	Test that a text fragment directive is not activated when there is a window opener (noopener=true).
+Pass	Test that a text fragment directive is not activated when there is a window opener (noopener=false).
+Pass	Test that a text fragment directive is not activated within an iframe.

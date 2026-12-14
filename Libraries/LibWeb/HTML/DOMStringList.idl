@@ -1,7 +1,7 @@
 // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#domstringlist
-[Exposed=(Window,Worker)]
+[Exposed=(Window,Worker), ImplementedIn=Rust]
 interface DOMStringList {
     readonly attribute unsigned long length;
-    getter Utf16DOMString? item(unsigned long index);
-    boolean contains(Utf16DOMString string);
+    getter DOMString? item(unsigned long index);
+    boolean contains(DOMString string);
 };

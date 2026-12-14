@@ -1,10 +1,10 @@
 // https://w3c.github.io/FileAPI/#blob-section
-[Exposed=(Window,Worker), Serializable]
+[Exposed=(Window,Worker), Serializable, ImplementedIn=Rust]
 interface Blob {
     constructor(optional sequence<BlobPart> blobParts, optional BlobPropertyBag options = {});
 
     readonly attribute unsigned long long size;
-    readonly attribute Utf16DOMString type;
+    readonly attribute DOMString type;
 
     // slice Blob into byte-ranged chunks
     Blob slice(optional [Clamp] long long start, optional [Clamp] long long end, optional DOMString contentType);
@@ -13,14 +13,15 @@ interface Blob {
     [NewObject] ReadableStream stream();
     [NewObject] Promise<USVString> text();
     [NewObject] Promise<ArrayBuffer> arrayBuffer();
+    [NewObject] ReadableStream textStream();
     [NewObject] Promise<Uint8Array> bytes();
 };
 
 enum EndingType { "transparent", "native" };
 
 dictionary BlobPropertyBag {
-    Utf16DOMString type = "";
+    DOMString type = "";
     EndingType endings = "transparent";
 };
 
-typedef (BufferSource or Blob or Utf16USVString) BlobPart;
+typedef (BufferSource or Blob or USVString) BlobPart;

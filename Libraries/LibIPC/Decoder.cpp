@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Checked.h>
 #include <AK/IPv4Address.h>
 #include <AK/IPv6Address.h>
 #include <AK/JsonValue.h>
@@ -12,7 +13,7 @@
 #include <AK/Utf16FlyString.h>
 #include <AK/Utf16String.h>
 #include <LibCore/AnonymousBuffer.h>
-#include <LibCore/Proxy.h>
+#include <LibIPC/BufferCopiedOnReceipt.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/File.h>
 #include <LibURL/Parser.h>
@@ -20,15 +21,16 @@
 
 namespace IPC {
 
-// Maximum size for decoded containers (strings, buffers, vectors, etc.)
-// This prevents a malicious peer from claiming huge sizes to cause OOM.
-static constexpr size_t MAX_DECODED_SIZE = 64 * MiB;
-
 ErrorOr<size_t> Decoder::decode_size()
 {
+    auto max_size = exchange(m_max_size_of_next_value, NumericLimits<size_t>::max());
     auto size = static_cast<size_t>(TRY(decode<u32>()));
-    if (size > MAX_DECODED_SIZE)
-        return Error::from_string_literal("IPC decode: Size exceeds maximum allowed");
+    if (size > max_size)
+        return Error::from_string_literal("IPC decode: Size exceeds the maximum");
+
+    // Every element of a string or container takes at least one byte or one attachment of the message.
+    if (size > m_stream.remaining() + m_attachments.size())
+        return Error::from_string_literal("IPC decode: Size exceeds the rest of the message");
     return size;
 }
 
@@ -42,10 +44,10 @@ ErrorOr<String> decode(Decoder& decoder)
 template<>
 ErrorOr<Utf16String> decode(Decoder& decoder)
 {
-    auto is_ascii = TRY(decoder.decode<bool>());
+    auto has_latin1_storage = TRY(decoder.decode<bool>());
     auto length_in_code_units = TRY(decoder.decode_size());
 
-    return Utf16String::from_ipc_stream(decoder.stream(), length_in_code_units, is_ascii);
+    return Utf16String::from_ipc_stream(decoder.stream(), length_in_code_units, has_latin1_storage);
 }
 
 template<>
@@ -92,8 +94,12 @@ ErrorOr<JsonValue> decode(Decoder& decoder)
 template<>
 ErrorOr<AK::Duration> decode(Decoder& decoder)
 {
-    auto nanoseconds = TRY(decoder.decode<i64>());
-    return AK::Duration::from_nanoseconds(nanoseconds);
+    auto seconds = TRY(decoder.decode<i64>());
+    auto nanoseconds = TRY(decoder.decode<u32>());
+    auto duration = AK::Duration::maybe_from_seconds_and_nanoseconds(seconds, nanoseconds);
+    if (!duration.has_value())
+        return Error::from_string_literal("IPC: Invalid duration");
+    return duration.release_value();
 }
 
 template<>
@@ -101,6 +107,13 @@ ErrorOr<UnixDateTime> decode(Decoder& decoder)
 {
     auto nanoseconds = TRY(decoder.decode<i64>());
     return AK::UnixDateTime::from_nanoseconds_since_epoch(nanoseconds);
+}
+
+template<>
+ErrorOr<MonotonicTime> decode(Decoder& decoder)
+{
+    auto nanoseconds = TRY(decoder.decode<i64>());
+    return MonotonicTime {} + AK::Duration::from_nanoseconds(nanoseconds);
 }
 
 template<>
@@ -125,16 +138,18 @@ ErrorOr<URL::URL> decode(Decoder& decoder)
     if (!url.has_value())
         return Error::from_string_view("Failed to parse URL in IPC Decode"sv);
 
-    bool has_blob_url = TRY(decoder.decode<bool>());
-    if (!has_blob_url)
-        return url.release_value();
-
-    url->set_blob_url_entry(URL::BlobURLEntry {
-        .object = TRY(decoder.decode<URL::BlobURLEntry::Object>()),
-        .environment { .origin = TRY(decoder.decode<URL::Origin>()) },
-    });
-
+    url->set_blob_url_entry(TRY(decoder.decode<Optional<URL::BlobURLEntry>>()));
     return url.release_value();
+}
+
+template<>
+ErrorOr<URL::BlobURLEntry> decode(Decoder& decoder)
+{
+    URL::BlobURLEntry::Object object = URL::BlobURLEntry::MediaSource {};
+    if (TRY(decoder.decode<bool>()))
+        object = URL::BlobURLEntry::Blob { .token = TRY(decoder.decode<URL::BlobURLEntry::Token>()), .object = nullptr };
+    auto origin = TRY(decoder.decode<URL::Origin>());
+    return URL::BlobURLEntry { .object = move(object), .environment { .origin = move(origin) } };
 }
 
 template<>
@@ -150,7 +165,7 @@ ErrorOr<URL::Origin> decode(Decoder& decoder)
     auto scheme = TRY(decoder.decode<Optional<String>>());
     auto host = TRY(decoder.decode<URL::Host>());
     auto port = TRY(decoder.decode<Optional<u16>>());
-    auto domain = TRY(decoder.decode<Optional<String>>());
+    auto domain = TRY(decoder.decode<Optional<URL::Host>>());
 
     return URL::Origin { move(scheme), move(host), port, move(domain) };
 }
@@ -160,6 +175,13 @@ ErrorOr<URL::Host> decode(Decoder& decoder)
 {
     auto value = TRY(decoder.decode<URL::Host::VariantType>());
     return URL::Host { move(value) };
+}
+
+template<>
+ErrorOr<URL::OpaqueHost> decode(Decoder& decoder)
+{
+    auto value = TRY(decoder.decode<String>());
+    return URL::OpaqueHost { move(value) };
 }
 
 template<>
@@ -174,38 +196,35 @@ ErrorOr<Core::AnonymousBuffer> decode(Decoder& decoder)
     if (auto valid = TRY(decoder.decode<bool>()); !valid)
         return Core::AnonymousBuffer {};
 
-    // NOTE: We don't use decode_size() here since AnonymousBuffer is backed by
-    // shared memory, not heap allocation. The MAX_DECODED_SIZE limit doesn't
-    // apply because the memory is already allocated by the sender.
-    auto size = static_cast<size_t>(TRY(decoder.decode<u32>()));
+    // We don't use decode_size() here since AnonymousBuffer is backed by shared memory, not heap allocation. Its
+    // contents are not part of the message.
+    auto encoded_size = TRY(decoder.decode<u64>());
+    if (!AK::is_within_range<size_t>(encoded_size))
+        return Error::from_string_literal("Anonymous buffer size does not fit on this platform");
+
+    auto size = static_cast<size_t>(encoded_size);
     auto anon_file = TRY(decoder.decode<IPC::File>());
 
-    return Core::AnonymousBuffer::create_from_anon_fd(anon_file.take_fd(), size);
+    // The size is the sender's claim. Touching a mapping past the end of the file it maps raises SIGBUS, so a sender that
+    // claims more than it sent could crash us whenever we got to that part of the buffer.
+    auto buffer = TRY(Core::AnonymousBuffer::create_from_handle(anon_file.take_handle(), size));
+    TRY(buffer.validate_backing_size());
+    return buffer;
 }
 
 template<>
-ErrorOr<Core::ProxyData> decode(Decoder& decoder)
+ErrorOr<BufferCopiedOnReceipt> decode(Decoder& decoder)
 {
-    auto type = TRY(decoder.decode<Core::ProxyData::Type>());
-    auto host_ipv4 = IPv4Address(TRY(decoder.decode<u32>()));
-    auto port = TRY(decoder.decode<u16>());
-
-    return Core::ProxyData { type, host_ipv4, port };
-}
-
-template<>
-ErrorOr<URL::BlobURLEntry::Blob> decode<URL::BlobURLEntry::Blob>(Decoder& decoder)
-{
-    return URL::BlobURLEntry::Blob {
-        .type = TRY(decoder.decode<String>()),
-        .data = TRY(decoder.decode<ByteBuffer>())
-    };
-}
-
-template<>
-ErrorOr<URL::BlobURLEntry::MediaSource> decode<URL::BlobURLEntry::MediaSource>(Decoder&)
-{
-    return URL::BlobURLEntry::MediaSource {};
+    auto shared_buffer = TRY(decoder.decode<Core::AnonymousBuffer>());
+    if (!shared_buffer.is_valid())
+        return BufferCopiedOnReceipt {};
+    // A buffer the receiver cannot copy fails its one request, not the whole connection.
+    if (shared_buffer.size() > BufferCopiedOnReceipt::MAX_SIZE)
+        return BufferCopiedOnReceipt {};
+    auto copy = shared_buffer.snapshot();
+    if (copy.is_error())
+        return BufferCopiedOnReceipt {};
+    return BufferCopiedOnReceipt { copy.release_value() };
 }
 
 }

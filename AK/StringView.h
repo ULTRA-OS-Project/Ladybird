@@ -50,15 +50,13 @@ public:
 
     StringView(LIFETIME_BOUND ByteBuffer const&);
     StringView(LIFETIME_BOUND String const&);
-    StringView(LIFETIME_BOUND FlyString const&);
     StringView(LIFETIME_BOUND ByteString const&);
 
     explicit StringView(ByteBuffer&&) = delete;
     explicit StringView(String&&) = delete;
-    explicit StringView(FlyString&&) = delete;
     explicit StringView(ByteString&&) = delete;
 
-    template<OneOf<String, FlyString, ByteString, ByteBuffer> StringType>
+    template<OneOf<String, ByteString, ByteBuffer> StringType>
     StringView& operator=(StringType&&) = delete;
 
     [[nodiscard]] constexpr bool is_empty() const { return m_length == 0; }
@@ -104,8 +102,6 @@ public:
     [[nodiscard]] StringView trim_whitespace(TrimMode mode = TrimMode::Both) const { return StringUtils::trim_whitespace(*this, mode); }
 
     [[nodiscard]] String to_ascii_lowercase_string() const;
-    [[nodiscard]] String to_ascii_uppercase_string() const;
-    [[nodiscard]] String to_ascii_titlecase_string() const;
 
     [[nodiscard]] Optional<size_t> find(char needle, size_t start = 0) const { return StringUtils::find(*this, needle, start); }
     [[nodiscard]] Optional<size_t> find(StringView needle, size_t start = 0) const { return StringUtils::find(*this, needle, start); }

@@ -8,51 +8,100 @@
 
 #include <AK/Platform.h>
 #include <AK/Traits.h>
+#include <LibWebCommon/Forward.h>
 #include <LibWebView/Export.h>
 
 namespace WebView {
 
-class Action;
 class Application;
+class ApplyHistoryStep;
+class AudioServerControlClient;
+class CameraServerControlClient;
 class Autocomplete;
 class AutocompleteService;
-class BookmarkStore;
+class BlobURLStore;
+class BrowsingSession;
+class CanonicalBrowsingContext;
+class CanonicalBrowsingContextGroup;
+class CanonicalDocument;
+class CanonicalDocumentState;
+class CanonicalEnvironmentSettingsObject;
+class CanonicalWindowEnvironmentSettingsObject;
+class CanonicalWorkerEnvironmentSettingsObject;
+class CanonicalSessionHistoryEntry;
 class CanonicalNavigable;
+class CanonicalNavigation;
+class CanonicalSimilarOriginWindowAgent;
 class CanonicalTraversable;
+class CanonicalWindow;
+class CaptureAuthorizer;
 class CompositorClient;
-class CompositorConnection;
-class CompositorHostBase;
+class CompositorPresentationClient;
 class CookieJar;
+class DefaultBrowser;
 class DownloadStore;
+class ExternalURLHandler;
+class FaviconStore;
+class FetchController;
+class FileSystemStore;
+class FontService;
+class FontServiceHost;
+class HelperOutputRelay;
 class HistoryStore;
 class HSTSStore;
-class Menu;
+class ImageDecoderControlClient;
+class ImageDecoderManager;
+class IndexedDBStore;
+class NavigationLoader;
+class NavigationParamsCreation;
+class NetworkLoader;
 class OutOfProcessWebView;
+class NotificationBackend;
+class NotificationManager;
+class PageTranslation;
+class PictureInPictureManager;
+class RecordingNotificationBackend;
+class PictureInPictureWindow;
 class ProcessManager;
+class RequestServerInstance;
+class RequestServerManager;
+class RequestServerSiteBindings;
+class PermissionManager;
 class Settings;
-class SiteIsolationManager;
+class CertificateUI;
+class SettingsUI;
+class SpellChecker;
+class Translator;
 class StorageJar;
+class TabDiscarder;
+class SystemProbeClient;
 class TraversableSessionHistory;
+class UpdateChecker;
+class VideoDecoderServerControlClient;
 class ViewImplementation;
 class WebContentClient;
+class WebContentTestClient;
+class WebDriverBrowserConnection;
 class WebWorkerClient;
 class WebUI;
 
-struct Attribute;
 struct DownloadRecord;
-struct AutocompleteEngine;
-struct BookmarkItem;
 struct BrowserOptions;
-struct ConsoleOutput;
+struct NavigationParams;
+struct NavigationPopulationResult;
+struct ChangingNavigable;
 struct CookieStorageKey;
-struct DictionaryLookup;
-struct DictionaryLookupTextStyle;
-struct DOMNodeProperties;
 struct HistoryEntry;
-struct Mutation;
-struct ProcessHandle;
+struct HistoryOperation;
 struct SearchEngine;
+struct UpdateCheckResult;
 struct WebContentOptions;
+class WebContentPage;
+
+enum class AllowPOST : u8;
+enum class IsPrivate : u8;
+enum class MayReadLocalFile : u8;
+enum class UpdateCheckTrigger : u8;
 
 }
 

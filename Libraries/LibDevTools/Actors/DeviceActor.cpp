@@ -6,9 +6,10 @@
 
 #include <AK/JsonObject.h>
 #include <AK/String.h>
+#include <LibCore/BrowserVersion.h>
 #include <LibCore/Version.h>
 #include <LibDevTools/Actors/DeviceActor.h>
-#include <LibWeb/Loader/UserAgent.h>
+#include <LibWebCommon/Loader/UserAgent.h>
 
 namespace DevTools {
 

@@ -15,8 +15,10 @@
 #include <AK/OwnPtr.h>
 #include <AK/String.h>
 #include <AK/Time.h>
-#include <LibMedia/Color/CodingIndependentCodePoints.h>
 #include <LibMedia/Track.h>
+#include <LibMediaCodecs/CodecParameters.h>
+#include <LibMediaCodecs/Codecs/AAC.h>
+#include <LibMediaCodecs/Color/ColorMetadata.h>
 
 namespace Media::Matroska {
 
@@ -63,6 +65,23 @@ public:
         Metadata = 33,
     };
 
+    static TrackType track_type_from_element_value(u64 value)
+    {
+        switch (value) {
+        case Video:
+        case Audio:
+        case Complex:
+        case Logo:
+        case Subtitle:
+        case Buttons:
+        case Control:
+        case Metadata:
+            return static_cast<TrackType>(value);
+        default:
+            return Invalid;
+        }
+    }
+
     enum class ColorRange : u8 {
         Unspecified = 0,
         Broadcast = 1,
@@ -76,6 +95,8 @@ public:
         MatrixCoefficients matrix_coefficients = MatrixCoefficients::Unspecified;
         u64 bits_per_channel = 0;
         ColorRange range = ColorRange::Unspecified;
+        Optional<MasteringDisplayColorVolume> mastering_display_color_volume;
+        Optional<ContentLightLevelInformation> content_light_level_information;
 
         CodingIndependentCodePoints to_cicp() const
         {
@@ -98,11 +119,23 @@ public:
 
             return { color_primaries, transfer_characteristics, matrix_coefficients, video_full_range_flag };
         }
+
+        ColorMetadata to_color_metadata() const
+        {
+            return {
+                .cicp = to_cicp(),
+                .mastering_display_color_volume = mastering_display_color_volume,
+                .content_light_level_information = content_light_level_information,
+                .maximum_scene_luminance = {},
+            };
+        }
     };
 
     struct VideoTrack {
         u64 pixel_width { 0 };
         u64 pixel_height { 0 };
+        // AlphaMode. Whether blocks hold alpha is answered by track_has_alpha_in_block_additions().
+        bool says_block_additions_hold_alpha { false };
 
         ColorFormat color_format;
     };
@@ -110,6 +143,7 @@ public:
     struct AudioTrack {
         u64 channels { 1 };
         double sampling_frequency { 8000.0 };
+        Optional<double> output_sampling_frequency { OptionalNone() };
         u64 bit_depth { 0 };
     };
 
@@ -128,19 +162,17 @@ public:
     String codec_id() const { return m_codec_id; }
     void set_codec_id(String const& codec_id) { m_codec_id = codec_id; }
     ReadonlyBytes codec_private_data() const LIFETIME_BOUND { return m_codec_private_data.span(); }
-    ErrorOr<void> set_codec_private_data(ReadonlyBytes codec_private_data)
-    {
-        m_codec_private_data = TRY(FixedArray<u8>::create(codec_private_data));
-        return {};
-    }
+    void set_codec_private_data(FixedArray<u8>&& codec_private_data) { m_codec_private_data = move(codec_private_data); }
+    Optional<ParsedCodec> const& parsed_codec() const { return m_parsed_codec; }
+    void set_parsed_codec(ParsedCodec parsed_codec) { m_parsed_codec = parsed_codec; }
     double timestamp_scale() const { return m_timestamp_scale; }
     void set_timestamp_scale(double timestamp_scale) { m_timestamp_scale = timestamp_scale; }
     u64 codec_delay() const { return m_codec_delay; }
     void set_codec_delay(u64 codec_delay) { m_codec_delay = codec_delay; }
     u64 seek_pre_roll() const { return m_seek_pre_roll; }
     void set_seek_pre_roll(u64 seek_pre_roll) { m_seek_pre_roll = seek_pre_roll; }
-    u64 timestamp_offset() const { return m_timestamp_offset; }
-    void set_timestamp_offset(u64 timestamp_offset) { m_timestamp_offset = timestamp_offset; }
+    i64 timestamp_offset() const { return m_timestamp_offset; }
+    void set_timestamp_offset(i64 timestamp_offset) { m_timestamp_offset = timestamp_offset; }
     u64 default_duration() const { return m_default_duration; }
     void set_default_duration(u64 default_duration) { m_default_duration = default_duration; }
     Optional<VideoTrack> video_track() const { return m_video_track; }
@@ -159,38 +191,16 @@ private:
     Optional<String> m_language_bcp_47;
     String m_codec_id;
     FixedArray<u8> m_codec_private_data;
+    Optional<ParsedCodec> m_parsed_codec;
     double m_timestamp_scale { 1 };
     u64 m_codec_delay { 0 };
     u64 m_seek_pre_roll { 0 };
-    u64 m_timestamp_offset { 0 };
+    i64 m_timestamp_offset { 0 };
     u64 m_default_duration { 0 };
     bool m_flag_default { true };
     Optional<VideoTrack> m_video_track;
     Optional<AudioTrack> m_audio_track;
 };
-
-struct TrackBlockContext {
-    String codec_id;
-    double timestamp_scale { 1 };
-    u64 codec_delay { 0 };
-    u64 seek_pre_roll { 0 };
-    u64 timestamp_offset { 0 };
-    u64 default_duration { 0 };
-
-    static TrackBlockContext from_track_entry(TrackEntry const& entry)
-    {
-        return {
-            .codec_id = entry.codec_id(),
-            .timestamp_scale = entry.timestamp_scale(),
-            .codec_delay = entry.codec_delay(),
-            .seek_pre_roll = entry.seek_pre_roll(),
-            .timestamp_offset = entry.timestamp_offset(),
-            .default_duration = entry.default_duration(),
-        };
-    }
-};
-
-using TrackBlockContexts = HashMap<u64, TrackBlockContext>;
 
 inline TrackType track_type_from_matroska_track_type(TrackEntry::TrackType type)
 {
@@ -200,17 +210,108 @@ inline TrackType track_type_from_matroska_track_type(TrackEntry::TrackType type)
     case TrackEntry::TrackType::Audio:
         return TrackType::Audio;
     case TrackEntry::TrackType::Subtitle:
+    case TrackEntry::TrackType::Metadata:
         return TrackType::Subtitles;
     case TrackEntry::TrackType::Invalid:
-        return TrackType::Unknown;
     case TrackEntry::TrackType::Complex:
     case TrackEntry::TrackType::Logo:
     case TrackEntry::TrackType::Buttons:
     case TrackEntry::TrackType::Control:
-    case TrackEntry::TrackType::Metadata:
-        break;
+        return TrackType::Unknown;
     }
-    VERIFY_NOT_REACHED();
+    return TrackType::Unknown;
+}
+
+struct AACCodecIdentifier {
+    StringView codec_id;
+    u32 audio_object_type { 0 };
+    bool spectral_band_replication { false };
+};
+
+// https://www.matroska.org/technical/codec_specs.html
+// These identifiers name the profile in place of the CodecPrivate that supersedes them. A_AAC itself is defined to
+// carry an AudioSpecificConfig, so its profile only matters when a file leaves that out, and Low Complexity is the
+// only one its name could stand for.
+static constexpr Array AAC_CODEC_IDENTIFIERS {
+    AACCodecIdentifier { "A_AAC"sv, Codecs::AAC::LOW_COMPLEXITY_AUDIO_OBJECT_TYPE },
+    AACCodecIdentifier { "A_AAC/MPEG2/LC"sv, Codecs::AAC::LOW_COMPLEXITY_AUDIO_OBJECT_TYPE },
+    AACCodecIdentifier { "A_AAC/MPEG2/LC/SBR"sv, Codecs::AAC::LOW_COMPLEXITY_AUDIO_OBJECT_TYPE, true },
+    AACCodecIdentifier { "A_AAC/MPEG2/MAIN"sv, Codecs::AAC::MAIN_AUDIO_OBJECT_TYPE },
+    AACCodecIdentifier { "A_AAC/MPEG2/SSR"sv, Codecs::AAC::SCALABLE_SAMPLING_RATE_AUDIO_OBJECT_TYPE },
+    AACCodecIdentifier { "A_AAC/MPEG4/LC"sv, Codecs::AAC::LOW_COMPLEXITY_AUDIO_OBJECT_TYPE },
+    AACCodecIdentifier { "A_AAC/MPEG4/LC/SBR"sv, Codecs::AAC::LOW_COMPLEXITY_AUDIO_OBJECT_TYPE, true },
+    AACCodecIdentifier { "A_AAC/MPEG4/LTP"sv, Codecs::AAC::LONG_TERM_PREDICTION_AUDIO_OBJECT_TYPE },
+    AACCodecIdentifier { "A_AAC/MPEG4/MAIN"sv, Codecs::AAC::MAIN_AUDIO_OBJECT_TYPE },
+    AACCodecIdentifier { "A_AAC/MPEG4/SSR"sv, Codecs::AAC::SCALABLE_SAMPLING_RATE_AUDIO_OBJECT_TYPE },
+};
+
+inline Optional<AACCodecIdentifier const&> aac_codec_identifier(StringView codec_id)
+{
+    return AAC_CODEC_IDENTIFIERS.span().first_matching([&](auto const& candidate) { return candidate.codec_id == codec_id; });
+}
+
+inline CodecID codec_id_from_matroska_track_entry(TrackEntry const& track)
+{
+    auto codec_id = track.codec_id();
+    if (codec_id == "V_VP8")
+        return CodecID::VP8;
+    if (codec_id == "V_VP9")
+        return CodecID::VP9;
+    if (codec_id == "V_MPEG4/ISO/AVC")
+        return CodecID::H264;
+    if (codec_id == "V_MPEGH/ISO/HEVC")
+        return CodecID::H265;
+    if (codec_id == "A_MPEG/L3")
+        return CodecID::MP3;
+    if (aac_codec_identifier(codec_id.bytes_as_string_view()).has_value())
+        return CodecID::AAC;
+    if (codec_id == "V_AV1")
+        return CodecID::AV1;
+    if (codec_id == "V_THEORA")
+        return CodecID::Theora;
+    if (codec_id == "A_VORBIS")
+        return CodecID::Vorbis;
+    if (codec_id == "A_OPUS")
+        return CodecID::Opus;
+    if (codec_id == "A_FLAC")
+        return CodecID::FLAC;
+
+    auto audio_track = track.audio_track();
+    if (!audio_track.has_value())
+        return CodecID::Unknown;
+
+    auto bit_depth = audio_track->bit_depth;
+    if (codec_id == "A_PCM/FLOAT/IEEE")
+        return bit_depth == 32 ? CodecID::F32LE : CodecID::Unknown;
+
+    if (codec_id == "A_PCM/INT/BIG")
+        return bit_depth == 8 ? CodecID::U8 : CodecID::Unknown;
+
+    if (codec_id == "A_PCM/INT/LIT") {
+        switch (bit_depth) {
+        case 8:
+            return CodecID::U8;
+        case 16:
+            return CodecID::S16LE;
+        case 24:
+            return CodecID::S24LE;
+        case 32:
+            return CodecID::S32LE;
+        default:
+            return CodecID::Unknown;
+        }
+    }
+
+    return CodecID::Unknown;
+}
+
+// https://www.matroska.org/technical/codec_specs.html
+inline bool track_has_alpha_in_block_additions(TrackEntry const& track)
+{
+    auto video_track = track.video_track();
+    if (!video_track.has_value() || !video_track.value().says_block_additions_hold_alpha)
+        return false;
+    return first_is_one_of(codec_id_from_matroska_track_entry(track), CodecID::VP8, CodecID::VP9);
 }
 
 inline Track track_from_track_entry(TrackEntry const& track_entry, bool is_first_of_type)
@@ -256,14 +357,20 @@ inline Track track_from_track_entry(TrackEntry const& track_entry, bool is_first
         return Utf16String::from_utf8(track_entry.language());
     }();
     Track track(track_type_from_matroska_track_type(track_entry.track_type()), track_entry.track_number(), kind, name, language);
+    track.set_parsed_codec(track_entry.parsed_codec().value_or(ParsedCodec { codec_id_from_matroska_track_entry(track_entry) }));
 
     if (track.type() == TrackType::Video) {
         auto video_track = track_entry.video_track();
         if (video_track.has_value()) {
+            auto color_metadata = ColorMetadata {};
+            if (track_entry.parsed_codec().has_value())
+                color_metadata.cicp = track_entry.parsed_codec()->color_information().value_or({});
+            color_metadata.adopt_specified_values(video_track->color_format.to_color_metadata());
+
             track.set_video_data({
                 .pixel_width = video_track->pixel_width,
                 .pixel_height = video_track->pixel_height,
-                .cicp = video_track->color_format.to_cicp(),
+                .color_metadata = color_metadata,
             });
         }
     }
@@ -294,6 +401,9 @@ public:
     void set_lacing(Lacing lacing) { m_lacing = lacing; }
     bool discardable() const { return m_discardable; }
     void set_discardable(bool discardable) { m_discardable = discardable; }
+    // The brightest light in the scene in cd/m², from HDR10+ carried alongside the block.
+    Optional<float> maximum_scene_luminance() const { return m_maximum_scene_luminance; }
+    void set_maximum_scene_luminance(Optional<float> luminance) { m_maximum_scene_luminance = luminance; }
     size_t data_position() const { return m_data_position; }
     size_t data_size() const { return m_data_size; }
     void set_data(size_t position, size_t size)
@@ -301,6 +411,13 @@ public:
         m_data_position = position;
         m_data_size = size;
     }
+    // The BlockAdditional of BlockAddID 1, which is alpha only where track_has_alpha_in_block_additions() is true.
+    struct DataExtent {
+        size_t position { 0 };
+        size_t size { 0 };
+    };
+    Optional<DataExtent> alpha_extent() const { return m_alpha_extent; }
+    void set_alpha_extent(Optional<DataExtent> extent) { m_alpha_extent = extent; }
 
 private:
     u64 m_track_number { 0 };
@@ -310,8 +427,10 @@ private:
     bool m_invisible { false };
     Lacing m_lacing { None };
     bool m_discardable { true };
+    Optional<float> m_maximum_scene_luminance;
     size_t m_data_position { 0 };
     size_t m_data_size { 0 };
+    Optional<DataExtent> m_alpha_extent;
 };
 
 class Cluster {
@@ -344,7 +463,6 @@ public:
     void set_timestamp(AK::Duration timestamp) { m_timestamp = timestamp; }
     OrderedHashMap<u64, CueTrackPosition>& track_positions() { return m_track_positions; }
     OrderedHashMap<u64, CueTrackPosition> const& track_positions() const { return m_track_positions; }
-    Optional<CueTrackPosition const&> position_for_track(u64 track_number) const { return m_track_positions.get(track_number); }
 
 private:
     AK::Duration m_timestamp = AK::Duration::min();

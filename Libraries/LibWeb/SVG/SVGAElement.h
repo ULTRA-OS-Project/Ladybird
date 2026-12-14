@@ -16,40 +16,27 @@ class SVGAElement final
     : public SVGGraphicsElement
     , public SVGURIReferenceMixin<SupportsXLinkHref::Yes> {
     WEB_WRAPPABLE(SVGAElement, SVGGraphicsElement);
-    GC_DECLARE_ALLOCATOR(SVGAElement);
 
 public:
     virtual ~SVGAElement() override;
 
     GC::Ref<SVGAnimatedString> target();
 
-    GC::Ref<DOM::DOMTokenList> rel_list();
-
-    virtual RefPtr<Layout::Node> create_layout_node(NonnullRefPtr<CSS::ComputedValues const>) override;
+    virtual CSS::ElementBoxKind box_kind() const override;
 
 private:
-    SVGAElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGAElement(DOM::RustMadePrefix);
     virtual void visit_edges(Cell::Visitor&) override;
-
-    virtual bool is_svg_a_element() const override { return true; }
 
     // ^DOM::Element
     virtual void attribute_changed(Utf16FlyString const& name, Optional<Utf16String> const& old_value, Optional<Utf16String> const& value, Optional<Utf16FlyString> const& namespace_) override;
     virtual i32 default_tab_index_value() const override;
+    virtual bool is_focusable() const override;
 
+    // NB: libweb_rust runs the activation behavior, see Rust/src/html/hyperlink.rs.
     virtual bool has_activation_behavior() const override { return true; }
-    virtual void activation_behavior(DOM::Event const&) override;
-
-    GC::Ptr<DOM::DOMTokenList> m_rel_list;
 
     GC::Ptr<SVGAnimatedString> m_target;
 };
-
-}
-
-namespace Web::DOM {
-
-template<>
-inline bool Node::fast_is<SVG::SVGAElement>() const { return is_svg_a_element(); }
 
 }

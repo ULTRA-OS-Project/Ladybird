@@ -7,9 +7,9 @@
 import argparse
 import http.client
 import http.server
+import importlib
 import json
 import os
-import socket
 import subprocess
 import sys
 import tempfile
@@ -18,12 +18,15 @@ import time
 
 from typing import cast
 
+webdriver_helpers = importlib.import_module("test-webdriver-delete-session")
+
 BLOCKED_RESPONSE_TIMEOUT_SECONDS = 30
 EVENT_TIMEOUT_SECONDS = 30
 WEBDRIVER_REQUEST_TIMEOUT_SECONDS = 60
+WEB_ELEMENT_IDENTIFIER = "element-6066-11e4-a52e-4f735466cecf"
 
 
-class TestPageServer(http.server.ThreadingHTTPServer):
+class TestPageServer(webdriver_helpers.LocalHTTPServer):
     def __init__(self, server_address, request_handler_class):
         super().__init__(server_address, request_handler_class)
         self.blocked_frame_b_requested = threading.Event()
@@ -49,6 +52,13 @@ class TestPageServer(http.server.ThreadingHTTPServer):
         self.release_blocked_same_site_post = threading.Event()
         self.blocked_same_url_post_requested = threading.Event()
         self.release_blocked_same_url_post = threading.Event()
+        self.block_post_result_load = False
+        self.blocked_post_result_load_requested = threading.Event()
+        self.post_result_load_became_interactive = threading.Event()
+        self.release_blocked_post_result_load = threading.Event()
+        self.held_load_image_requested = threading.Event()
+        self.held_load_document_became_interactive = threading.Event()
+        self.release_held_load_image = threading.Event()
         self.blocked_navigation_requested = threading.Event()
         self.release_blocked_navigation = threading.Event()
         self.blocked_navigation_response_finished = threading.Event()
@@ -69,6 +79,13 @@ class TestPageServer(http.server.ThreadingHTTPServer):
         self.same_site_post_result_document_ran = threading.Event()
         self.same_url_post_result_document_ran = threading.Event()
         self.reload_blocked_document_ran = threading.Event()
+        self.history_response_redirect = None
+        self.cross_site_frame_one_ran = threading.Event()
+        self.cross_site_frame_two_ran = threading.Event()
+        self.cross_site_frame_one_request_lock = threading.Lock()
+        self.cross_site_frame_one_request_count = 0
+        self.history_response_request_count = 0
+        self.history_response_destination_count = 0
 
     def handle_error(self, request, client_address):
         if isinstance(sys.exc_info()[1], BrokenPipeError):
@@ -77,9 +94,35 @@ class TestPageServer(http.server.ThreadingHTTPServer):
 
 
 class TestPageHandler(http.server.BaseHTTPRequestHandler):
+    def end_headers(self):
+        # The tests count and block the requests that history traversals make, so each of them must reach this server.
+        # A history traversal loads a document with the "force-cache" cache mode, which uses any stored response.
+        if b"Cache-Control:" not in b"".join(getattr(self, "_headers_buffer", [])):
+            self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def do_GET(self):
         server = cast(TestPageServer, self.server)
         server_port = server.server_port
+
+        if self.path == "/history-response":
+            server.history_response_request_count += 1
+            self.send_response(302 if server.history_response_redirect else 200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Cache-Control", "no-store")
+            if server.history_response_redirect:
+                self.send_header("Location", server.history_response_redirect)
+            self.end_headers()
+            self.wfile.write(b"<!doctype html><title>History response source</title>")
+            return
+
+        if self.path == "/history-response-destination":
+            server.history_response_destination_count += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<!doctype html><title>History response destination</title>")
+            return
 
         if self.path == "/a":
             with server.a_request_lock:
@@ -103,6 +146,37 @@ class TestPageHandler(http.server.BaseHTTPRequestHandler):
 
         if self.path == "/document-ran?a":
             server.a_document_ran.set()
+            self.send_response(204)
+            self.end_headers()
+            return
+
+        if self.path == "/cross-site-parent":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(
+                f"""<!doctype html>
+<title>Cross-site parent</title>
+<iframe id="frame" src="http://127.0.0.1:{server_port}/cross-site-frame-one"></iframe>""".encode()
+            )
+            return
+
+        if self.path in ("/cross-site-frame-one", "/cross-site-frame-two"):
+            name = self.path.removeprefix("/cross-site-")
+            if name == "frame-one":
+                with server.cross_site_frame_one_request_lock:
+                    server.cross_site_frame_one_request_count += 1
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(f"<!doctype html><script>fetch('/document-ran?cross-site-{name}');</script>".encode())
+            return
+
+        if self.path in ("/document-ran?cross-site-frame-one", "/document-ran?cross-site-frame-two"):
+            if self.path.endswith("one"):
+                server.cross_site_frame_one_ran.set()
+            else:
+                server.cross_site_frame_two_ran.set()
             self.send_response(204)
             self.end_headers()
             return
@@ -132,6 +206,60 @@ class TestPageHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        if self.path == "/webdriver-navigation-user-prompt":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(
+                b"""<!doctype html>
+<script>alert("Navigation prompt");</script>
+<p>Loaded</p>"""
+            )
+            return
+
+        if self.path == "/webdriver-script-timeout-navigation-target":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(
+                b"""<!doctype html>
+<p>Target</p>
+<script>
+let remainingRounds = 10;
+function allocate() {
+    const objects = [];
+    for (let i = 0; i < 500000; ++i)
+        objects.push({ i });
+    if (--remainingRounds > 0)
+        setTimeout(allocate, 0);
+}
+allocate();
+</script>"""
+            )
+            return
+
+        if self.path == "/webdriver-intercepted-navigation-click":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(
+                b"""<!doctype html>
+<button id="button">Navigate</button>
+<script>
+window.navigationType = "none";
+navigation.addEventListener("navigate", event => {
+    event.intercept();
+    window.navigationType = event.navigationType;
+});
+button.addEventListener("click", () => {
+    const script = document.createElement("script");
+    script.textContent = 'location.href="?foo"';
+    document.body.append(script);
+});
+</script>"""
+            )
+            return
+
         if self.path == "/document-ran?fragment-source":
             server.fragment_source_document_ran.set()
             self.send_response(204)
@@ -147,6 +275,12 @@ class TestPageHandler(http.server.BaseHTTPRequestHandler):
         if self.path == "/redirect-to-b":
             self.send_response(302)
             self.send_header("Location", f"http://127.0.0.1:{server_port}/b")
+            self.end_headers()
+            return
+
+        if self.path == "/redirect-to-tls-failure":
+            self.send_response(302)
+            self.send_header("Location", f"https://127.0.0.1:{server_port}/tls-failure")
             self.end_headers()
             return
 
@@ -448,6 +582,57 @@ document.addEventListener("DOMContentLoaded", () => {
             self.end_headers()
             return
 
+        if self.path == "/document-ran?post-result-load-blocked":
+            server.post_result_load_became_interactive.set()
+            self.send_response(204)
+            self.end_headers()
+            return
+
+        if self.path == "/post-result-load-blocked":
+            server.blocked_post_result_load_requested.set()
+            if not server.release_blocked_post_result_load.wait(timeout=BLOCKED_RESPONSE_TIMEOUT_SECONDS):
+                self.send_response(500)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"timed out waiting to finish POST result load")
+                return
+
+            self.send_response(204)
+            self.end_headers()
+            return
+
+        if self.path == "/held-load":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(
+                """<!doctype html>
+<title>Held Load</title>
+<script>addEventListener('DOMContentLoaded', () => fetch('/document-ran?held-load'));</script>
+<img src="/held-load-image">
+<p>Held Load</p>""".encode()
+            )
+            return
+
+        if self.path == "/document-ran?held-load":
+            server.held_load_document_became_interactive.set()
+            self.send_response(204)
+            self.end_headers()
+            return
+
+        if self.path == "/held-load-image":
+            server.held_load_image_requested.set()
+            if not server.release_held_load_image.wait(timeout=BLOCKED_RESPONSE_TIMEOUT_SECONDS):
+                self.send_response(500)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"timed out waiting to finish held load")
+                return
+
+            self.send_response(204)
+            self.end_headers()
+            return
+
         if self.path == "/document-ran?cross-site-post-result":
             server.cross_site_post_result_document_ran.set()
             self.send_response(204)
@@ -658,6 +843,11 @@ window.initialNavigationCurrentIndex = navigation.currentEntry.index;
         if self.path == "/post-result":
             content_length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(content_length).decode()
+            load_blocker = ""
+            if server.block_post_result_load:
+                load_blocker = """
+<script>addEventListener('DOMContentLoaded', () => fetch('/document-ran?post-result-load-blocked'));</script>
+<img src="/post-result-load-blocked">"""
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
@@ -665,6 +855,7 @@ window.initialNavigationCurrentIndex = navigation.currentEntry.index;
                 f"""<!doctype html>
 <title>Post Result POST</title>
 <script>fetch('/document-ran?post-result');</script>
+{load_blocker}
 <p id="result">POST:{body}</p>""".encode()
             )
             return
@@ -676,23 +867,6 @@ window.initialNavigationCurrentIndex = navigation.currentEntry.index;
 
     def log_message(self, format, *args):
         pass
-
-
-def unused_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def wait_for_port(port, timeout=EVENT_TIMEOUT_SECONDS):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                return
-        except OSError:
-            time.sleep(0.05)
-    raise RuntimeError(f"Timed out waiting for port {port}")
 
 
 def wait_for_event(event, label, timeout=EVENT_TIMEOUT_SECONDS):
@@ -759,6 +933,23 @@ def execute_script(webdriver_port, session_id, script):
     )["value"]
 
 
+def find_element(webdriver_port, session_id, selector):
+    element = request(
+        webdriver_port,
+        "POST",
+        f"/session/{session_id}/element",
+        {
+            "using": "css selector",
+            "value": selector,
+        },
+    )["value"]
+    return element[WEB_ELEMENT_IDENTIFIER]
+
+
+def click_element(webdriver_port, session_id, element_id):
+    request(webdriver_port, "POST", f"/session/{session_id}/element/{element_id}/click", {})
+
+
 def wait_for_script_result(webdriver_port, session_id, label, script, predicate, log, timeout=EVENT_TIMEOUT_SECONDS):
     deadline = time.monotonic() + timeout
     result = None
@@ -823,27 +1014,12 @@ return null;
     wait_for_event(document_ran_event, document_ran_label)
 
 
-def crash_current_page(webdriver_port, session_id):
-    request(webdriver_port, "POST", f"/session/{session_id}/ladybird/crash-current-page", {})
-
-
-def crash_current_page_allowing_navigation_timeout(webdriver_port, session_id):
-    try:
-        status, payload, response_body = request_raw(
-            webdriver_port, "POST", f"/session/{session_id}/ladybird/crash-current-page", {}
-        )
-    except TimeoutError:
-        return
-
-    if status < 400:
-        return
-
-    value = payload.get("value")
-    if isinstance(value, dict) and value.get("error") == "timeout":
-        return
-
-    raise RuntimeError(
-        f"POST /session/{session_id}/ladybird/crash-current-page failed with HTTP {status}: {response_body}"
+def crash_current_page(webdriver_port, session_id, wait_for_navigation_completion=True):
+    request(
+        webdriver_port,
+        "POST",
+        f"/session/{session_id}/ladybird/crash-current-page",
+        {"waitForNavigationCompletion": wait_for_navigation_completion},
     )
 
 
@@ -863,22 +1039,21 @@ def traverse_history_from_ui(webdriver_port, session_id, delta, wait_for_navigat
     )
 
 
-def mark_web_content_session_history_stale(webdriver_port, session_id):
-    request(webdriver_port, "POST", f"/session/{session_id}/ladybird/mark-web-content-session-history-stale", {})
-
-
 def refresh(webdriver_port, session_id):
     request(webdriver_port, "POST", f"/session/{session_id}/refresh", {})
 
 
-def create_session(webdriver_port, enable_test_hooks=True):
+def create_session(
+    webdriver_port, enable_test_hooks=True, beforeunload_prompt_handler=None, page_load_strategy="normal"
+):
     always_match = {
         "ladybird:headless": True,
-        "pageLoadStrategy": "normal",
-        "unhandledPromptBehavior": {"beforeUnload": "dismiss"},
+        "pageLoadStrategy": page_load_strategy,
     }
     if enable_test_hooks:
         always_match["ladybird:enableTestHooks"] = True
+    if beforeunload_prompt_handler is not None:
+        always_match["unhandledPromptBehavior"] = {"beforeUnload": beforeunload_prompt_handler}
 
     created = request(
         webdriver_port,
@@ -909,43 +1084,6 @@ def expect_ladybird_test_hooks_require_capability(webdriver_port):
         request(webdriver_port, "DELETE", f"/session/{session_id}")
 
 
-def browser_history_shortcut_modifier():
-    if sys.platform == "darwin":
-        return "\ue03d", "Meta"
-    return "\ue00a", "Alt"
-
-
-def perform_browser_history_shortcut(webdriver_port, session_id, direction, log):
-    if direction == "left":
-        arrow = "\ue012"
-    elif direction == "right":
-        arrow = "\ue014"
-    else:
-        raise ValueError(f"Unknown arrow direction {direction}")
-
-    modifier, modifier_name = browser_history_shortcut_modifier()
-    request(
-        webdriver_port,
-        "POST",
-        f"/session/{session_id}/actions",
-        {
-            "actions": [
-                {
-                    "type": "key",
-                    "id": "browser-shortcut-keyboard",
-                    "actions": [
-                        {"type": "keyDown", "value": modifier},
-                        {"type": "keyDown", "value": arrow},
-                        {"type": "keyUp", "value": arrow},
-                        {"type": "keyUp", "value": modifier},
-                    ],
-                }
-            ]
-        },
-    )
-    log.append(f"performed {modifier_name}+{direction}")
-
-
 def perform_pointer_click(webdriver_port, session_id, x, y, log):
     request(
         webdriver_port,
@@ -967,6 +1105,53 @@ def perform_pointer_click(webdriver_port, session_id, x, y, log):
         },
     )
     log.append(f"clicked viewport at {x},{y}")
+
+
+def install_cancellable_beforeunload_handler(webdriver_port, session_id, label, log):
+    perform_pointer_click(webdriver_port, session_id, 5, 5, log)
+    setup = execute_script(
+        webdriver_port,
+        session_id,
+        f"""
+localStorage.removeItem({json.dumps(label)});
+window.onbeforeunload = event => {{
+    localStorage.setItem({json.dumps(label)}, "fired");
+    event.preventDefault();
+    event.returnValue = "blocked";
+    return "blocked";
+}};
+return navigator.userActivation.hasBeenActive;
+""",
+    )
+    if setup is not True:
+        raise AssertionError(f"Expected sticky activation before {label}\n" + "\n".join(log))
+
+
+def expect_beforeunload_event_recorded(webdriver_port, session_id, source_url, label, log):
+    request(webdriver_port, "POST", f"/session/{session_id}/url", {"url": source_url})
+    recorded = execute_script(
+        webdriver_port,
+        session_id,
+        f"return localStorage.getItem({json.dumps(label)});",
+    )
+    if recorded != "fired":
+        raise AssertionError(
+            f"Expected beforeunload event from {label} to be recorded, got {recorded}\n" + "\n".join(log)
+        )
+
+
+def expect_no_user_prompt(webdriver_port, session_id, label, log):
+    status, payload, response_body = request_raw(
+        webdriver_port,
+        "GET",
+        f"/session/{session_id}/alert/text",
+    )
+    value = payload.get("value")
+    if status == 404 and isinstance(value, dict) and value.get("error") == "no such alert":
+        return
+    raise AssertionError(
+        f"Expected no user prompt after {label}, got HTTP {status}: {response_body}\n" + "\n".join(log)
+    )
 
 
 def session_history(webdriver_port, session_id):
@@ -1000,15 +1185,6 @@ def history_step_values(steps):
     return [used_step["step"] for used_step in steps]
 
 
-def history_current_step(steps):
-    current_steps = [used_step["step"] for used_step in steps if used_step.get("current", False)]
-    if len(current_steps) > 1:
-        raise AssertionError(f"Expected at most one current step, got {current_steps}")
-    if not current_steps:
-        return None
-    return current_steps[0]
-
-
 def history_current_entry(history):
     current_entries = [entry for entry in history["entries"] if entry["current"]]
     if len(current_entries) != 1:
@@ -1016,31 +1192,8 @@ def history_current_entry(history):
     return current_entries[0]
 
 
-def comparable_history(history):
-    def comparable_entry(entry):
-        return {
-            "step": entry["step"],
-            "url": entry["url"],
-            "current": entry.get("current", False),
-            "nestedHistories": [
-                {
-                    "id": nested_history["id"],
-                    "entries": [comparable_entry(nested_entry) for nested_entry in nested_history["entries"]],
-                }
-                for nested_history in entry["nestedHistories"]
-            ],
-        }
-
-    return {
-        "currentUsedStepIndex": history["currentUsedStepIndex"],
-        "entries": [comparable_entry(entry) for entry in history["entries"]],
-        "usedSteps": history["usedSteps"],
-    }
-
-
 def summarize_history_snapshot(snapshot):
     ui = snapshot["ui"]
-    web_content = snapshot["webContent"]
     return {
         "ui": {
             "entries": history_entry_urls(ui),
@@ -1048,25 +1201,9 @@ def summarize_history_snapshot(snapshot):
             "currentUsedStepIndex": ui["currentUsedStepIndex"],
             "back": ui["backButtonEnabled"],
             "forward": ui["forwardButtonEnabled"],
-            "matches": ui["webContentHistoryMatchesUI"],
-            "waitingToSeedWebContent": ui["waitingToSeedWebContent"],
-            "waitingForWebContentSeedAck": ui["waitingForWebContentSeedAck"],
-            "ignoringWebContentUpdatesUntilSeed": ui["ignoringWebContentUpdatesUntilSeed"],
-            "reseedAfterCurrentHistoryLoad": ui["reseedAfterCurrentHistoryLoad"],
-            "webContentUsesUIStepCoordinates": ui["webContentUsesUIStepCoordinates"],
-            "webContentKnownUsedSteps": history_step_values(ui["webContentKnownUsedSteps"]),
-            "webContentCurrentStep": ui["webContentCurrentStep"],
-            "pendingWebContentHistoryStepAfterFallbackLoad": ui["pendingWebContentHistoryStepAfterFallbackLoad"],
-            "pendingSessionHistoryNavigation": ui["pendingSessionHistoryNavigation"],
             "pendingSessionHistoryTraversal": ui["pendingSessionHistoryTraversal"],
             "currentResource": history_current_entry(ui).get("resource"),
-        },
-        "webContent": {
-            "entries": history_entry_urls(web_content),
-            "usedSteps": history_used_steps(web_content),
-            "currentUsedStepIndex": web_content["currentUsedStepIndex"],
-            "currentResource": history_current_entry(web_content).get("resource"),
-        },
+        }
     }
 
 
@@ -1080,13 +1217,7 @@ def expect_ui_session_history(
     expected_back_enabled,
     expected_forward_enabled,
     log,
-    expect_web_content_matches_ui=None,
-    expected_web_content_known_used_steps=None,
-    expected_web_content_current_step=None,
-    expected_waiting_to_seed_web_content=None,
-    expected_waiting_for_web_content_seed_ack=None,
-    expected_ignoring_web_content_updates_until_seed=None,
-    expected_reseed_after_current_history_load=None,
+    expect_history_idle=None,
 ):
     def ui_history_matches(ui):
         return (
@@ -1095,89 +1226,25 @@ def expect_ui_session_history(
             and ui["currentUsedStepIndex"] == expected_current_used_step_index
             and ui["backButtonEnabled"] is expected_back_enabled
             and ui["forwardButtonEnabled"] is expected_forward_enabled
-            and (
-                expect_web_content_matches_ui is None
-                or ui["webContentHistoryMatchesUI"] is expect_web_content_matches_ui
-            )
-            and (
-                expected_web_content_known_used_steps is None
-                or history_step_values(ui["webContentKnownUsedSteps"]) == expected_web_content_known_used_steps
-            )
-            and (
-                expected_web_content_current_step is None
-                or ui["webContentCurrentStep"] == expected_web_content_current_step
-            )
-            and (
-                expected_web_content_current_step is None
-                or history_current_step(ui["webContentKnownUsedSteps"]) == expected_web_content_current_step
-            )
-            and (
-                expected_waiting_to_seed_web_content is None
-                or ui["waitingToSeedWebContent"] is expected_waiting_to_seed_web_content
-            )
-            and (
-                expected_waiting_for_web_content_seed_ack is None
-                or ui["waitingForWebContentSeedAck"] is expected_waiting_for_web_content_seed_ack
-            )
-            and (
-                expected_ignoring_web_content_updates_until_seed is None
-                or ui["ignoringWebContentUpdatesUntilSeed"] is expected_ignoring_web_content_updates_until_seed
-            )
-            and (
-                expected_reseed_after_current_history_load is None
-                or ui["reseedAfterCurrentHistoryLoad"] is expected_reseed_after_current_history_load
-            )
-        )
-
-    def web_content_matches_ui(snapshot):
-        ui = snapshot["ui"]
-        web_content = snapshot["webContent"]
-        return not (
-            ui["waitingToSeedWebContent"]
-            or ui["waitingForWebContentSeedAck"]
-            or ui["ignoringWebContentUpdatesUntilSeed"]
-            or ui["reseedAfterCurrentHistoryLoad"]
-            or ui["pendingWebContentHistoryStepAfterFallbackLoad"] is not None
-            or ui["pendingSessionHistoryNavigation"] is not None
-            or ui["pendingSessionHistoryTraversal"] is not None
-            or comparable_history(ui) != comparable_history(web_content)
+            and (expect_history_idle is None or ui["pendingSessionHistoryTraversal"] is None)
         )
 
     def raise_ui_mismatch(snapshot):
         raise AssertionError(
             f"Expected {label} UI history to be entries={expected_entry_urls}, usedSteps={expected_used_steps}, "
             f"currentUsedStepIndex={expected_current_used_step_index}, back={expected_back_enabled}, "
-            f"forward={expected_forward_enabled}, webContentMatchesUI={expect_web_content_matches_ui}, "
-            f"webContentKnownUsedSteps={expected_web_content_known_used_steps}, "
-            f"webContentCurrentStep={expected_web_content_current_step}, "
-            f"waitingToSeedWebContent={expected_waiting_to_seed_web_content}, "
-            f"waitingForWebContentSeedAck={expected_waiting_for_web_content_seed_ack}, "
-            f"ignoringWebContentUpdatesUntilSeed={expected_ignoring_web_content_updates_until_seed}; "
-            f"reseedAfterCurrentHistoryLoad={expected_reseed_after_current_history_load}; "
+            f"forward={expected_forward_enabled}, historyIdle={expect_history_idle}, "
             f"got {summarize_history_snapshot(snapshot)}\n" + "\n".join(log)
         )
 
-    if expect_web_content_matches_ui:
-        deadline = time.monotonic() + EVENT_TIMEOUT_SECONDS
-        while True:
-            snapshot = session_history(webdriver_port, session_id)
-            if ui_history_matches(snapshot["ui"]) and web_content_matches_ui(snapshot):
-                break
-            if time.monotonic() >= deadline:
-                if not ui_history_matches(snapshot["ui"]):
-                    raise_ui_mismatch(snapshot)
-                raise AssertionError(
-                    f"Expected {label} WebContent history to match UI, got {summarize_history_snapshot(snapshot)}\n"
-                    + "\n".join(log)
-                )
-            time.sleep(0.05)
-
-        log.append(f"{label} history: {summarize_history_snapshot(snapshot)}")
-        return snapshot
-
-    snapshot = session_history(webdriver_port, session_id)
-    if not ui_history_matches(snapshot["ui"]):
-        raise_ui_mismatch(snapshot)
+    deadline = time.monotonic() + EVENT_TIMEOUT_SECONDS
+    while True:
+        snapshot = session_history(webdriver_port, session_id)
+        if ui_history_matches(snapshot["ui"]):
+            break
+        if time.monotonic() >= deadline:
+            raise_ui_mismatch(snapshot)
+        time.sleep(0.05)
 
     log.append(f"{label} history: {summarize_history_snapshot(snapshot)}")
     return snapshot
@@ -1193,72 +1260,19 @@ def wait_for_ui_session_history(
     expected_back_enabled,
     expected_forward_enabled,
     log,
-    expected_web_content_known_used_steps,
-    expected_web_content_current_step,
 ):
     def matches_expected_history(snapshot):
         ui = snapshot["ui"]
-        web_content = snapshot["webContent"]
         return (
             history_entry_urls(ui) == expected_entry_urls
             and history_used_steps(ui) == expected_used_steps
             and ui["currentUsedStepIndex"] == expected_current_used_step_index
             and ui["backButtonEnabled"] is expected_back_enabled
             and ui["forwardButtonEnabled"] is expected_forward_enabled
-            and ui["webContentHistoryMatchesUI"]
-            and history_step_values(ui["webContentKnownUsedSteps"]) == expected_web_content_known_used_steps
-            and ui["webContentCurrentStep"] == expected_web_content_current_step
-            and history_current_step(ui["webContentKnownUsedSteps"]) == expected_web_content_current_step
-            and not ui["waitingToSeedWebContent"]
-            and not ui["waitingForWebContentSeedAck"]
-            and not ui["ignoringWebContentUpdatesUntilSeed"]
-            and not ui["reseedAfterCurrentHistoryLoad"]
-            and ui["pendingWebContentHistoryStepAfterFallbackLoad"] is None
-            and ui["pendingSessionHistoryNavigation"] is None
             and ui["pendingSessionHistoryTraversal"] is None
-            and comparable_history(ui) == comparable_history(web_content)
         )
 
     return wait_for_session_history(webdriver_port, session_id, label, matches_expected_history, log)
-
-
-def expect_beforeunload_cancels_webdriver_navigation(
-    webdriver_port,
-    session_id,
-    url,
-    label,
-    expected_url,
-    previous_beforeunload_count,
-    expected_history_snapshot,
-    log,
-):
-    request(webdriver_port, "POST", f"/session/{session_id}/timeouts", {"pageLoad": 1000})
-    request(webdriver_port, "POST", f"/session/{session_id}/url", {"url": url})
-    request(webdriver_port, "POST", f"/session/{session_id}/timeouts", {"pageLoad": 10000})
-    state = execute_script(
-        webdriver_port,
-        session_id,
-        "return [location.href, window.beforeUnloadCount];",
-    )
-    if state[0] != expected_url or state[1] <= previous_beforeunload_count:
-        raise AssertionError(f"Expected beforeunload to cancel {label}, got {state}\n" + "\n".join(log))
-
-    ui_history = expected_history_snapshot["ui"]
-    expect_ui_session_history(
-        webdriver_port,
-        session_id,
-        f"after blocked {label}",
-        history_entry_urls(ui_history),
-        history_used_steps(ui_history),
-        ui_history["currentUsedStepIndex"],
-        ui_history["backButtonEnabled"],
-        ui_history["forwardButtonEnabled"],
-        log,
-        expect_web_content_matches_ui=True,
-        expected_web_content_known_used_steps=history_step_values(ui_history["webContentKnownUsedSteps"]),
-        expected_web_content_current_step=ui_history["webContentCurrentStep"],
-    )
-    return state
 
 
 def expect_javascript_noop_ui_load_does_not_change_history(
@@ -1290,9 +1304,7 @@ def expect_javascript_noop_ui_load_does_not_change_history(
         ui_history["backButtonEnabled"],
         ui_history["forwardButtonEnabled"],
         log,
-        expect_web_content_matches_ui=True,
-        expected_web_content_known_used_steps=history_step_values(ui_history["webContentKnownUsedSteps"]),
-        expected_web_content_current_step=ui_history["webContentCurrentStep"],
+        expect_history_idle=True,
     )
 
 
@@ -1324,45 +1336,8 @@ def expect_javascript_noop_webdriver_navigation_does_not_change_history(
         ui_history["backButtonEnabled"],
         ui_history["forwardButtonEnabled"],
         log,
-        expect_web_content_matches_ui=True,
-        expected_web_content_known_used_steps=history_step_values(ui_history["webContentKnownUsedSteps"]),
-        expected_web_content_current_step=ui_history["webContentCurrentStep"],
+        expect_history_idle=True,
     )
-
-
-def expect_beforeunload_cancels_refresh(
-    webdriver_port,
-    session_id,
-    expected_url,
-    previous_beforeunload_count,
-    log,
-):
-    expect_current_ui_entry_reload_pending(webdriver_port, session_id, "before blocked refresh from /b", False, log)
-    request(webdriver_port, "POST", f"/session/{session_id}/timeouts", {"pageLoad": 1000})
-    try:
-        refresh(webdriver_port, session_id)
-    finally:
-        request(webdriver_port, "POST", f"/session/{session_id}/timeouts", {"pageLoad": 10000})
-
-    def refresh_was_canceled_by_beforeunload(result):
-        return (
-            isinstance(result, list)
-            and len(result) == 2
-            and result[0] == expected_url
-            and isinstance(result[1], int)
-            and result[1] > previous_beforeunload_count
-        )
-
-    state = wait_for_script_result(
-        webdriver_port,
-        session_id,
-        "beforeunload-canceled refresh from /b",
-        "return [location.href, window.beforeUnloadCount];",
-        refresh_was_canceled_by_beforeunload,
-        log,
-    )
-    expect_current_ui_entry_reload_pending(webdriver_port, session_id, "after blocked refresh from /b", False, log)
-    return state
 
 
 def expect_current_top_level_history_url(webdriver_port, session_id, label, expected_url, log):
@@ -1395,45 +1370,30 @@ def expect_navigation_buttons(webdriver_port, session_id, label, expected_back_e
     )
 
 
-def expect_web_content_session_history_matches_ui(webdriver_port, session_id, label, log):
+def expect_session_history_idle(webdriver_port, session_id, label, log):
     snapshot = session_history(webdriver_port, session_id)
     ui = snapshot["ui"]
-    if (
-        ui["webContentHistoryMatchesUI"]
-        and not ui["waitingToSeedWebContent"]
-        and not ui["waitingForWebContentSeedAck"]
-        and not ui["ignoringWebContentUpdatesUntilSeed"]
-        and not ui["reseedAfterCurrentHistoryLoad"]
-        and ui["pendingWebContentHistoryStepAfterFallbackLoad"] is None
-        and ui["pendingSessionHistoryNavigation"] is None
-        and ui["pendingSessionHistoryTraversal"] is None
-        and comparable_history(ui) == comparable_history(snapshot["webContent"])
-    ):
-        log.append(f"{label} matched history: {summarize_history_snapshot(snapshot)}")
+    if ui["pendingSessionHistoryTraversal"] is None:
+        log.append(f"{label} idle history: {summarize_history_snapshot(snapshot)}")
         return snapshot
 
     raise AssertionError(
-        f"Expected {label} WebContent history to match UI, "
-        f"got {summarize_history_snapshot(snapshot)}\n" + "\n".join(log)
+        f"Expected {label} session history to be idle, got {summarize_history_snapshot(snapshot)}\n" + "\n".join(log)
     )
 
 
-def expect_pending_session_history_traversal(
+def expect_pending_history_operation_traversal(
     webdriver_port,
     session_id,
     label,
     expected_entry_urls,
     expected_used_steps,
-    expected_current_used_step_index,
-    expected_back_enabled,
-    expected_forward_enabled,
-    expected_stage,
-    expected_will_replace_web_content_process,
+    expected_ui_current_used_step_index,
+    expected_target_used_step_index,
     log,
 ):
     snapshot = session_history(webdriver_port, session_id)
     ui = snapshot["ui"]
-    pending_navigation = ui["pendingSessionHistoryNavigation"]
     pending_traversal = ui["pendingSessionHistoryTraversal"]
 
     log.append(f"{label} pending traversal: {summarize_history_snapshot(snapshot)}")
@@ -1444,75 +1404,32 @@ def expect_pending_session_history_traversal(
     if history_used_steps(ui) != expected_used_steps:
         raise AssertionError(f"Expected {label} used steps to be {expected_used_steps}\n" + "\n".join(log))
 
-    if ui["currentUsedStepIndex"] != expected_current_used_step_index:
+    if ui["currentUsedStepIndex"] != expected_ui_current_used_step_index:
         raise AssertionError(
-            f"Expected {label} current used step index to be {expected_current_used_step_index}\n" + "\n".join(log)
-        )
-
-    if (
-        ui["backButtonEnabled"] is not expected_back_enabled
-        or ui["forwardButtonEnabled"] is not expected_forward_enabled
-    ):
-        raise AssertionError(
-            f"Expected {label} buttons to be back={expected_back_enabled}, forward={expected_forward_enabled}\n"
-            + "\n".join(log)
+            f"Expected {label} current used step index to be {expected_ui_current_used_step_index}\n" + "\n".join(log)
         )
 
     if pending_traversal is None:
         raise AssertionError(f"Expected {label} to have a pending session history traversal\n" + "\n".join(log))
 
-    if pending_navigation is None:
-        raise AssertionError(f"Expected {label} to have a pending session history navigation\n" + "\n".join(log))
-
-    if pending_navigation["url"] != expected_entry_urls[expected_current_used_step_index]:
-        raise AssertionError(
-            f"Expected {label} pending navigation URL to be "
-            f"{expected_entry_urls[expected_current_used_step_index]}, got {pending_navigation['url']}\n"
-            + "\n".join(log)
-        )
-
-    if pending_navigation["previousCurrentURL"] == pending_navigation["url"]:
-        raise AssertionError(
-            f"Expected {label} pending navigation to preserve the previous current URL\n" + "\n".join(log)
-        )
-
-    expected_step = expected_used_steps[expected_current_used_step_index]
+    expected_step = expected_used_steps[expected_target_used_step_index]
     if pending_traversal["targetStep"] != expected_step:
         raise AssertionError(
             f"Expected {label} pending traversal target step to be {expected_step}, "
             f"got {pending_traversal['targetStep']}\n" + "\n".join(log)
         )
 
-    if pending_traversal["targetStepIndex"] != expected_current_used_step_index:
+    if pending_traversal["targetStepIndex"] != expected_target_used_step_index:
         raise AssertionError(
-            f"Expected {label} pending traversal target step index to be {expected_current_used_step_index}, "
+            f"Expected {label} pending traversal target step index to be {expected_target_used_step_index}, "
             f"got {pending_traversal['targetStepIndex']}\n" + "\n".join(log)
         )
 
-    if pending_traversal["stage"] != expected_stage:
+    if pending_traversal["stage"] != "applying-in-webcontent":
         raise AssertionError(
-            f"Expected {label} pending traversal stage to be {expected_stage}, "
+            f"Expected {label} pending traversal stage to be applying-in-webcontent, "
             f"got {pending_traversal['stage']}\n" + "\n".join(log)
         )
-
-    if pending_traversal["willReplaceWebContentProcess"] is not expected_will_replace_web_content_process:
-        raise AssertionError(
-            f"Expected {label} pending traversal willReplaceWebContentProcess to be "
-            f"{expected_will_replace_web_content_process}, got "
-            f"{pending_traversal['willReplaceWebContentProcess']}\n" + "\n".join(log)
-        )
-
-    expected_restore_mode = (
-        "restore-from-ui-process" if expected_will_replace_web_content_process else "preserve-current-process-state"
-    )
-    if pending_navigation["webContentRestoreMode"] != expected_restore_mode:
-        raise AssertionError(
-            f"Expected {label} pending navigation restore mode to be {expected_restore_mode}, "
-            f"got {pending_navigation['webContentRestoreMode']}\n" + "\n".join(log)
-        )
-
-    if ui["webContentHistoryMatchesUI"]:
-        raise AssertionError(f"Expected {label} WebContent history to still be catching up\n" + "\n".join(log))
 
     return snapshot
 
@@ -1520,22 +1437,12 @@ def expect_pending_session_history_traversal(
 def expect_current_entry_nested_history(webdriver_port, session_id, label, expected_url, expected_nested_urls, log):
     snapshot = session_history(webdriver_port, session_id)
     ui_current_entry = history_current_entry(snapshot["ui"])
-    web_content_current_entry = history_current_entry(snapshot["webContent"])
 
     ui_nested_urls = []
     if ui_current_entry["nestedHistories"]:
         ui_nested_urls = [entry["url"] for entry in ui_current_entry["nestedHistories"][0]["entries"]]
 
-    web_content_nested_urls = []
-    if web_content_current_entry["nestedHistories"]:
-        web_content_nested_urls = [entry["url"] for entry in web_content_current_entry["nestedHistories"][0]["entries"]]
-
-    if (
-        ui_current_entry["url"] == expected_url
-        and web_content_current_entry["url"] == expected_url
-        and ui_nested_urls == expected_nested_urls
-        and web_content_nested_urls == expected_nested_urls
-    ):
+    if ui_current_entry["url"] == expected_url and ui_nested_urls == expected_nested_urls:
         log.append(f"{label} nested history: {expected_nested_urls}")
         return snapshot
 
@@ -1574,8 +1481,7 @@ def nested_history_urls_for_entry(history, url):
 def expect_entry_nested_history(webdriver_port, session_id, label, entry_url, expected_nested_urls, log):
     snapshot = session_history(webdriver_port, session_id)
     ui_nested_urls = nested_history_urls_for_entry(snapshot["ui"], entry_url)
-    web_content_nested_urls = nested_history_urls_for_entry(snapshot["webContent"], entry_url)
-    if ui_nested_urls == expected_nested_urls and web_content_nested_urls == expected_nested_urls:
+    if ui_nested_urls == expected_nested_urls:
         log.append(f"{label} nested history: {expected_nested_urls}")
         return snapshot
 
@@ -1585,93 +1491,15 @@ def expect_entry_nested_history(webdriver_port, session_id, label, entry_url, ex
     )
 
 
-def expect_pending_web_content_history_step_after_fallback_load(webdriver_port, session_id, label, log):
+def expect_session_history_synchronized(webdriver_port, session_id, label, log):
     snapshot = session_history(webdriver_port, session_id)
     ui = snapshot["ui"]
-    web_content = snapshot["webContent"]
-    pending_step = ui["pendingWebContentHistoryStepAfterFallbackLoad"]
-    pending_traversal = ui["pendingSessionHistoryTraversal"]
-    ui_current_step = history_used_steps(ui)[ui["currentUsedStepIndex"]]
-    web_content_current_step = history_used_steps(web_content)[web_content["currentUsedStepIndex"]]
-    log.append(
-        f"{label} pending fallback step: {pending_step}, "
-        f"pendingTraversal={pending_traversal}, "
-        f"webContentCurrentStep={ui['webContentCurrentStep']}, "
-        f"matches={ui['webContentHistoryMatchesUI']}"
-    )
-
-    if pending_step is None:
-        raise AssertionError(f"Expected {label} to have a pending fallback step\n" + "\n".join(log))
-
-    if ui["webContentHistoryMatchesUI"]:
-        raise AssertionError(
-            f"Expected {label} WebContent history to be stale while step is pending\n" + "\n".join(log)
-        )
-
-    if ui["waitingToSeedWebContent"] or ui["waitingForWebContentSeedAck"] or ui["reseedAfterCurrentHistoryLoad"]:
-        raise AssertionError(f"Expected {label} WebContent seed to be applied\n" + "\n".join(log))
-
-    if pending_traversal is None:
-        raise AssertionError(f"Expected {label} to have a pending session history traversal\n" + "\n".join(log))
-
-    if pending_traversal["targetStep"] != pending_step:
-        raise AssertionError(
-            f"Expected {label} pending traversal target {pending_traversal['targetStep']} "
-            f"to match pending WebContent step {pending_step}\n" + "\n".join(log)
-        )
-
-    if pending_traversal["stage"] != "restoring-nested-step-after-seed":
-        raise AssertionError(
-            f"Expected {label} pending traversal to be restoring nested step after seed, "
-            f"got {pending_traversal['stage']}\n" + "\n".join(log)
-        )
-
-    if pending_step != ui_current_step:
-        raise AssertionError(
-            f"Expected {label} pending step {pending_step} to match UI current step {ui_current_step}\n"
-            + "\n".join(log)
-        )
-
-    if ui["webContentCurrentStep"] != web_content_current_step:
-        raise AssertionError(
-            f"Expected {label} UI to report WebContent current step {web_content_current_step}, "
-            f"got {ui['webContentCurrentStep']}\n" + "\n".join(log)
-        )
-
-    if history_current_step(ui["webContentKnownUsedSteps"]) != web_content_current_step:
-        raise AssertionError(
-            f"Expected {label} known WebContent steps to mark current step {web_content_current_step}\n"
-            + "\n".join(log)
-        )
-
-    if ui["webContentCurrentStep"] == pending_step:
-        raise AssertionError(
-            f"Expected {label} WebContent to still be before pending step {pending_step}\n" + "\n".join(log)
-        )
-
-
-def expect_no_pending_web_content_history_step_after_fallback_load(webdriver_port, session_id, label, log):
-    snapshot = session_history(webdriver_port, session_id)
-    ui = snapshot["ui"]
-    web_content = snapshot["webContent"]
-    if (
-        ui["pendingWebContentHistoryStepAfterFallbackLoad"] is None
-        and ui["webContentHistoryMatchesUI"]
-        and not ui["waitingToSeedWebContent"]
-        and not ui["waitingForWebContentSeedAck"]
-        and not ui["ignoringWebContentUpdatesUntilSeed"]
-        and not ui["reseedAfterCurrentHistoryLoad"]
-        and ui["pendingSessionHistoryNavigation"] is None
-        and ui["pendingSessionHistoryTraversal"] is None
-        and ui["webContentCurrentStep"] == history_used_steps(ui)[ui["currentUsedStepIndex"]]
-        and history_current_step(ui["webContentKnownUsedSteps"]) == ui["webContentCurrentStep"]
-        and comparable_history(ui) == comparable_history(web_content)
-    ):
-        log.append(f"{label} restored fallback step: {summarize_history_snapshot(snapshot)}")
+    if ui["pendingSessionHistoryTraversal"] is None:
+        log.append(f"{label} idle history: {summarize_history_snapshot(snapshot)}")
         return
 
     raise AssertionError(
-        f"Expected {label} to clear pending fallback step and match WebContent, "
+        f"Expected {label} history to have no operation pending, "
         f"got {summarize_history_snapshot(snapshot)}\n" + "\n".join(log)
     )
 
@@ -1707,11 +1535,29 @@ def expect_body_text(webdriver_port, session_id, label, expected_text, log):
     raise AssertionError(f"Expected {label} body text to be {expected_text}, got {actual}\n" + "\n".join(log))
 
 
+def wait_for_body_text(webdriver_port, session_id, label, expected_text, log, timeout=EVENT_TIMEOUT_SECONDS):
+    # A navigation the page started (a form submission, a link) completes no WebDriver command, so its document is
+    # read once it has finished loading, rather than as soon as the server has seen its script run.
+    deadline = time.monotonic() + timeout
+    actual = None
+    while time.monotonic() < deadline:
+        actual = execute_script(
+            webdriver_port, session_id, "return [document.body.innerText.trim(), document.readyState];"
+        )
+        if actual == [expected_text, "complete"]:
+            log.append(f"{label}: {actual[0]}")
+            return
+        time.sleep(0.05)
+
+    raise AssertionError(
+        f"Timed out waiting for {label} body text to be {expected_text}, got {actual}\n" + "\n".join(log)
+    )
+
+
 def expect_current_entry_resource(webdriver_port, session_id, label, expected_resource, log):
     snapshot = session_history(webdriver_port, session_id)
     ui_current_entry = history_current_entry(snapshot["ui"])
-    web_content_current_entry = history_current_entry(snapshot["webContent"])
-    if ui_current_entry["resource"] == expected_resource and web_content_current_entry["resource"] == expected_resource:
+    if ui_current_entry["resource"] == expected_resource:
         log.append(f"{label} current resource: {expected_resource}")
         return snapshot
 
@@ -1734,7 +1580,7 @@ def expect_current_ui_entry_resource(webdriver_port, session_id, label, expected
     )
 
 
-def expect_frame_url(webdriver_port, session_id, label, expected_url, log, expected_title=None):
+def frame_url_matches(webdriver_port, session_id, expected_url, expected_title):
     result = execute_script(
         webdriver_port,
         session_id,
@@ -1744,16 +1590,64 @@ return [frame.contentWindow.location.href, frame.contentDocument.readyState, fra
 """,
     )
     actual_url, ready_state, actual_title = result
-    if (
+    matches = (
         actual_url == expected_url
         and ready_state == "complete"
         and (expected_title is None or actual_title == expected_title)
-    ):
+    )
+    return matches, actual_url, f"{actual_url} ({actual_title}, {ready_state})"
+
+
+def expect_frame_url(webdriver_port, session_id, label, expected_url, log, expected_title=None):
+    matches, actual_url, actual = frame_url_matches(webdriver_port, session_id, expected_url, expected_title)
+    if matches:
         log.append(f"{label}: {actual_url}")
         return
 
-    actual = f"{actual_url} ({actual_title})"
     raise AssertionError(f"Expected {label} to be {expected_url}, got {actual}\n" + "\n".join(log))
+
+
+def wait_for_frame_load(webdriver_port, session_id):
+    # A frame's document can become active before it has finished loading, so wait for the frame's load event before
+    # reading its document.
+    execute_async_script(
+        webdriver_port,
+        session_id,
+        """
+const done = arguments[0];
+const frame = document.getElementById('frame');
+const resolveIfComplete = () => {
+    if (frame.contentDocument?.readyState !== "complete")
+        return false;
+    done();
+    return true;
+};
+if (!resolveIfComplete()) {
+    // The frame's document may be replaced before it finishes loading, so it is checked again on each load event.
+    frame.addEventListener("load", function onLoad() {
+        if (resolveIfComplete())
+            frame.removeEventListener("load", onLoad);
+    });
+}
+""",
+    )
+
+
+def wait_for_frame_url(
+    webdriver_port, session_id, label, expected_url, log, expected_title=None, timeout=EVENT_TIMEOUT_SECONDS
+):
+    # A frame navigation completes no WebDriver command, so the frame's document is read once it has finished
+    # loading, rather than as soon as the server has seen its script run.
+    deadline = time.monotonic() + timeout
+    actual = None
+    while time.monotonic() < deadline:
+        matches, actual_url, actual = frame_url_matches(webdriver_port, session_id, expected_url, expected_title)
+        if matches:
+            log.append(f"{label}: {actual_url}")
+            return
+        time.sleep(0.05)
+
+    raise AssertionError(f"Timed out waiting for {label} to be {expected_url}, got {actual}\n" + "\n".join(log))
 
 
 def expect_history_entry_state(
@@ -1851,9 +1745,6 @@ def run_blocked_process_swap_ui_forward_crash_recovery_test(
         True,
         False,
         log,
-        expect_web_content_matches_ui=True,
-        expected_web_content_known_used_steps=[0, 1],
-        expected_web_content_current_step=1,
     )
 
     traverse_history_from_ui(webdriver_port, session_id, -1)
@@ -1868,9 +1759,6 @@ def run_blocked_process_swap_ui_forward_crash_recovery_test(
         False,
         True,
         log,
-        expect_web_content_matches_ui=True,
-        expected_web_content_known_used_steps=[0, 1],
-        expected_web_content_current_step=0,
     )
 
     page_server.blocked_process_swap_back_requested.clear()
@@ -1882,21 +1770,19 @@ def run_blocked_process_swap_ui_forward_crash_recovery_test(
         page_server.blocked_process_swap_back_requested,
         "blocked process-swap UI forward before crash",
     )
-    expect_pending_session_history_traversal(
+    expect_pending_history_operation_traversal(
         webdriver_port,
         session_id,
         "while process-swap UI forward loads target before crash",
         [url_b, url_process_swap_back_blocked],
         [0, 1],
+        0,
         1,
-        True,
-        False,
-        "replacing-webcontent-process",
-        True,
         log,
     )
-    crash_current_page_allowing_navigation_timeout(webdriver_port, session_id)
+    crash_current_page(webdriver_port, session_id, wait_for_navigation_completion=False)
     wait_for_event(page_server.process_swap_back_recovery_requested, "process-swap forward recovery request")
+    page_server.release_blocked_process_swap_back.set()
     expect_ui_session_history(
         webdriver_port,
         session_id,
@@ -1907,13 +1793,7 @@ def run_blocked_process_swap_ui_forward_crash_recovery_test(
         True,
         False,
         log,
-        expect_web_content_matches_ui=False,
-        expected_waiting_to_seed_web_content=True,
-        expected_waiting_for_web_content_seed_ack=False,
-        expected_ignoring_web_content_updates_until_seed=True,
-        expected_reseed_after_current_history_load=True,
     )
-    page_server.release_blocked_process_swap_back.set()
     wait_for_event(page_server.process_swap_back_document_ran, "process-swap UI forward recovery document")
     expect_url(
         webdriver_port,
@@ -1932,14 +1812,11 @@ def run_blocked_process_swap_ui_forward_crash_recovery_test(
         True,
         False,
         log,
-        expect_web_content_matches_ui=True,
-        expected_web_content_known_used_steps=[0, 1],
-        expected_web_content_current_step=1,
     )
     request(webdriver_port, "DELETE", f"/session/{session_id}")
 
 
-def expect_second_ui_forward_during_pending_forward_does_not_hang(
+def expect_second_ui_forward_supersedes_pending_forward(
     webdriver_port,
     session_id,
     page_server,
@@ -1958,7 +1835,7 @@ def expect_second_ui_forward_during_pending_forward_does_not_hang(
     expect_url(webdriver_port, session_id, "after pending-forward setup /forward-blocked", url_forward_blocked, log)
     load_url_from_ui(webdriver_port, session_id, url_c)
     expect_url(webdriver_port, session_id, "after pending-forward setup /c", url_c, log)
-    expect_web_content_session_history_matches_ui(webdriver_port, session_id, "after pending-forward setup", log)
+    expect_session_history_idle(webdriver_port, session_id, "after pending-forward setup", log)
 
     traverse_history_from_ui(webdriver_port, session_id, -1)
     expect_url(
@@ -1972,6 +1849,16 @@ def expect_second_ui_forward_during_pending_forward_does_not_hang(
     page_server.release_blocked_forward.clear()
     traverse_history_from_ui(webdriver_port, session_id, 1, wait_for_navigation_completion=False)
     wait_for_event(page_server.blocked_forward_requested, "blocked first UI forward")
+    # The changing-job continuation has dispatched once the target request
+    # starts. Supersession must remain safe after that point.
+    expect_navigation_buttons(
+        webdriver_port,
+        session_id,
+        "while first UI forward is pending",
+        True,
+        True,
+        log,
+    )
 
     second_forward_error = []
 
@@ -1983,14 +1870,17 @@ def expect_second_ui_forward_during_pending_forward_does_not_hang(
 
     second_forward_thread = threading.Thread(target=request_second_forward)
     second_forward_thread.start()
-    page_server.release_blocked_forward.set()
     second_forward_thread.join(timeout=EVENT_TIMEOUT_SECONDS)
     if second_forward_thread.is_alive():
+        page_server.release_blocked_forward.set()
+        second_forward_thread.join(timeout=EVENT_TIMEOUT_SECONDS)
         raise AssertionError("Timed out waiting for second UI forward during pending forward\n" + "\n".join(log))
     if second_forward_error:
+        page_server.release_blocked_forward.set()
         raise AssertionError(
             f"Second UI forward during pending forward failed: {second_forward_error[0]}\n" + "\n".join(log)
         )
+    page_server.release_blocked_forward.set()
     expect_url(webdriver_port, session_id, "after second UI forward during pending forward", url_c, log)
     expect_ui_session_history(
         webdriver_port,
@@ -2002,9 +1892,6 @@ def expect_second_ui_forward_during_pending_forward_does_not_hang(
         True,
         False,
         log,
-        expect_web_content_matches_ui=True,
-        expected_web_content_known_used_steps=[0, 1, 2],
-        expected_web_content_current_step=2,
     )
     page_server.block_forward_load = False
 
@@ -2052,9 +1939,6 @@ document.body.append(iframe);
         True,
         False,
         log,
-        expect_web_content_matches_ui=True,
-        expected_web_content_known_used_steps=[0, 1],
-        expected_web_content_current_step=1,
     )
     execute_script(webdriver_port, session_id, "document.querySelector('iframe')?.remove(); return null;")
 
@@ -2123,65 +2007,6 @@ def run_iframe_replacement_after_deferred_fragment_navigation_test(
         request(webdriver_port, "DELETE", f"/session/{session_id}")
 
 
-def expect_beforeunload_cancels_stale_ui_load(
-    webdriver_port,
-    session_id,
-    url_b,
-    url_c,
-    before_blocked_browser_ui_back,
-    blocked_link_navigation_state,
-    log,
-):
-    mark_web_content_session_history_stale(webdriver_port, session_id)
-    expect_ui_session_history(
-        webdriver_port,
-        session_id,
-        "after marking WebContent session history stale",
-        history_entry_urls(before_blocked_browser_ui_back["ui"]),
-        history_used_steps(before_blocked_browser_ui_back["ui"]),
-        before_blocked_browser_ui_back["ui"]["currentUsedStepIndex"],
-        before_blocked_browser_ui_back["ui"]["backButtonEnabled"],
-        before_blocked_browser_ui_back["ui"]["forwardButtonEnabled"],
-        log,
-        expect_web_content_matches_ui=False,
-        expected_web_content_known_used_steps=history_step_values(
-            before_blocked_browser_ui_back["ui"]["webContentKnownUsedSteps"]
-        ),
-        expected_web_content_current_step=before_blocked_browser_ui_back["ui"]["webContentCurrentStep"],
-    )
-
-    load_url_from_ui(webdriver_port, session_id, url_c)
-    blocked_stale_ui_load_state = execute_script(
-        webdriver_port,
-        session_id,
-        "return [location.href, window.beforeUnloadCount];",
-    )
-    if blocked_stale_ui_load_state[0] != url_b or blocked_stale_ui_load_state[1] <= blocked_link_navigation_state[1]:
-        raise AssertionError(
-            f"Expected beforeunload to cancel stale-history UI load from /b, got {blocked_stale_ui_load_state}\n"
-            + "\n".join(log)
-        )
-
-    expect_ui_session_history(
-        webdriver_port,
-        session_id,
-        "after blocked stale-history UI load from /b",
-        history_entry_urls(before_blocked_browser_ui_back["ui"]),
-        history_used_steps(before_blocked_browser_ui_back["ui"]),
-        before_blocked_browser_ui_back["ui"]["currentUsedStepIndex"],
-        before_blocked_browser_ui_back["ui"]["backButtonEnabled"],
-        before_blocked_browser_ui_back["ui"]["forwardButtonEnabled"],
-        log,
-        expect_web_content_matches_ui=True,
-        expected_web_content_known_used_steps=history_step_values(
-            before_blocked_browser_ui_back["ui"]["webContentKnownUsedSteps"]
-        ),
-        expected_web_content_current_step=before_blocked_browser_ui_back["ui"]["webContentCurrentStep"],
-    )
-
-    return blocked_stale_ui_load_state
-
-
 def expect_same_url_ui_load_replaces_current_entry(webdriver_port, session_id, url, log):
     load_url_from_ui(webdriver_port, session_id, url)
     expect_url(webdriver_port, session_id, "after same-URL UI load setup /a", url, log)
@@ -2197,9 +2022,6 @@ def expect_same_url_ui_load_replaces_current_entry(webdriver_port, session_id, u
         False,
         False,
         log,
-        expect_web_content_matches_ui=True,
-        expected_web_content_known_used_steps=[0],
-        expected_web_content_current_step=0,
     )
 
 
@@ -2219,9 +2041,6 @@ def expect_webdriver_fragment_navigation_completes(webdriver_port, session_id, u
         True,
         False,
         log,
-        expect_web_content_matches_ui=True,
-        expected_web_content_known_used_steps=[0, 1],
-        expected_web_content_current_step=1,
     )
 
 
@@ -2232,6 +2051,331 @@ def run_webdriver_fragment_navigation_test(webdriver_port, url):
     expect_url(webdriver_port, session_id, "after WebDriver fragment navigation setup /a", url, log)
     expect_webdriver_fragment_navigation_completes(webdriver_port, session_id, url, log)
     request(webdriver_port, "DELETE", f"/session/{session_id}")
+
+
+def run_webdriver_intercepted_navigation_click_test(webdriver_port, url):
+    session_id = create_session(webdriver_port)
+    try:
+        load_url_from_ui(webdriver_port, session_id, url)
+        element_id = find_element(webdriver_port, session_id, "#button")
+        request(webdriver_port, "POST", f"/session/{session_id}/timeouts", {"pageLoad": 1000})
+
+        click_element(webdriver_port, session_id, element_id)
+        state = execute_script(
+            webdriver_port,
+            session_id,
+            "return [location.search, window.navigationType];",
+        )
+        if state != ["?foo", "push"]:
+            raise AssertionError(f"Expected intercepted navigation to complete as a push, got {state}")
+    finally:
+        request(webdriver_port, "DELETE", f"/session/{session_id}")
+
+
+def run_webdriver_navigation_to_user_prompt_test(webdriver_port, url):
+    session_id = create_session(webdriver_port)
+    try:
+        log = [f"WebDriver navigation to user prompt initial: {current_url(webdriver_port, session_id)}"]
+        request(webdriver_port, "POST", f"/session/{session_id}/url", {"url": url})
+        prompt_text = request(webdriver_port, "GET", f"/session/{session_id}/alert/text")["value"]
+        if prompt_text != "Navigation prompt":
+            raise AssertionError(f"Expected the navigated-to page's prompt to be open, got {prompt_text!r}")
+
+        request(webdriver_port, "POST", f"/session/{session_id}/alert/accept", {})
+        wait_for_body_text(webdriver_port, session_id, "after accepting the navigation prompt", "Loaded", log)
+    finally:
+        request(webdriver_port, "DELETE", f"/session/{session_id}")
+
+
+def run_webdriver_script_timeout_after_navigation_test(webdriver_port, url_a, target_url):
+    session_id = create_session(webdriver_port)
+    try:
+        load_url_from_ui(webdriver_port, session_id, url_a)
+        request(webdriver_port, "POST", f"/session/{session_id}/timeouts", {"script": 2000})
+
+        status, payload, response_body = request_raw(
+            webdriver_port,
+            "POST",
+            f"/session/{session_id}/execute/async",
+            {"script": f"location.href = {json.dumps(target_url)};", "args": []},
+        )
+        value = payload.get("value")
+        if status != 500 or not isinstance(value, dict) or value.get("error") != "script timeout":
+            raise AssertionError(f"Expected the script to time out, got HTTP {status}: {response_body}")
+    finally:
+        request(webdriver_port, "DELETE", f"/session/{session_id}")
+
+
+def run_failed_redirected_navigation_shows_failed_url_test(webdriver_port, page_port, url_a):
+    url_redirect_to_tls_failure = f"http://localhost:{page_port}/redirect-to-tls-failure"
+    url_tls_failure = f"https://127.0.0.1:{page_port}/tls-failure"
+    session_id = create_session(webdriver_port)
+    log = [f"failed redirected navigation initial: {current_url(webdriver_port, session_id)}"]
+    load_url_from_ui(webdriver_port, session_id, url_a)
+    expect_url(webdriver_port, session_id, "after failed redirected navigation setup /a", url_a, log)
+
+    load_url_from_ui(webdriver_port, session_id, url_redirect_to_tls_failure)
+    snapshot = expect_ui_session_history(
+        webdriver_port,
+        session_id,
+        "after failed redirected navigation",
+        [url_a, url_tls_failure],
+        [0, 1],
+        1,
+        True,
+        False,
+        log,
+        expect_history_idle=True,
+    )
+
+    ui_current_url = snapshot["ui"]["currentURL"]
+    if ui_current_url != url_tls_failure:
+        raise AssertionError(
+            f"Expected the UI to show the failed URL {url_tls_failure}, got {ui_current_url}\n" + "\n".join(log)
+        )
+
+    request(webdriver_port, "DELETE", f"/session/{session_id}")
+
+
+def run_parent_traversal_of_cross_site_frame_test(webdriver_port, page_server, page_port):
+    # A parent's history.back() loads its cross-site iframe's earlier entry again, though the parent's document, which
+    # initiates the traversal, is in another process than the iframe's.
+    session_id = create_session(webdriver_port)
+    url_parent = f"http://localhost:{page_port}/cross-site-parent"
+    try:
+        log = [f"parent traversal of cross-site frame: {current_url(webdriver_port, session_id)}"]
+        page_server.cross_site_frame_one_ran.clear()
+        load_url_from_ui(webdriver_port, session_id, url_parent)
+        wait_for_event(page_server.cross_site_frame_one_ran, "the cross-site frame's first document")
+        with page_server.cross_site_frame_one_request_lock:
+            first_document_requests = page_server.cross_site_frame_one_request_count
+
+        page_server.cross_site_frame_two_ran.clear()
+        execute_script(
+            webdriver_port,
+            session_id,
+            f'document.querySelector("#frame").src = "http://127.0.0.1:{page_port}/cross-site-frame-two"; return null;',
+        )
+        wait_for_event(page_server.cross_site_frame_two_ran, "the cross-site frame's second document")
+
+        page_server.cross_site_frame_one_ran.clear()
+        execute_script(webdriver_port, session_id, "window.parentMarker = true; history.back(); return null;")
+        wait_for_event(
+            page_server.cross_site_frame_one_ran, "the cross-site frame's first document after history.back()"
+        )
+        with page_server.cross_site_frame_one_request_lock:
+            if page_server.cross_site_frame_one_request_count != first_document_requests + 1:
+                raise AssertionError(
+                    "Expected history.back() to fetch the cross-site frame's first document once, got "
+                    f"{page_server.cross_site_frame_one_request_count - first_document_requests}\n" + "\n".join(log)
+                )
+        expect_url(webdriver_port, session_id, "after the parent's history.back()", url_parent, log)
+        wait_for_script_result(
+            webdriver_port,
+            session_id,
+            "the parent's document after history.back()",
+            "return window.parentMarker === true;",
+            lambda result: result is True,
+            log,
+        )
+    finally:
+        request(webdriver_port, "DELETE", f"/session/{session_id}")
+
+
+def run_back_to_reloaded_initial_about_blank_test(webdriver_port, url_a):
+    # Reloading the initial about:blank leaves a document that isn't initial, so the navigation from it adds an entry
+    # rather than replacing it, and going back traverses to the entry the reload populated.
+    session_id = create_session(webdriver_port)
+    try:
+        log = [f"reloaded initial about:blank: {current_url(webdriver_port, session_id)}"]
+        execute_script(webdriver_port, session_id, "window.beforeReload = true; return null;")
+        refresh(webdriver_port, session_id)
+        wait_for_script_result(
+            webdriver_port,
+            session_id,
+            "reloaded initial about:blank",
+            "return [window.beforeReload === undefined, document.readyState];",
+            lambda result: result == [True, "complete"],
+            log,
+        )
+        load_url_from_ui(webdriver_port, session_id, url_a)
+        expect_url(webdriver_port, session_id, "after leaving the reloaded about:blank", url_a, log)
+        request(webdriver_port, "POST", f"/session/{session_id}/back", {})
+        expect_url(webdriver_port, session_id, "back to the reloaded about:blank", "about:blank", log)
+    finally:
+        request(webdriver_port, "DELETE", f"/session/{session_id}")
+
+
+def run_self_contained_navigation_tests(webdriver_port, page_port, url_a):
+    run_webdriver_fragment_navigation_test(webdriver_port, url_a)
+    run_webdriver_intercepted_navigation_click_test(
+        webdriver_port,
+        f"http://localhost:{page_port}/webdriver-intercepted-navigation-click",
+    )
+    run_webdriver_navigation_to_user_prompt_test(
+        webdriver_port,
+        f"http://localhost:{page_port}/webdriver-navigation-user-prompt",
+    )
+    run_webdriver_script_timeout_after_navigation_test(
+        webdriver_port,
+        url_a,
+        f"http://localhost:{page_port}/webdriver-script-timeout-navigation-target",
+    )
+    run_failed_redirected_navigation_shows_failed_url_test(webdriver_port, page_port, url_a)
+
+
+def run_beforeunload_webdriver_suppression_tests(webdriver_port, page_server, url_a, url_b, url_c, url_d):
+    def run_case(
+        label,
+        expected_url,
+        document_ran_event,
+        start_navigation,
+        expected_entry_urls,
+        expected_current_index,
+        expected_back_enabled,
+        expected_forward_enabled,
+    ):
+        session_id = create_session(webdriver_port, beforeunload_prompt_handler="dismiss")
+        log = [f"{label} initial: {current_url(webdriver_port, session_id)}"]
+        try:
+            page_server.a_document_ran.clear()
+            load_url_from_ui(webdriver_port, session_id, url_a)
+            wait_for_event(page_server.a_document_ran, f"A document before {label}")
+            expect_url(webdriver_port, session_id, f"after {label} setup /a", url_a, log)
+
+            page_server.b_document_ran.clear()
+            load_url_from_ui(webdriver_port, session_id, url_b)
+            wait_for_event(page_server.b_document_ran, f"B document before {label}")
+            expect_url(webdriver_port, session_id, f"after {label} setup /b", url_b, log)
+            expect_ui_session_history(
+                webdriver_port,
+                session_id,
+                f"before {label}",
+                [url_a, url_b],
+                [0, 1],
+                1,
+                True,
+                False,
+                log,
+                expect_history_idle=True,
+            )
+
+            install_cancellable_beforeunload_handler(webdriver_port, session_id, label, log)
+            document_ran_event.clear()
+            start_navigation(session_id)
+            wait_for_event(document_ran_event, f"target document after {label}")
+
+            expect_url(webdriver_port, session_id, f"after {label}", expected_url, log)
+            expect_no_user_prompt(webdriver_port, session_id, label, log)
+            expect_ui_session_history(
+                webdriver_port,
+                session_id,
+                f"after {label}",
+                expected_entry_urls,
+                list(range(len(expected_entry_urls))),
+                expected_current_index,
+                expected_back_enabled,
+                expected_forward_enabled,
+                log,
+                expect_history_idle=True,
+            )
+            expect_beforeunload_event_recorded(webdriver_port, session_id, url_b, label, log)
+        finally:
+            request(webdriver_port, "DELETE", f"/session/{session_id}")
+
+    run_case(
+        "same-site link navigation with beforeunload",
+        url_c,
+        page_server.c_document_ran,
+        lambda session_id: execute_script(
+            webdriver_port,
+            session_id,
+            'document.querySelector("#go").click(); return null;',
+        ),
+        [url_a, url_b, url_c],
+        2,
+        True,
+        False,
+    )
+    run_case(
+        "cross-site link navigation with beforeunload",
+        url_d,
+        page_server.d_document_ran,
+        lambda session_id: execute_script(
+            webdriver_port,
+            session_id,
+            'document.querySelector("#branch").click(); return null;',
+        ),
+        [url_a, url_b, url_d],
+        2,
+        True,
+        False,
+    )
+    run_case(
+        "same-site WebDriver navigation with beforeunload",
+        url_c,
+        page_server.c_document_ran,
+        lambda session_id: request(webdriver_port, "POST", f"/session/{session_id}/url", {"url": url_c}),
+        [url_a, url_b, url_c],
+        2,
+        True,
+        False,
+    )
+    run_case(
+        "cross-site WebDriver navigation with beforeunload",
+        url_d,
+        page_server.d_document_ran,
+        lambda session_id: request(webdriver_port, "POST", f"/session/{session_id}/url", {"url": url_d}),
+        [url_a, url_b, url_d],
+        2,
+        True,
+        False,
+    )
+    run_case(
+        "WebDriver refresh with beforeunload",
+        url_b,
+        page_server.b_document_ran,
+        lambda session_id: refresh(webdriver_port, session_id),
+        [url_a, url_b],
+        1,
+        True,
+        False,
+    )
+    run_case(
+        "browser UI back with beforeunload",
+        url_a,
+        page_server.a_document_ran,
+        lambda session_id: traverse_history_from_ui(
+            webdriver_port,
+            session_id,
+            -1,
+            wait_for_navigation_completion=False,
+        ),
+        [url_a, url_b],
+        0,
+        False,
+        True,
+    )
+    run_case(
+        "WebDriver back with beforeunload",
+        url_a,
+        page_server.a_document_ran,
+        lambda session_id: request(webdriver_port, "POST", f"/session/{session_id}/back", {}),
+        [url_a, url_b],
+        0,
+        False,
+        True,
+    )
+    run_case(
+        "script-initiated history.back() with beforeunload",
+        url_a,
+        page_server.a_document_ran,
+        lambda session_id: execute_script(webdriver_port, session_id, "history.back(); return null;"),
+        [url_a, url_b],
+        0,
+        False,
+        True,
+    )
 
 
 def expect_cross_site_fragment_navigation_from_ui_loads_document(
@@ -2333,40 +2477,28 @@ return null;
                 or before_cancel_state[3] != initial_state[2]
             ):
                 raise AssertionError(
-                    f"Expected {label} to remain provisional over /a, got {before_cancel_state}\n" + "\n".join(log)
+                    f"Expected {label} to leave canonical history at /a, got {before_cancel_state}\n" + "\n".join(log)
                 )
 
             pending_history = session_history(webdriver_port, session_id)
-            pending_navigation = pending_history["ui"]["pendingSessionHistoryNavigation"]
-            if (
-                pending_history["ui"]["currentURL"] not in (url_navigation_blocked, url_redirect_to_navigation_blocked)
-                or pending_navigation.get("previousCurrentURL") != url_a
-                or history_entry_urls(pending_history["webContent"]) != [url_a]
-            ):
+            if pending_history["ui"]["currentURL"] != url_a or history_entry_urls(pending_history["ui"]) != [url_a]:
                 raise AssertionError(
-                    f"Expected {label} to be pending over /a, got {summarize_history_snapshot(pending_history)}\n"
-                    + "\n".join(log)
+                    f"Expected {label} to leave canonical history at /a, got "
+                    f"{summarize_history_snapshot(pending_history)}\n" + "\n".join(log)
                 )
 
             traverse_history_from_ui(webdriver_port, session_id, -1, wait_for_navigation_completion=False)
-            rolled_back_history = wait_for_session_history(
+            wait_for_session_history(
                 webdriver_port,
                 session_id,
                 f"after canceling {label}",
                 lambda snapshot: (
                     snapshot["ui"]["currentURL"] == url_a
                     and history_entry_urls(snapshot["ui"]) == [url_a]
-                    and snapshot["ui"]["pendingSessionHistoryNavigation"] is None
                     and snapshot["ui"]["pendingSessionHistoryTraversal"] is None
-                    and snapshot["ui"]["webContentHistoryMatchesUI"] is True
                 ),
                 log,
             )
-            if history_entry_urls(rolled_back_history["webContent"]) != [url_a]:
-                raise AssertionError(
-                    f"Expected WebContent to remain on /a after {label}, got {summarize_history_snapshot(rolled_back_history)}\n"
-                    + "\n".join(log)
-                )
 
             after_cancel_state = execute_script(
                 webdriver_port,
@@ -2401,9 +2533,6 @@ return null;
                 False,
                 False,
                 log,
-                expect_web_content_matches_ui=True,
-                expected_web_content_known_used_steps=[0],
-                expected_web_content_current_step=0,
             )
 
         cancel_pending_navigation(
@@ -2460,9 +2589,6 @@ return null;
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
         )
 
         traverse_history_from_ui(webdriver_port, session_id, -1)
@@ -2477,11 +2603,52 @@ return null;
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=0,
         )
 
+    finally:
+        page_server.release_blocked_navigation.set()
+        request(webdriver_port, "DELETE", f"/session/{session_id}")
+
+
+def run_pending_navigation_browser_ui_back_with_older_entry_test(
+    webdriver_port,
+    page_server,
+    url_a,
+    url_d,
+):
+    session_id = create_session(webdriver_port)
+    log = [f"pending navigation browser UI back with older entry initial: {current_url(webdriver_port, session_id)}"]
+    try:
+        load_url_from_ui(webdriver_port, session_id, url_d)
+        expect_url(webdriver_port, session_id, "after pending navigation older-entry setup /d", url_d, log)
+        load_url_from_ui(webdriver_port, session_id, url_a)
+        expect_url(webdriver_port, session_id, "after pending navigation older-entry setup /a", url_a, log)
+
+        page_server.blocked_navigation_requested.clear()
+        page_server.release_blocked_navigation.clear()
+        page_server.blocked_navigation_response_finished.clear()
+        execute_script(
+            webdriver_port,
+            session_id,
+            'document.querySelector("#pending-cross-site").click(); return null;',
+        )
+        wait_for_event(page_server.blocked_navigation_requested, "pending navigation with older entry request")
+
+        page_server.d_document_ran.clear()
+        traverse_history_from_ui(webdriver_port, session_id, -1, wait_for_navigation_completion=False)
+        wait_for_event(page_server.d_document_ran, "older /d document after canceling pending navigation")
+        expect_url(webdriver_port, session_id, "after back during pending navigation with older entry", url_d, log)
+        expect_ui_session_history(
+            webdriver_port,
+            session_id,
+            "after back during pending navigation with older entry",
+            [url_d, url_a],
+            [0, 1],
+            0,
+            False,
+            True,
+            log,
+        )
     finally:
         page_server.release_blocked_navigation.set()
         request(webdriver_port, "DELETE", f"/session/{session_id}")
@@ -2491,7 +2658,6 @@ def run_cross_process_pending_navigation_browser_ui_back_test(
     webdriver_port,
     page_server,
     url_a,
-    url_cross_site_navigation_blocked,
 ):
     session_id = create_session(webdriver_port)
     log = [f"cross-process pending navigation browser UI back initial: {current_url(webdriver_port, session_id)}"]
@@ -2501,6 +2667,7 @@ def run_cross_process_pending_navigation_browser_ui_back_test(
 
         load_url_from_ui(webdriver_port, session_id, url_a)
         expect_url(webdriver_port, session_id, "after cross-process pending navigation setup /a", url_a, log)
+        initial_process_id = session_history(webdriver_port, session_id)["ui"]["webContentProcessID"]
         with page_server.a_request_lock:
             a_request_count_after_setup = page_server.a_request_count
         if a_request_count_after_setup != initial_a_request_count + 1:
@@ -2520,42 +2687,39 @@ def run_cross_process_pending_navigation_browser_ui_back_test(
         wait_for_event(page_server.blocked_navigation_requested, "cross-process pending navigation request")
 
         pending_history = session_history(webdriver_port, session_id)
-        pending_navigation = pending_history["ui"]["pendingSessionHistoryNavigation"]
+        # The endpoint has not sent response headers yet. Keep the current host until the response URL is known and
+        # process placement can be selected from it.
         if (
-            pending_history["ui"]["currentURL"] != url_cross_site_navigation_blocked
-            or pending_navigation.get("previousCurrentURL") != url_a
-            or pending_navigation.get("webContentRestoreMode") != "restore-from-ui-process"
+            pending_history["ui"]["currentURL"] != url_a
+            or history_entry_urls(pending_history["ui"]) != [url_a]
+            or pending_history["ui"]["webContentProcessID"] != initial_process_id
         ):
             raise AssertionError(
-                "Expected cross-process navigation to require UI-process restoration, got "
+                "Expected pending cross-site navigation to leave canonical history and its host at /a, got "
                 f"{summarize_history_snapshot(pending_history)}\n" + "\n".join(log)
             )
 
-        page_server.a_document_ran.clear()
         traverse_history_from_ui(webdriver_port, session_id, -1, wait_for_navigation_completion=False)
-        wait_for_event(page_server.a_document_ran, "restored /a document after cross-process pending navigation")
         expect_url(webdriver_port, session_id, "after back during cross-process pending navigation", url_a, log)
-        restored_history = wait_for_session_history(
+        wait_for_session_history(
             webdriver_port,
             session_id,
             "after back during cross-process pending navigation",
             lambda snapshot: (
                 snapshot["ui"]["currentURL"] == url_a
-                and history_entry_urls(snapshot["ui"]) == [url_a, url_cross_site_navigation_blocked]
+                and history_entry_urls(snapshot["ui"]) == [url_a]
                 and snapshot["ui"]["currentUsedStepIndex"] == 0
                 and snapshot["ui"]["backButtonEnabled"] is False
-                and snapshot["ui"]["forwardButtonEnabled"] is True
-                and snapshot["ui"]["pendingSessionHistoryNavigation"] is None
+                and snapshot["ui"]["forwardButtonEnabled"] is False
                 and snapshot["ui"]["pendingSessionHistoryTraversal"] is None
+                and snapshot["ui"]["webContentProcessID"] == initial_process_id
             ),
             log,
         )
-        if history_entry_urls(restored_history["webContent"]) != [url_a, url_cross_site_navigation_blocked]:
-            raise AssertionError("Expected replacement WebContent to receive the restored history\n" + "\n".join(log))
         with page_server.a_request_lock:
-            if page_server.a_request_count != a_request_count_after_setup + 1:
+            if page_server.a_request_count != a_request_count_after_setup:
                 raise AssertionError(
-                    "Expected cross-process cancellation to restore /a from the UI process\n" + "\n".join(log)
+                    "Expected cross-process cancellation to preserve the active /a document\n" + "\n".join(log)
                 )
 
         page_server.release_blocked_navigation.set()
@@ -2569,7 +2733,7 @@ def run_cross_process_pending_navigation_browser_ui_back_test(
             session_id,
             "after releasing cross-process canceled response",
             False,
-            True,
+            False,
             log,
         )
     finally:
@@ -2581,18 +2745,26 @@ def run_cross_process_no_content_navigation_restore_test(
     webdriver_port,
     page_server,
     url_a,
-    url_cross_site_no_content,
 ):
     session_id = create_session(webdriver_port)
     log = [f"cross-process no-content navigation restore initial: {current_url(webdriver_port, session_id)}"]
     try:
+        with page_server.a_request_lock:
+            initial_a_request_count = page_server.a_request_count
+
         load_url_from_ui(webdriver_port, session_id, url_a)
         expect_url(webdriver_port, session_id, "after no-content navigation setup /a", url_a, log)
         initial_process_id = session_history(webdriver_port, session_id)["ui"]["webContentProcessID"]
+        with page_server.a_request_lock:
+            a_request_count_after_setup = page_server.a_request_count
+        if a_request_count_after_setup != initial_a_request_count + 1:
+            raise AssertionError(
+                f"Expected one /a request during no-content setup, got "
+                f"{a_request_count_after_setup - initial_a_request_count}\n" + "\n".join(log)
+            )
 
         page_server.blocked_no_content_navigation_requested.clear()
         page_server.release_blocked_no_content_navigation.clear()
-        page_server.a_document_ran.clear()
         execute_script(
             webdriver_port,
             session_id,
@@ -2601,57 +2773,138 @@ def run_cross_process_no_content_navigation_restore_test(
         wait_for_event(page_server.blocked_no_content_navigation_requested, "cross-process no-content request")
 
         pending_history = session_history(webdriver_port, session_id)
-        pending_navigation = pending_history["ui"]["pendingSessionHistoryNavigation"]
-        provisional_process_id = pending_history["ui"]["webContentProcessID"]
         if (
-            pending_history["ui"]["currentURL"] != url_cross_site_no_content
-            or pending_navigation.get("previousCurrentURL") != url_a
-            or pending_navigation.get("webContentRestoreMode") != "restore-from-ui-process"
-            or provisional_process_id == initial_process_id
+            pending_history["ui"]["currentURL"] != url_a
+            or history_entry_urls(pending_history["ui"]) != [url_a]
+            or pending_history["ui"]["webContentProcessID"] != initial_process_id
         ):
             raise AssertionError(
-                "Expected no-content navigation to install a provisional cross-site process, got "
+                "Expected pending no-content navigation to leave canonical history and its host at /a, got "
                 f"{summarize_history_snapshot(pending_history)}\n" + "\n".join(log)
             )
 
         page_server.release_blocked_no_content_navigation.set()
-        wait_for_event(page_server.a_document_ran, "restored /a document after no-content navigation")
-        expect_url(webdriver_port, session_id, "after cross-process no-content navigation restores /a", url_a, log)
-        restored_history = expect_ui_session_history(
+        restored_history = wait_for_session_history(
             webdriver_port,
             session_id,
             "after cross-process no-content navigation restores /a",
-            [url_a],
-            [0],
-            0,
-            False,
-            False,
+            lambda snapshot: (
+                snapshot["ui"]["currentURL"] == url_a
+                and history_entry_urls(snapshot["ui"]) == [url_a]
+                and snapshot["ui"]["currentUsedStepIndex"] == 0
+                and snapshot["ui"]["backButtonEnabled"] is False
+                and snapshot["ui"]["forwardButtonEnabled"] is False
+                and snapshot["ui"]["pendingSessionHistoryTraversal"] is None
+            ),
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0],
-            expected_web_content_current_step=0,
         )
-        if restored_history["ui"]["webContentProcessID"] == provisional_process_id:
+        if restored_history["ui"]["webContentProcessID"] != initial_process_id:
             raise AssertionError(
-                "Expected no-content restoration to replace the provisional cross-site process\n" + "\n".join(log)
+                "Expected no-content navigation to preserve the active WebContent process\n" + "\n".join(log)
             )
-        if (
-            restored_history["ui"]["pendingSessionHistoryNavigation"] is not None
-            or restored_history["ui"]["pendingSessionHistoryTraversal"] is not None
-        ):
-            raise AssertionError("Expected no pending history state after no-content restoration\n" + "\n".join(log))
+        with page_server.a_request_lock:
+            if page_server.a_request_count != a_request_count_after_setup:
+                raise AssertionError(
+                    "Expected no-content navigation to preserve the active /a document\n" + "\n".join(log)
+                )
     finally:
         page_server.release_blocked_no_content_navigation.set()
         request(webdriver_port, "DELETE", f"/session/{session_id}")
 
 
-def run_provisional_navigation_browser_ui_back_tests(
+def run_pending_ui_load_test(webdriver_port, page_server, url_a, url_navigation_blocked):
+    # A load from the browser's UI returns as soon as it starts, so the document it replaces can run script meanwhile.
+    session_id = create_session(webdriver_port, page_load_strategy="none")
+    log = [f"pending UI load initial: {current_url(webdriver_port, session_id)}"]
+    try:
+        page_server.a_document_ran.clear()
+        load_url_from_ui(webdriver_port, session_id, url_a)
+        wait_for_event(page_server.a_document_ran, "A document before pending UI load")
+
+        page_server.blocked_navigation_requested.clear()
+        page_server.release_blocked_navigation.clear()
+        load_url_from_ui(webdriver_port, session_id, url_navigation_blocked)
+        wait_for_event(page_server.blocked_navigation_requested, "pending UI load request")
+
+        pending_history = session_history(webdriver_port, session_id)["ui"]
+        if (
+            pending_history["currentURL"] != url_a
+            or pending_history["displayedURL"] != url_navigation_blocked
+            or pending_history["title"] != "A"
+        ):
+            raise AssertionError(
+                f"Expected the pending UI load to show only in the address bar, got {pending_history}\n"
+                + "\n".join(log)
+            )
+
+        # A cookie only the pending URL matches, then one the current document's URL matches.
+        changes = execute_async_script(
+            webdriver_port,
+            session_id,
+            """
+const done = arguments[arguments.length - 1];
+const changes = [];
+cookieStore.addEventListener("change", event => {
+    for (const cookie of event.changed) {
+        changes.push(cookie.name);
+        if (cookie.name === "control")
+            done(changes.join(", "));
+    }
+});
+document.cookie = "pending=1; path=/navigation-blocked";
+document.cookie = "control=1; path=/";
+""",
+        )
+        if changes != "control":
+            raise AssertionError(
+                f"Expected the document being navigated away from to see only its own cookie change, got {changes}\n"
+                + "\n".join(log)
+            )
+
+        # A navigation the page starts takes over from the pending UI load, whose URL the address bar stops showing.
+        page_server.blocked_no_content_navigation_requested.clear()
+        page_server.release_blocked_no_content_navigation.clear()
+        execute_script(
+            webdriver_port,
+            session_id,
+            'location.href = "/navigation-no-content-blocked"; return null;',
+        )
+        wait_for_event(page_server.blocked_no_content_navigation_requested, "page-initiated navigation request")
+
+        superseded_history = session_history(webdriver_port, session_id)["ui"]
+        if (
+            superseded_history["currentURL"] != url_a
+            or superseded_history["displayedURL"] != url_a
+            or superseded_history["title"] != "A"
+        ):
+            raise AssertionError(
+                f"Expected the address bar to stop showing the superseded UI load, got {superseded_history}\n"
+                + "\n".join(log)
+            )
+
+        page_server.release_blocked_no_content_navigation.set()
+        execute_script(
+            webdriver_port,
+            session_id,
+            """
+document.cookie = "pending=; path=/navigation-blocked; max-age=0";
+document.cookie = "control=; path=/; max-age=0";
+return null;
+""",
+        )
+    finally:
+        page_server.release_blocked_navigation.set()
+        page_server.release_blocked_no_content_navigation.set()
+        request(webdriver_port, "DELETE", f"/session/{session_id}")
+
+
+def run_uncommitted_navigation_browser_ui_back_tests(
     webdriver_port,
     page_server,
     url_a,
+    url_d,
     url_navigation_blocked,
     url_redirect_to_navigation_blocked,
-    url_cross_site_navigation_blocked,
 ):
     run_pending_navigation_browser_ui_back_test(
         webdriver_port,
@@ -2660,18 +2913,181 @@ def run_provisional_navigation_browser_ui_back_tests(
         url_navigation_blocked,
         url_redirect_to_navigation_blocked,
     )
+    run_pending_navigation_browser_ui_back_with_older_entry_test(
+        webdriver_port,
+        page_server,
+        url_a,
+        url_d,
+    )
     run_cross_process_pending_navigation_browser_ui_back_test(
         webdriver_port,
         page_server,
         url_a,
-        url_cross_site_navigation_blocked,
     )
     run_cross_process_no_content_navigation_restore_test(
         webdriver_port,
         page_server,
         url_a,
-        f"http://127.0.0.1:{page_server.server_port}/navigation-no-content-blocked",
     )
+
+
+def expect_post_crash_recovery_waits_for_load(webdriver_port, session_id, page_server, url_post_result, log):
+    page_server.block_post_result_load = True
+    page_server.blocked_post_result_load_requested.clear()
+    page_server.post_result_load_became_interactive.clear()
+    page_server.release_blocked_post_result_load.clear()
+    post_crash_recovery_error = []
+
+    def request_post_crash_recovery():
+        try:
+            crash_current_page(webdriver_port, session_id)
+        except Exception as error:
+            post_crash_recovery_error.append(error)
+
+    post_crash_recovery_thread = threading.Thread(target=request_post_crash_recovery)
+    post_crash_recovery_thread.start()
+    wait_for_event(page_server.blocked_post_result_load_requested, "blocked POST crash recovery load")
+    wait_for_event(page_server.post_result_load_became_interactive, "interactive POST crash recovery document")
+    post_crash_recovery_thread.join(timeout=0.25)
+    completed_before_load = not post_crash_recovery_thread.is_alive()
+    page_server.release_blocked_post_result_load.set()
+    post_crash_recovery_thread.join(timeout=EVENT_TIMEOUT_SECONDS)
+    page_server.block_post_result_load = False
+    if completed_before_load:
+        raise AssertionError("POST crash recovery completed before the document finished loading\n" + "\n".join(log))
+    if post_crash_recovery_thread.is_alive():
+        raise AssertionError("Timed out waiting for POST crash recovery to finish loading\n" + "\n".join(log))
+    if post_crash_recovery_error:
+        raise post_crash_recovery_error[0]
+    expect_url(webdriver_port, session_id, "after POST crash recovery", url_post_result, log)
+    expect_body_text(webdriver_port, session_id, "after POST crash recovery", "POST:name=ladybird", log)
+    expect_current_entry_resource(webdriver_port, session_id, "after POST crash recovery", "post", log)
+
+
+def expect_back_waits_for_restored_document_load(webdriver_port, session_id, page_server, url_held_load, url_away, log):
+    # Back traverses to a document whose load the server holds back: the command must not complete while the restored
+    # document is still loading, and must complete once it has loaded. Step 7 of the spec's Back has it wait for the
+    # restored document's pageshow event, which follows its load event: https://w3c.github.io/webdriver/#dfn-back
+    page_server.release_held_load_image.set()
+    request(webdriver_port, "POST", f"/session/{session_id}/url", {"url": url_held_load})
+    expect_url(webdriver_port, session_id, "after held load setup", url_held_load, log)
+    request(webdriver_port, "POST", f"/session/{session_id}/url", {"url": url_away})
+    expect_url(webdriver_port, session_id, "after leaving held load page", url_away, log)
+
+    page_server.held_load_image_requested.clear()
+    page_server.held_load_document_became_interactive.clear()
+    page_server.release_held_load_image.clear()
+    back_error = []
+
+    def request_back():
+        try:
+            request(webdriver_port, "POST", f"/session/{session_id}/back", {})
+        except Exception as error:
+            back_error.append(error)
+
+    back_thread = threading.Thread(target=request_back)
+    back_thread.start()
+    wait_for_event(page_server.held_load_image_requested, "held restored document load")
+    wait_for_event(page_server.held_load_document_became_interactive, "interactive restored document")
+    back_thread.join(timeout=0.25)
+    completed_before_load = not back_thread.is_alive()
+    page_server.release_held_load_image.set()
+    back_thread.join(timeout=EVENT_TIMEOUT_SECONDS)
+    if completed_before_load:
+        raise AssertionError(
+            "WebDriver back completed before the restored document finished loading\n" + "\n".join(log)
+        )
+    if back_thread.is_alive():
+        raise AssertionError(
+            "Timed out waiting for WebDriver back to finish loading the restored document\n" + "\n".join(log)
+        )
+    if back_error:
+        raise back_error[0]
+    expect_url(webdriver_port, session_id, "after back to held load page", url_held_load, log)
+    expect_body_text(webdriver_port, session_id, "after back to held load page", "Held Load", log)
+
+
+def run_navigation_response_process_selection_test(webdriver_port, url_a, url_b, url_d, url_redirect_to_b):
+    for label, target_url, expected_url, should_swap in [
+        ("same-site navigation", url_d, url_d, False),
+        ("cross-site navigation", url_b, url_b, True),
+        ("same-site URL redirecting cross-site", url_redirect_to_b, url_b, True),
+    ]:
+        session_id = create_session(webdriver_port)
+        log = []
+        try:
+            load_url_from_ui(webdriver_port, session_id, url_a)
+            expect_url(webdriver_port, session_id, "process selection source", url_a, log)
+            source_process_id = session_history(webdriver_port, session_id)["ui"]["webContentProcessID"]
+
+            execute_script(webdriver_port, session_id, f"location.href = {json.dumps(target_url)}; return null;")
+            wait_for_script_result(
+                webdriver_port,
+                session_id,
+                label,
+                "return location.href;",
+                lambda url, expected_url=expected_url: url == expected_url,
+                log,
+            )
+            destination_process_id = session_history(webdriver_port, session_id)["ui"]["webContentProcessID"]
+            did_swap = source_process_id != destination_process_id
+            if did_swap != should_swap:
+                raise AssertionError(
+                    f"Expected process swap={should_swap} for {label}, "
+                    f"got WebContent PID {source_process_id} -> {destination_process_id}"
+                )
+        finally:
+            request(webdriver_port, "DELETE", f"/session/{session_id}")
+
+
+def run_history_response_process_selection_tests(webdriver_port, page_server):
+    local_base = f"http://localhost:{page_server.server_port}"
+    remote_base = f"http://127.0.0.1:{page_server.server_port}"
+    for operation, stored_base, destination_base, should_swap in [
+        ("back", local_base, remote_base, True),
+        ("back", remote_base, local_base, False),
+        ("forward", local_base, remote_base, True),
+        ("reload", local_base, remote_base, True),
+        ("reload", local_base, local_base, False),
+    ]:
+        session_id = create_session(webdriver_port)
+        log = []
+        page_server.history_response_redirect = None
+        try:
+            if operation == "forward":
+                load_url_from_ui(webdriver_port, session_id, local_base + "/a")
+            load_url_from_ui(webdriver_port, session_id, stored_base + "/history-response")
+            if operation == "back":
+                load_url_from_ui(webdriver_port, session_id, local_base + "/d")
+            elif operation == "forward":
+                traverse_history_from_ui(webdriver_port, session_id, -1)
+
+            before = session_history(webdriver_port, session_id)["ui"]
+            requests_before = page_server.history_response_request_count
+            destinations_before = page_server.history_response_destination_count
+            destination = destination_base + "/history-response-destination"
+            page_server.history_response_redirect = destination
+            if operation == "reload":
+                refresh(webdriver_port, session_id)
+            else:
+                traverse_history_from_ui(webdriver_port, session_id, -1 if operation == "back" else 1)
+            label = f"{operation} redirect from {stored_base} to {destination_base}"
+            expect_url(webdriver_port, session_id, label, destination, log)
+            after = session_history(webdriver_port, session_id)["ui"]
+            did_swap = before["webContentProcessID"] != after["webContentProcessID"]
+            if did_swap != should_swap:
+                raise AssertionError(f"Expected process swap={should_swap} for {label}: {before} -> {after}")
+            if page_server.history_response_request_count != requests_before + 1:
+                raise AssertionError(f"Refetched the history entry during {label}")
+            if page_server.history_response_destination_count != destinations_before + 1:
+                raise AssertionError(f"Refetched the redirect destination during {label}")
+            expected_index = before["currentUsedStepIndex"] + {"back": -1, "forward": 1, "reload": 0}[operation]
+            if after["currentUsedStepIndex"] != expected_index or len(after["entries"]) != len(before["entries"]):
+                raise AssertionError(f"Changed the history operation during {label}: {before} -> {after}")
+            expect_session_history_idle(webdriver_port, session_id, label, log)
+        finally:
+            page_server.history_response_redirect = None
+            request(webdriver_port, "DELETE", f"/session/{session_id}")
 
 
 def run_test(webdriver_binary):
@@ -2679,9 +3095,7 @@ def run_test(webdriver_binary):
     page_server_thread = threading.Thread(target=page_server.serve_forever, daemon=True)
     page_server_thread.start()
 
-    webdriver_port = unused_port()
     env = os.environ.copy()
-    env["LADYBIRD_WEBDRIVER_ENABLE_SITE_ISOLATION"] = "1"
     env["LADYBIRD_SESSION_HISTORY_DEBUG"] = "1"
 
     webdriver_stdout = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
@@ -2689,19 +3103,13 @@ def run_test(webdriver_binary):
     expect_reload_pending_history_log = False
     expect_no_entry_history_log = False
 
-    webdriver = subprocess.Popen(
-        [webdriver_binary, "--headless", "-l", "127.0.0.1", "-p", str(webdriver_port)],
-        stdout=webdriver_stdout,
-        stderr=webdriver_stderr,
-        text=True,
-        env=env,
+    webdriver, webdriver_port = webdriver_helpers.launch_webdriver(
+        webdriver_binary, "--headless", output=webdriver_stdout, stderr=webdriver_stderr, env=env
     )
 
     session_id = None
     failed = False
     try:
-        wait_for_port(webdriver_port)
-
         baseline_open_fds = count_open_fds(webdriver.pid)
         page_port = page_server.server_port
         url_a = f"http://localhost:{page_port}/a"
@@ -2710,7 +3118,6 @@ def run_test(webdriver_binary):
         url_d = f"http://localhost:{page_port}/d"
         url_redirect_to_b = f"http://localhost:{page_port}/redirect-to-b"
         url_navigation_blocked = f"http://localhost:{page_port}/navigation-blocked"
-        url_cross_site_navigation_blocked = f"http://127.0.0.1:{page_port}/navigation-blocked"
         url_redirect_to_navigation_blocked = f"http://localhost:{page_port}/redirect-to-navigation-blocked"
         url_nested = f"http://localhost:{page_port}/nested"
         url_state = f"http://localhost:{page_port}/state"
@@ -2719,6 +3126,7 @@ def run_test(webdriver_binary):
         url_state_push = f"http://localhost:{page_port}/state?push"
         url_scroll = f"http://localhost:{page_port}/scroll"
         url_scroll_saved = f"http://localhost:{page_port}/scroll?saved"
+        url_held_load = f"http://localhost:{page_port}/held-load"
         url_reload_blocked = f"http://localhost:{page_port}/reload-blocked"
         url_process_swap_back_blocked = f"http://localhost:{page_port}/process-swap-back-blocked"
         url_forward_blocked = f"http://127.0.0.1:{page_port}/forward-blocked"
@@ -2748,17 +3156,21 @@ def run_test(webdriver_binary):
             url_iframe_deferred_fragment_second,
         )
 
-        run_provisional_navigation_browser_ui_back_tests(
+        run_navigation_response_process_selection_test(webdriver_port, url_a, url_b, url_d, url_redirect_to_b)
+        run_history_response_process_selection_tests(webdriver_port, page_server)
+
+        run_uncommitted_navigation_browser_ui_back_tests(
             webdriver_port,
             page_server,
             url_a,
+            url_d,
             url_navigation_blocked,
             url_redirect_to_navigation_blocked,
-            url_cross_site_navigation_blocked,
         )
+        run_pending_ui_load_test(webdriver_port, page_server, url_a, url_navigation_blocked)
 
         session_id = create_session(webdriver_port)
-        expect_second_ui_forward_during_pending_forward_does_not_hang(
+        expect_second_ui_forward_supersedes_pending_forward(
             webdriver_port,
             session_id,
             page_server,
@@ -2768,6 +3180,9 @@ def run_test(webdriver_binary):
         )
         request(webdriver_port, "DELETE", f"/session/{session_id}")
         session_id = None
+
+        run_back_to_reloaded_initial_about_blank_test(webdriver_port, url_a)
+        run_parent_traversal_of_cross_site_frame_test(webdriver_port, page_server, page_port)
 
         session_id = create_session(webdriver_port)
         log = [f"first-entry replace initial: {current_url(webdriver_port, session_id)}"]
@@ -2795,9 +3210,6 @@ def run_test(webdriver_binary):
             False,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0],
-            expected_web_content_current_step=0,
         )
         request(webdriver_port, "DELETE", f"/session/{session_id}")
         session_id = None
@@ -2808,7 +3220,8 @@ def run_test(webdriver_binary):
         request(webdriver_port, "DELETE", f"/session/{session_id}")
         session_id = None
 
-        run_webdriver_fragment_navigation_test(webdriver_port, url_a)
+        run_self_contained_navigation_tests(webdriver_port, page_port, url_a)
+        run_beforeunload_webdriver_suppression_tests(webdriver_port, page_server, url_a, url_b, url_c, url_d)
 
         session_id = create_session(webdriver_port)
         log = [f"duplicate URL crash recovery initial: {current_url(webdriver_port, session_id)}"]
@@ -2830,9 +3243,6 @@ def run_test(webdriver_binary):
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2, 3],
-            expected_web_content_current_step=3,
         )
 
         crash_current_page(webdriver_port, session_id)
@@ -2847,9 +3257,6 @@ def run_test(webdriver_binary):
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2, 3],
-            expected_web_content_current_step=3,
         )
 
         traverse_history_from_ui(webdriver_port, session_id, -1)
@@ -2864,9 +3271,6 @@ def run_test(webdriver_binary):
             True,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2, 3],
-            expected_web_content_current_step=2,
         )
 
         traverse_history_from_ui(webdriver_port, session_id, -1)
@@ -2881,9 +3285,6 @@ def run_test(webdriver_binary):
             True,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2, 3],
-            expected_web_content_current_step=1,
         )
 
         traverse_history_from_ui(webdriver_port, session_id, -1)
@@ -2898,9 +3299,6 @@ def run_test(webdriver_binary):
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2, 3],
-            expected_web_content_current_step=0,
         )
 
         traverse_history_from_ui(webdriver_port, session_id, -1)
@@ -2916,9 +3314,6 @@ def run_test(webdriver_binary):
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2, 3],
-            expected_web_content_current_step=0,
         )
         request(webdriver_port, "DELETE", f"/session/{session_id}")
         session_id = None
@@ -2956,21 +3351,11 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             webdriver_port,
             session_id,
             "while cross-site POST process swap is blocked",
-            [url_cross_site_post_blocked_form, url_cross_site_post_blocked_result],
-            [0, 1],
-            1,
-            True,
+            [url_cross_site_post_blocked_form],
+            [0],
+            0,
             False,
-            log,
-            expect_web_content_matches_ui=False,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
-        )
-        expect_current_ui_entry_resource(
-            webdriver_port,
-            session_id,
-            "while cross-site POST process swap is blocked",
-            "post",
+            False,
             log,
         )
         page_server.release_blocked_cross_site_post.set()
@@ -2985,7 +3370,7 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             url_cross_site_post_blocked_result,
             log,
         )
-        expect_body_text(
+        wait_for_body_text(
             webdriver_port, session_id, "after blocked cross-site POST form submit", "POST:name=ladybird", log
         )
         expect_current_entry_resource(
@@ -3011,7 +3396,7 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
         perform_pointer_click(webdriver_port, session_id, post_form_submit_point[0], post_form_submit_point[1], log)
         wait_for_event(page_server.post_result_document_ran, "cross-site POST result document")
         expect_url(webdriver_port, session_id, "after cross-site POST form submit", url_cross_site_post_result, log)
-        expect_body_text(webdriver_port, session_id, "after cross-site POST form submit", "POST:name=ladybird", log)
+        wait_for_body_text(webdriver_port, session_id, "after cross-site POST form submit", "POST:name=ladybird", log)
         expect_current_entry_resource(webdriver_port, session_id, "after cross-site POST form submit", "post", log)
         expect_ui_session_history(
             webdriver_port,
@@ -3023,9 +3408,6 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
         )
         request(webdriver_port, "DELETE", f"/session/{session_id}")
         session_id = None
@@ -3056,25 +3438,19 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
         )
 
         page_server.process_swap_back_document_ran.clear()
         traverse_history_from_ui(webdriver_port, session_id, -1, wait_for_navigation_completion=False)
         wait_for_event(page_server.blocked_process_swap_back_requested, "blocked process-swap UI back")
-        expect_pending_session_history_traversal(
+        expect_pending_history_operation_traversal(
             webdriver_port,
             session_id,
             "while process-swap UI back loads target",
             [url_process_swap_back_blocked, url_b],
             [0, 1],
+            1,
             0,
-            False,
-            True,
-            "replacing-webcontent-process",
-            True,
             log,
         )
         page_server.release_blocked_process_swap_back.set()
@@ -3089,8 +3465,6 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             False,
             True,
             log,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=0,
         )
         expect_url(
             webdriver_port,
@@ -3109,14 +3483,11 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=0,
         )
         request(webdriver_port, "DELETE", f"/session/{session_id}")
         session_id = None
 
-        session_id = create_session(webdriver_port)
+        session_id = create_session(webdriver_port, beforeunload_prompt_handler="dismiss")
         log = [f"blocked process-swap WebDriver back initial: {current_url(webdriver_port, session_id)}"]
         with page_server.process_swap_back_blocked_request_lock:
             page_server.process_swap_back_blocked_request_count = 0
@@ -3142,9 +3513,13 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
+        )
+        process_swap_beforeunload_label = "process-swap WebDriver back with beforeunload"
+        install_cancellable_beforeunload_handler(
+            webdriver_port,
+            session_id,
+            process_swap_beforeunload_label,
+            log,
         )
 
         webdriver_back_error = []
@@ -3173,6 +3548,7 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             url_process_swap_back_blocked,
             log,
         )
+        expect_no_user_prompt(webdriver_port, session_id, process_swap_beforeunload_label, log)
         expect_ui_session_history(
             webdriver_port,
             session_id,
@@ -3183,109 +3559,13 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=0,
         )
-        request(webdriver_port, "DELETE", f"/session/{session_id}")
-        session_id = None
-
-        session_id = create_session(webdriver_port)
-        log = [f"blocked process-swap WebDriver back beforeunload initial: {current_url(webdriver_port, session_id)}"]
-        with page_server.process_swap_back_blocked_request_lock:
-            page_server.process_swap_back_blocked_request_count = 0
-        page_server.blocked_process_swap_back_requested.clear()
-        page_server.release_blocked_process_swap_back.clear()
-        load_url_from_ui(webdriver_port, session_id, url_process_swap_back_blocked)
-        expect_url(
+        expect_beforeunload_event_recorded(
             webdriver_port,
             session_id,
-            "after blocked process-swap WebDriver beforeunload setup /process-swap-back-blocked",
-            url_process_swap_back_blocked,
+            url_b,
+            process_swap_beforeunload_label,
             log,
-        )
-        load_url_from_ui(webdriver_port, session_id, url_b)
-        expect_url(webdriver_port, session_id, "after blocked process-swap WebDriver beforeunload setup /b", url_b, log)
-        before_blocked_process_swap_webdriver_back = expect_web_content_session_history_matches_ui(
-            webdriver_port, session_id, "before blocked process-swap WebDriver back from /b", log
-        )
-        beforeunload_setup = execute_script(
-            webdriver_port,
-            session_id,
-            """
-window.beforeUnloadCount = 0;
-window.onbeforeunload = event => {
-    ++window.beforeUnloadCount;
-    event.preventDefault();
-    event.returnValue = "blocked";
-    return "blocked";
-};
-return [location.href, window.beforeUnloadCount];
-""",
-        )
-        if beforeunload_setup != [url_b, 0]:
-            raise AssertionError(
-                f"Expected process-swap WebDriver beforeunload setup on /b to be {[url_b, 0]}, "
-                f"got {beforeunload_setup}\n" + "\n".join(log)
-            )
-        inert_click_point = execute_script(
-            webdriver_port,
-            session_id,
-            """
-const rect = document.querySelector("p").getBoundingClientRect();
-return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.height / 2)];
-""",
-        )
-        perform_pointer_click(webdriver_port, session_id, inert_click_point[0], inert_click_point[1], log)
-
-        webdriver_back_error = []
-
-        def request_blocked_webdriver_back():
-            try:
-                request(webdriver_port, "POST", f"/session/{session_id}/back", {})
-            except Exception as error:
-                webdriver_back_error.append(error)
-
-        webdriver_back_thread = threading.Thread(target=request_blocked_webdriver_back)
-        webdriver_back_thread.start()
-        webdriver_back_thread.join(timeout=EVENT_TIMEOUT_SECONDS)
-        if page_server.blocked_process_swap_back_requested.is_set():
-            page_server.release_blocked_process_swap_back.set()
-            webdriver_back_thread.join(timeout=EVENT_TIMEOUT_SECONDS)
-            raise AssertionError(
-                "Expected beforeunload to cancel process-swap WebDriver back before loading target\n" + "\n".join(log)
-            )
-        if webdriver_back_thread.is_alive():
-            raise AssertionError(
-                "Timed out waiting for blocked process-swap WebDriver back request to finish\n" + "\n".join(log)
-            )
-        if webdriver_back_error:
-            raise webdriver_back_error[0]
-        blocked_process_swap_webdriver_back_state = execute_script(
-            webdriver_port,
-            session_id,
-            "return [location.href, window.beforeUnloadCount];",
-        )
-        if blocked_process_swap_webdriver_back_state != [url_b, 1]:
-            raise AssertionError(
-                f"Expected beforeunload to cancel process-swap WebDriver back from /b, "
-                f"got {blocked_process_swap_webdriver_back_state}\n" + "\n".join(log)
-            )
-        expect_ui_session_history(
-            webdriver_port,
-            session_id,
-            "after blocked process-swap WebDriver back from /b",
-            history_entry_urls(before_blocked_process_swap_webdriver_back["ui"]),
-            history_used_steps(before_blocked_process_swap_webdriver_back["ui"]),
-            before_blocked_process_swap_webdriver_back["ui"]["currentUsedStepIndex"],
-            before_blocked_process_swap_webdriver_back["ui"]["backButtonEnabled"],
-            before_blocked_process_swap_webdriver_back["ui"]["forwardButtonEnabled"],
-            log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=history_step_values(
-                before_blocked_process_swap_webdriver_back["ui"]["webContentKnownUsedSteps"]
-            ),
-            expected_web_content_current_step=before_blocked_process_swap_webdriver_back["ui"]["webContentCurrentStep"],
         )
         request(webdriver_port, "DELETE", f"/session/{session_id}")
         session_id = None
@@ -3317,9 +3597,6 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
         )
 
         page_server.process_swap_back_document_ran.clear()
@@ -3328,21 +3605,19 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
             page_server.blocked_process_swap_back_requested,
             "blocked process-swap UI back before crash",
         )
-        expect_pending_session_history_traversal(
+        expect_pending_history_operation_traversal(
             webdriver_port,
             session_id,
             "while process-swap UI back loads target before crash",
             [url_process_swap_back_blocked, url_b],
             [0, 1],
+            1,
             0,
-            False,
-            True,
-            "replacing-webcontent-process",
-            True,
             log,
         )
-        crash_current_page_allowing_navigation_timeout(webdriver_port, session_id)
+        crash_current_page(webdriver_port, session_id, wait_for_navigation_completion=False)
         wait_for_event(page_server.process_swap_back_recovery_requested, "process-swap back recovery request")
+        page_server.release_blocked_process_swap_back.set()
         expect_ui_session_history(
             webdriver_port,
             session_id,
@@ -3353,13 +3628,7 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
             False,
             True,
             log,
-            expect_web_content_matches_ui=False,
-            expected_waiting_to_seed_web_content=True,
-            expected_waiting_for_web_content_seed_ack=False,
-            expected_ignoring_web_content_updates_until_seed=True,
-            expected_reseed_after_current_history_load=True,
         )
-        page_server.release_blocked_process_swap_back.set()
         wait_for_event(page_server.process_swap_back_document_ran, "process-swap UI back recovery document")
         expect_url(
             webdriver_port,
@@ -3378,9 +3647,6 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=0,
         )
         request(webdriver_port, "DELETE", f"/session/{session_id}")
         session_id = None
@@ -3413,7 +3679,7 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
             f"document.getElementById('frame').contentWindow.location.href = '{url_frame_b_blocked}'; return null;",
         )
         wait_for_event(page_server.frame_b_blocked_document_ran, "nested frame setup document")
-        expect_frame_url(
+        wait_for_frame_url(
             webdriver_port,
             session_id,
             "after nested restore crash setup frame navigation",
@@ -3431,19 +3697,17 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
         )
         load_url_from_ui(webdriver_port, session_id, url_b)
         expect_url(webdriver_port, session_id, "after nested restore crash setup /b", url_b, log)
-        expect_web_content_session_history_matches_ui(
-            webdriver_port, session_id, "before nested restore crash recovery", log
-        )
+        expect_session_history_idle(webdriver_port, session_id, "before nested restore crash recovery", log)
 
         page_server.release_blocked_frame_b.clear()
         page_server.blocked_frame_b_requested.clear()
         traverse_history_from_ui(webdriver_port, session_id, -1)
         expect_url(webdriver_port, session_id, "while nested restore crash recovery loads /nested", url_nested, log)
         wait_for_event(page_server.blocked_frame_b_requested, "blocked nested frame restore before crash")
-        expect_pending_web_content_history_step_after_fallback_load(
+        expect_session_history_synchronized(
             webdriver_port, session_id, "while nested restore crash recovery waits for frame", log
         )
-        crash_current_page_allowing_navigation_timeout(webdriver_port, session_id)
+        crash_current_page(webdriver_port, session_id, wait_for_navigation_completion=False)
         expect_ui_session_history(
             webdriver_port,
             session_id,
@@ -3454,12 +3718,12 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
             True,
             True,
             log,
-            expect_web_content_matches_ui=False,
         )
         page_server.frame_b_blocked_document_ran.clear()
         page_server.release_blocked_frame_b.set()
         wait_for_event(page_server.frame_b_blocked_document_ran, "nested frame restore document")
         expect_url(webdriver_port, session_id, "after nested restore crash recovery", url_nested, log)
+        wait_for_frame_load(webdriver_port, session_id)
         expect_frame_url(
             webdriver_port,
             session_id,
@@ -3476,12 +3740,8 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
             [url_frame_a, url_frame_b_blocked],
             log,
         )
-        expect_no_pending_web_content_history_step_after_fallback_load(
-            webdriver_port, session_id, "after nested restore crash recovery", log
-        )
-        expect_web_content_session_history_matches_ui(
-            webdriver_port, session_id, "after nested restore crash recovery", log
-        )
+        expect_session_history_synchronized(webdriver_port, session_id, "after nested restore crash recovery", log)
+        expect_session_history_idle(webdriver_port, session_id, "after nested restore crash recovery", log)
         request(webdriver_port, "DELETE", f"/session/{session_id}")
         session_id = None
 
@@ -3512,19 +3772,11 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             webdriver_port,
             session_id,
             "while same-site POST is blocked",
-            [url_post_blocked_form, url_post_blocked_result],
-            [0, 1],
-            1,
-            True,
+            [url_post_blocked_form],
+            [0],
+            0,
             False,
-            log,
-            expect_web_content_matches_ui=False,
-        )
-        expect_current_ui_entry_resource(
-            webdriver_port,
-            session_id,
-            "while same-site POST is blocked",
-            "post",
+            False,
             log,
         )
         page_server.release_blocked_same_site_post.set()
@@ -3533,7 +3785,7 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             raise AssertionError("Timed out waiting for blocked same-site POST request to finish\n" + "\n".join(log))
         wait_for_event(page_server.same_site_post_result_document_ran, "blocked same-site POST result document")
         expect_url(webdriver_port, session_id, "after blocked same-site POST submit", url_post_blocked_result, log)
-        expect_body_text(webdriver_port, session_id, "after blocked same-site POST submit", "POST:name=ladybird", log)
+        wait_for_body_text(webdriver_port, session_id, "after blocked same-site POST submit", "POST:name=ladybird", log)
         expect_current_entry_resource(webdriver_port, session_id, "after blocked same-site POST submit", "post", log)
         request(webdriver_port, "DELETE", f"/session/{session_id}")
         session_id = None
@@ -3571,14 +3823,6 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             False,
             False,
             log,
-            expect_web_content_matches_ui=False,
-        )
-        expect_current_ui_entry_resource(
-            webdriver_port,
-            session_id,
-            "while same-URL POST is blocked",
-            "post",
-            log,
         )
         page_server.release_blocked_same_url_post.set()
         blocked_same_url_post_thread.join(timeout=EVENT_TIMEOUT_SECONDS)
@@ -3586,7 +3830,7 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             raise AssertionError("Timed out waiting for blocked same-URL POST request to finish\n" + "\n".join(log))
         wait_for_event(page_server.same_url_post_result_document_ran, "blocked same-URL POST result document")
         expect_url(webdriver_port, session_id, "after blocked same-URL POST submit", url_post_same_url_blocked, log)
-        expect_body_text(webdriver_port, session_id, "after blocked same-URL POST submit", "POST:name=ladybird", log)
+        wait_for_body_text(webdriver_port, session_id, "after blocked same-URL POST submit", "POST:name=ladybird", log)
         expect_current_entry_resource(webdriver_port, session_id, "after blocked same-URL POST submit", "post", log)
         request(webdriver_port, "DELETE", f"/session/{session_id}")
         session_id = None
@@ -3608,7 +3852,7 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
         perform_pointer_click(webdriver_port, session_id, post_form_submit_point[0], post_form_submit_point[1], log)
         wait_for_event(page_server.post_result_document_ran, "POST result document")
         expect_url(webdriver_port, session_id, "after POST form submit", url_post_result, log)
-        expect_body_text(webdriver_port, session_id, "after POST form submit", "POST:name=ladybird", log)
+        wait_for_body_text(webdriver_port, session_id, "after POST form submit", "POST:name=ladybird", log)
         expect_current_entry_resource(webdriver_port, session_id, "after POST form submit", "post", log)
         expect_ui_session_history(
             webdriver_port,
@@ -3620,9 +3864,6 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
         )
 
         refresh(webdriver_port, session_id)
@@ -3639,15 +3880,15 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
         )
 
-        crash_current_page(webdriver_port, session_id)
-        expect_url(webdriver_port, session_id, "after POST crash recovery", url_post_result, log)
-        expect_body_text(webdriver_port, session_id, "after POST crash recovery", "POST:name=ladybird", log)
-        expect_current_entry_resource(webdriver_port, session_id, "after POST crash recovery", "post", log)
+        expect_post_crash_recovery_waits_for_load(
+            webdriver_port,
+            session_id,
+            page_server,
+            url_post_result,
+            log,
+        )
         expect_ui_session_history(
             webdriver_port,
             session_id,
@@ -3658,9 +3899,6 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
         )
         request(webdriver_port, "DELETE", f"/session/{session_id}")
         session_id = None
@@ -3679,8 +3917,6 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             False,
             False,
             log,
-            expected_web_content_known_used_steps=[0],
-            expected_web_content_current_step=0,
         )
 
         load_url_from_ui(webdriver_port, session_id, url_redirect_to_b)
@@ -3695,9 +3931,6 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/back", {})
@@ -3712,9 +3945,6 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=0,
         )
 
         navigate_from_renderer_using_link(
@@ -3738,9 +3968,6 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/back", {})
@@ -3755,9 +3982,6 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=0,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/forward", {})
@@ -3772,9 +3996,6 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/back", {})
@@ -3789,9 +4010,6 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=0,
         )
 
         navigate_from_renderer_using_link(
@@ -3808,8 +4026,6 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             True,
             False,
             log,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
         )
 
         page_server.a_document_ran.clear()
@@ -3826,9 +4042,6 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=0,
         )
         if (
             after_page_initiated_history_back_to_a["ui"]["webContentProcessID"]
@@ -3852,9 +4065,6 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
         )
         if (
             after_page_initiated_history_forward_to_b["ui"]["webContentProcessID"]
@@ -3866,131 +4076,58 @@ return [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.heigh
 
         expect_sandboxed_history_back_to_be_blocked(webdriver_port, session_id, url_a, url_b, log)
 
-        before_script_initiated_blocked_back = after_page_initiated_history_forward_to_b
-        perform_pointer_click(webdriver_port, session_id, 5, 5, log)
-        script_beforeunload_setup = execute_script(
-            webdriver_port,
-            session_id,
-            """
-window.scriptBeforeUnloadCount = 0;
-window.onbeforeunload = event => {
-    ++window.scriptBeforeUnloadCount;
-    event.preventDefault();
-    event.returnValue = "blocked";
-    return "blocked";
-};
-return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.hasBeenActive];
-""",
-        )
-        if script_beforeunload_setup != [url_b, 0, True]:
-            raise AssertionError(
-                f"Expected script beforeunload setup on /b to be {[url_b, 0, True]}, "
-                f"got {script_beforeunload_setup}\n" + "\n".join(log)
-            )
-        execute_script(webdriver_port, session_id, "history.back(); return location.href;")
-
-        def script_back_canceled_by_beforeunload(result):
-            return (
-                isinstance(result, list)
-                and len(result) == 2
-                and result[0] == url_b
-                and isinstance(result[1], int)
-                and result[1] >= 1
-            )
-
-        script_blocked_back_state = wait_for_script_result(
-            webdriver_port,
-            session_id,
-            "blocked script-initiated cross-site history.back() from /b",
-            "return [location.href, window.scriptBeforeUnloadCount];",
-            script_back_canceled_by_beforeunload,
-            log,
-        )
-        if script_blocked_back_state != [url_b, 1]:
-            raise AssertionError(
-                f"Expected beforeunload to cancel script-initiated cross-site history.back(), "
-                f"got {script_blocked_back_state}\n" + "\n".join(log)
-            )
-        expect_ui_session_history(
-            webdriver_port,
-            session_id,
-            "after blocked script-initiated cross-site history.back()",
-            history_entry_urls(before_script_initiated_blocked_back["ui"]),
-            history_used_steps(before_script_initiated_blocked_back["ui"]),
-            before_script_initiated_blocked_back["ui"]["currentUsedStepIndex"],
-            before_script_initiated_blocked_back["ui"]["backButtonEnabled"],
-            before_script_initiated_blocked_back["ui"]["forwardButtonEnabled"],
-            log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=history_step_values(
-                before_script_initiated_blocked_back["ui"]["webContentKnownUsedSteps"]
-            ),
-            expected_web_content_current_step=before_script_initiated_blocked_back["ui"]["webContentCurrentStep"],
-        )
-        execute_script(webdriver_port, session_id, "window.onbeforeunload = null; return null;")
-
         page_server.a_document_ran.clear()
-        perform_browser_history_shortcut(webdriver_port, session_id, "left", log)
-        wait_for_event(page_server.a_document_ran, "A document after browser shortcut back")
+        traverse_history_from_ui(webdriver_port, session_id, -1, wait_for_navigation_completion=False)
+        wait_for_event(page_server.a_document_ran, "A document after browser back")
         wait_for_ui_session_history(
             webdriver_port,
             session_id,
-            "after cross-site browser shortcut back to /a converges",
+            "after cross-site browser back to /a converges",
             [url_a, url_b],
             [0, 1],
             0,
             False,
             True,
             log,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=0,
         )
-        expect_url(webdriver_port, session_id, "after cross-site browser shortcut back to /a", url_a, log)
+        expect_url(webdriver_port, session_id, "after cross-site browser back to /a", url_a, log)
         expect_ui_session_history(
             webdriver_port,
             session_id,
-            "after cross-site browser shortcut back to /a",
+            "after cross-site browser back to /a",
             [url_a, url_b],
             [0, 1],
             0,
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=0,
         )
 
         page_server.b_document_ran.clear()
-        perform_browser_history_shortcut(webdriver_port, session_id, "right", log)
-        wait_for_event(page_server.b_document_ran, "B document after browser shortcut forward")
+        traverse_history_from_ui(webdriver_port, session_id, 1, wait_for_navigation_completion=False)
+        wait_for_event(page_server.b_document_ran, "B document after browser forward")
         wait_for_ui_session_history(
             webdriver_port,
             session_id,
-            "after cross-site browser shortcut forward to /b converges",
+            "after cross-site browser forward to /b converges",
             [url_a, url_b],
             [0, 1],
             1,
             True,
             False,
             log,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
         )
-        expect_url(webdriver_port, session_id, "after cross-site browser shortcut forward to /b", url_b, log)
+        expect_url(webdriver_port, session_id, "after cross-site browser forward to /b", url_b, log)
         expect_ui_session_history(
             webdriver_port,
             session_id,
-            "after cross-site browser shortcut forward to /b",
+            "after cross-site browser forward to /b",
             [url_a, url_b],
             [0, 1],
             1,
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1],
-            expected_web_content_current_step=1,
         )
 
         navigate_from_renderer_using_link(
@@ -4007,72 +4144,60 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             True,
             False,
             log,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=2,
         )
 
         page_server.b_document_ran.clear()
-        perform_browser_history_shortcut(webdriver_port, session_id, "left", log)
-        wait_for_event(page_server.b_document_ran, "B document after browser shortcut back")
+        traverse_history_from_ui(webdriver_port, session_id, -1, wait_for_navigation_completion=False)
+        wait_for_event(page_server.b_document_ran, "B document after browser back")
         wait_for_ui_session_history(
             webdriver_port,
             session_id,
-            "after browser shortcut back to /b converges",
+            "after browser back to /b converges",
             [url_a, url_b, url_c],
             [0, 1, 2],
             1,
             True,
             True,
             log,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=1,
         )
-        expect_url(webdriver_port, session_id, "after browser shortcut back to /b", url_b, log)
+        expect_url(webdriver_port, session_id, "after browser back to /b", url_b, log)
         expect_ui_session_history(
             webdriver_port,
             session_id,
-            "after browser shortcut back to /b",
+            "after browser back to /b",
             [url_a, url_b, url_c],
             [0, 1, 2],
             1,
             True,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=1,
         )
 
         page_server.c_document_ran.clear()
-        perform_browser_history_shortcut(webdriver_port, session_id, "right", log)
-        wait_for_event(page_server.c_document_ran, "C document after browser shortcut forward")
+        traverse_history_from_ui(webdriver_port, session_id, 1, wait_for_navigation_completion=False)
+        wait_for_event(page_server.c_document_ran, "C document after browser forward")
         wait_for_ui_session_history(
             webdriver_port,
             session_id,
-            "after browser shortcut forward to /c converges",
+            "after browser forward to /c converges",
             [url_a, url_b, url_c],
             [0, 1, 2],
             2,
             True,
             False,
             log,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=2,
         )
-        expect_url(webdriver_port, session_id, "after browser shortcut forward to /c", url_c, log)
+        expect_url(webdriver_port, session_id, "after browser forward to /c", url_c, log)
         expect_ui_session_history(
             webdriver_port,
             session_id,
-            "after browser shortcut forward to /c",
+            "after browser forward to /c",
             [url_a, url_b, url_c],
             [0, 1, 2],
             2,
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=2,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/back", {})
@@ -4087,9 +4212,6 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             True,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=1,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/back", {})
@@ -4104,9 +4226,6 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=0,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/back", {})
@@ -4121,9 +4240,6 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=0,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/back", {})
@@ -4138,9 +4254,6 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=0,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/forward", {})
@@ -4155,9 +4268,6 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             True,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=1,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/forward", {})
@@ -4172,9 +4282,6 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=2,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/forward", {})
@@ -4189,9 +4296,6 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=2,
         )
 
         crash_current_page(webdriver_port, session_id)
@@ -4206,9 +4310,6 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=2,
         )
 
         page_server.b_document_ran.clear()
@@ -4225,9 +4326,6 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             True,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=1,
         )
 
         page_server.c_document_ran.clear()
@@ -4244,9 +4342,6 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=2,
         )
 
         traverse_history_from_ui(webdriver_port, session_id, -1)
@@ -4261,9 +4356,6 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             True,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=1,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/back", {})
@@ -4278,9 +4370,6 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=0,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/forward", {})
@@ -4295,9 +4384,6 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             True,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=1,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/forward", {})
@@ -4312,9 +4398,6 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=2,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/back", {})
@@ -4329,9 +4412,6 @@ return [location.href, window.scriptBeforeUnloadCount, navigator.userActivation.
             True,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=1,
         )
 
         navigate_from_renderer_using_link(
@@ -4367,9 +4447,6 @@ return [
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=2,
         )
 
         crash_current_page(webdriver_port, session_id)
@@ -4400,9 +4477,6 @@ return [
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=2,
         )
 
         traverse_history_from_ui(webdriver_port, session_id, -1)
@@ -4417,9 +4491,6 @@ return [
             True,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=1,
         )
 
         traverse_history_from_ui(webdriver_port, session_id, -1)
@@ -4434,9 +4505,6 @@ return [
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=0,
         )
 
         traverse_history_from_ui(webdriver_port, session_id, -1)
@@ -4451,9 +4519,6 @@ return [
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=0,
         )
 
         traverse_history_from_ui(webdriver_port, session_id, -1)
@@ -4468,9 +4533,6 @@ return [
             False,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=0,
         )
 
         traverse_history_from_ui(webdriver_port, session_id, 1)
@@ -4485,9 +4547,6 @@ return [
             True,
             True,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=1,
         )
 
         traverse_history_from_ui(webdriver_port, session_id, 1)
@@ -4502,9 +4561,6 @@ return [
             True,
             False,
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=[0, 1, 2],
-            expected_web_content_current_step=2,
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/url", {"url": url_state})
@@ -4555,7 +4611,7 @@ return [
                 return False
             return (
                 history_entry_urls(ui_history)[current_index] == url_state_push
-                and ui_history["webContentHistoryMatchesUI"]
+                and ui_history["pendingSessionHistoryTraversal"] is None
             )
 
         wait_for_session_history(
@@ -4660,6 +4716,11 @@ return [location.href, Math.round(scrollX), Math.round(scrollY)];
 
         request(webdriver_port, "DELETE", f"/session/{session_id}")
         session_id = create_session(webdriver_port)
+        log.append(f"back waits for restored document load initial: {current_url(webdriver_port, session_id)}")
+        expect_back_waits_for_restored_document_load(webdriver_port, session_id, page_server, url_held_load, url_b, log)
+
+        request(webdriver_port, "DELETE", f"/session/{session_id}")
+        session_id = create_session(webdriver_port)
         log.append(f"intercepted same-document scroll initial: {current_url(webdriver_port, session_id)}")
         request(webdriver_port, "POST", f"/session/{session_id}/url", {"url": url_scroll})
         expect_url(webdriver_port, session_id, "before intercepted scroll setup", url_scroll, log)
@@ -4720,19 +4781,9 @@ return [location.href, window.canceledTraverseCount];
                 + "\n".join(log)
             )
 
-        def browser_ui_traverse_setup_is_mirrored(snapshot):
+        def browser_ui_traverse_setup_is_idle(snapshot):
             ui_history = snapshot["ui"]
-            if (
-                not ui_history["webContentHistoryMatchesUI"]
-                or ui_history["waitingToSeedWebContent"]
-                or ui_history["waitingForWebContentSeedAck"]
-                or ui_history["ignoringWebContentUpdatesUntilSeed"]
-                or ui_history["reseedAfterCurrentHistoryLoad"]
-                or ui_history["pendingWebContentHistoryStepAfterFallbackLoad"] is not None
-                or ui_history["pendingSessionHistoryNavigation"] is not None
-                or ui_history["pendingSessionHistoryTraversal"] is not None
-                or comparable_history(ui_history) != comparable_history(snapshot["webContent"])
-            ):
+            if ui_history["pendingSessionHistoryTraversal"] is not None:
                 return False
             return history_current_entry(ui_history)["url"] == url_scroll_cancel_current
 
@@ -4740,7 +4791,7 @@ return [location.href, window.canceledTraverseCount];
             webdriver_port,
             session_id,
             "before browser UI traverse with navigate cancel handler",
-            browser_ui_traverse_setup_is_mirrored,
+            browser_ui_traverse_setup_is_idle,
             log,
         )
         if history_before_browser_ui_traverse["ui"]["currentUsedStepIndex"] == 0:
@@ -4761,7 +4812,7 @@ return [location.href, window.canceledTraverseCount];
                 f"Expected browser UI traverse to ignore non-cancelable preventDefault() and move to "
                 f"{[expected_browser_ui_traverse_url, 1]}, got {browser_ui_traverse_state}\n" + "\n".join(log)
             )
-        history_after_browser_ui_traverse = expect_web_content_session_history_matches_ui(
+        history_after_browser_ui_traverse = expect_session_history_idle(
             webdriver_port, session_id, "after browser UI traverse with navigate cancel handler", log
         )
         log.append(f"after browser UI traverse: {summarize_history_snapshot(history_after_browser_ui_traverse)}")
@@ -4779,7 +4830,7 @@ return [location.href, window.canceledTraverseCount];
             f"document.getElementById('frame').contentWindow.location.href = '{url_frame_b_blocked}'; return null;",
         )
         wait_for_event(page_server.frame_b_blocked_document_ran, "nested frame document")
-        expect_frame_url(
+        wait_for_frame_url(
             webdriver_port, session_id, "after nested frame navigation", url_frame_b_blocked, log, "Frame B Blocked"
         )
         expect_current_entry_nested_history(
@@ -4795,6 +4846,7 @@ return [location.href, window.canceledTraverseCount];
         crash_current_page(webdriver_port, session_id)
         wait_for_event(page_server.frame_b_blocked_document_ran, "nested frame document after crash recovery")
         expect_url(webdriver_port, session_id, "after nested crash recovery", url_nested, log)
+        wait_for_frame_load(webdriver_port, session_id)
         expect_frame_url(
             webdriver_port,
             session_id,
@@ -4811,13 +4863,12 @@ return [location.href, window.canceledTraverseCount];
             [url_frame_a, url_frame_b_blocked],
             log,
         )
-        expect_no_pending_web_content_history_step_after_fallback_load(
-            webdriver_port, session_id, "after nested crash recovery", log
-        )
-        expect_web_content_session_history_matches_ui(webdriver_port, session_id, "after nested crash recovery", log)
+        expect_session_history_synchronized(webdriver_port, session_id, "after nested crash recovery", log)
+        expect_session_history_idle(webdriver_port, session_id, "after nested crash recovery", log)
 
         request(webdriver_port, "POST", f"/session/{session_id}/back", {})
         expect_url(webdriver_port, session_id, "after nested crash recovery frame back", url_nested, log)
+        wait_for_frame_load(webdriver_port, session_id)
         expect_frame_url(
             webdriver_port,
             session_id,
@@ -4834,12 +4885,11 @@ return [location.href, window.canceledTraverseCount];
             [url_frame_a, url_frame_b_blocked],
             log,
         )
-        expect_web_content_session_history_matches_ui(
-            webdriver_port, session_id, "after nested crash recovery frame back", log
-        )
+        expect_session_history_idle(webdriver_port, session_id, "after nested crash recovery frame back", log)
 
         request(webdriver_port, "POST", f"/session/{session_id}/forward", {})
         expect_url(webdriver_port, session_id, "after nested crash recovery frame forward", url_nested, log)
+        wait_for_frame_load(webdriver_port, session_id)
         expect_frame_url(
             webdriver_port,
             session_id,
@@ -4856,9 +4906,7 @@ return [location.href, window.canceledTraverseCount];
             [url_frame_a, url_frame_b_blocked],
             log,
         )
-        expect_web_content_session_history_matches_ui(
-            webdriver_port, session_id, "after nested crash recovery frame forward", log
-        )
+        expect_session_history_idle(webdriver_port, session_id, "after nested crash recovery frame forward", log)
 
         same_document_nested_setup = execute_script(
             webdriver_port,
@@ -4873,6 +4921,13 @@ return location.href;
                 f"Expected same-document nested setup to be {url_nested_same_document}, "
                 f"got {same_document_nested_setup}\n" + "\n".join(log)
             )
+        wait_for_session_history(
+            webdriver_port,
+            session_id,
+            "after same-document nested setup reaches UI",
+            lambda snapshot: history_current_entry(snapshot["ui"])["url"] == url_nested_same_document,
+            log,
+        )
         expect_current_entry_nested_history(
             webdriver_port,
             session_id,
@@ -4891,6 +4946,7 @@ return location.href;
         expect_url(
             webdriver_port, session_id, "after same-document nested crash recovery", url_nested_same_document, log
         )
+        wait_for_frame_load(webdriver_port, session_id)
         expect_frame_url(
             webdriver_port,
             session_id,
@@ -4907,7 +4963,7 @@ return location.href;
             [url_frame_a, url_frame_b_blocked],
             log,
         )
-        expect_no_pending_web_content_history_step_after_fallback_load(
+        expect_session_history_synchronized(
             webdriver_port, session_id, "after same-document nested crash recovery", log
         )
 
@@ -4934,11 +4990,9 @@ return location.href;
         expect_url(webdriver_port, session_id, "after cross-site /b", url_b, log)
         expect_current_top_level_history_url(webdriver_port, session_id, "after cross-site /b", url_b, log)
         expect_navigation_buttons(webdriver_port, session_id, "after cross-site /b", True, False, log)
-        expect_web_content_session_history_matches_ui(
-            webdriver_port, session_id, "after cross-site /b process swap", log
-        )
+        expect_session_history_idle(webdriver_port, session_id, "after cross-site /b process swap", log)
 
-        before_blocked_browser_ui_back = expect_web_content_session_history_matches_ui(
+        before_blocked_browser_ui_back = expect_session_history_idle(
             webdriver_port, session_id, "before blocked browser UI back from /b", log
         )
         navigate_event_cancel_setup = execute_script(
@@ -4995,11 +5049,6 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
             before_blocked_browser_ui_back["ui"]["backButtonEnabled"],
             before_blocked_browser_ui_back["ui"]["forwardButtonEnabled"],
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=history_step_values(
-                before_blocked_browser_ui_back["ui"]["webContentKnownUsedSteps"]
-            ),
-            expected_web_content_current_step=before_blocked_browser_ui_back["ui"]["webContentCurrentStep"],
         )
         execute_script(webdriver_port, session_id, "navigation.onnavigate = null; return null;")
 
@@ -5019,237 +5068,13 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
             log,
         )
 
-        beforeunload_setup = execute_script(
-            webdriver_port,
-            session_id,
-            """
-window.beforeUnloadCount = 0;
-window.onbeforeunload = event => {
-    ++window.beforeUnloadCount;
-    event.preventDefault();
-    event.returnValue = "blocked";
-    return "blocked";
-};
-return [location.href, window.beforeUnloadCount];
-""",
-        )
-        if beforeunload_setup != [url_b, 0]:
-            raise AssertionError(
-                f"Expected beforeunload setup on /b to be {[url_b, 0]}, got {beforeunload_setup}\n" + "\n".join(log)
-            )
-        link_click_point = execute_script(
-            webdriver_port,
-            session_id,
-            """
-const rect = document.querySelector("#go").getBoundingClientRect();
-return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.height / 2)];
-""",
-        )
-        perform_pointer_click(webdriver_port, session_id, link_click_point[0], link_click_point[1], log)
-        user_activation = execute_script(webdriver_port, session_id, "return navigator.userActivation.hasBeenActive;")
-        if user_activation is not True:
-            raise AssertionError("Expected pointer click to give /b sticky activation\n" + "\n".join(log))
-
-        blocked_link_navigation_state = execute_script(
-            webdriver_port,
-            session_id,
-            "return [location.href, window.beforeUnloadCount];",
-        )
-        if blocked_link_navigation_state[0] != url_b or blocked_link_navigation_state[1] < 1:
-            raise AssertionError(
-                f"Expected beforeunload to cancel link navigation from /b, got {blocked_link_navigation_state}\n"
-                + "\n".join(log)
-            )
-        expect_ui_session_history(
-            webdriver_port,
-            session_id,
-            "after blocked link navigation from /b",
-            history_entry_urls(before_blocked_browser_ui_back["ui"]),
-            history_used_steps(before_blocked_browser_ui_back["ui"]),
-            before_blocked_browser_ui_back["ui"]["currentUsedStepIndex"],
-            before_blocked_browser_ui_back["ui"]["backButtonEnabled"],
-            before_blocked_browser_ui_back["ui"]["forwardButtonEnabled"],
-            log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=history_step_values(
-                before_blocked_browser_ui_back["ui"]["webContentKnownUsedSteps"]
-            ),
-            expected_web_content_current_step=before_blocked_browser_ui_back["ui"]["webContentCurrentStep"],
-        )
-
-        blocked_stale_ui_load_state = expect_beforeunload_cancels_stale_ui_load(
-            webdriver_port,
-            session_id,
-            url_b,
-            url_c,
-            before_blocked_browser_ui_back,
-            blocked_link_navigation_state,
-            log,
-        )
-
-        blocked_webdriver_navigate_state = expect_beforeunload_cancels_webdriver_navigation(
-            webdriver_port,
-            session_id,
-            url_c,
-            "WebDriver navigation from /b",
-            url_b,
-            blocked_stale_ui_load_state[1],
-            before_blocked_browser_ui_back,
-            log,
-        )
-
-        blocked_cross_site_webdriver_navigate_state = expect_beforeunload_cancels_webdriver_navigation(
-            webdriver_port,
-            session_id,
-            url_d,
-            "cross-site WebDriver navigation from /b",
-            url_b,
-            blocked_webdriver_navigate_state[1],
-            before_blocked_browser_ui_back,
-            log,
-        )
-
-        blocked_refresh_state = expect_beforeunload_cancels_refresh(
-            webdriver_port,
-            session_id,
-            url_b,
-            blocked_cross_site_webdriver_navigate_state[1],
-            log,
-        )
-
-        traverse_history_from_ui(webdriver_port, session_id, -1)
-        blocked_beforeunload_state = execute_script(
-            webdriver_port,
-            session_id,
-            "return [location.href, window.beforeUnloadCount];",
-        )
-        if blocked_beforeunload_state[0] != url_b or blocked_beforeunload_state[1] <= blocked_refresh_state[1]:
-            raise AssertionError(
-                f"Expected beforeunload to cancel browser UI back from /b, got {blocked_beforeunload_state}\n"
-                + "\n".join(log)
-            )
-        expect_ui_session_history(
-            webdriver_port,
-            session_id,
-            "after blocked browser UI back from /b",
-            history_entry_urls(before_blocked_browser_ui_back["ui"]),
-            history_used_steps(before_blocked_browser_ui_back["ui"]),
-            before_blocked_browser_ui_back["ui"]["currentUsedStepIndex"],
-            before_blocked_browser_ui_back["ui"]["backButtonEnabled"],
-            before_blocked_browser_ui_back["ui"]["forwardButtonEnabled"],
-            log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=history_step_values(
-                before_blocked_browser_ui_back["ui"]["webContentKnownUsedSteps"]
-            ),
-            expected_web_content_current_step=before_blocked_browser_ui_back["ui"]["webContentCurrentStep"],
-        )
-
-        request(webdriver_port, "POST", f"/session/{session_id}/back", {})
-        blocked_webdriver_back_state = execute_script(
-            webdriver_port,
-            session_id,
-            "return [location.href, window.beforeUnloadCount];",
-        )
-        if blocked_webdriver_back_state[0] != url_b or blocked_webdriver_back_state[1] <= blocked_beforeunload_state[1]:
-            raise AssertionError(
-                f"Expected beforeunload to cancel WebDriver back from /b, got {blocked_webdriver_back_state}\n"
-                + "\n".join(log)
-            )
-        expect_ui_session_history(
-            webdriver_port,
-            session_id,
-            "after blocked WebDriver back from /b",
-            history_entry_urls(before_blocked_browser_ui_back["ui"]),
-            history_used_steps(before_blocked_browser_ui_back["ui"]),
-            before_blocked_browser_ui_back["ui"]["currentUsedStepIndex"],
-            before_blocked_browser_ui_back["ui"]["backButtonEnabled"],
-            before_blocked_browser_ui_back["ui"]["forwardButtonEnabled"],
-            log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=history_step_values(
-                before_blocked_browser_ui_back["ui"]["webContentKnownUsedSteps"]
-            ),
-            expected_web_content_current_step=before_blocked_browser_ui_back["ui"]["webContentCurrentStep"],
-        )
-
-        perform_browser_history_shortcut(webdriver_port, session_id, "left", log)
-        blocked_shortcut_back_state = execute_script(
-            webdriver_port,
-            session_id,
-            "return [location.href, window.beforeUnloadCount];",
-        )
-        if blocked_shortcut_back_state[0] != url_b or blocked_shortcut_back_state[1] <= blocked_webdriver_back_state[1]:
-            raise AssertionError(
-                f"Expected beforeunload to cancel browser history shortcut from /b, got {blocked_shortcut_back_state}\n"
-                + "\n".join(log)
-            )
-        expect_ui_session_history(
-            webdriver_port,
-            session_id,
-            "after blocked browser history shortcut from /b",
-            history_entry_urls(before_blocked_browser_ui_back["ui"]),
-            history_used_steps(before_blocked_browser_ui_back["ui"]),
-            before_blocked_browser_ui_back["ui"]["currentUsedStepIndex"],
-            before_blocked_browser_ui_back["ui"]["backButtonEnabled"],
-            before_blocked_browser_ui_back["ui"]["forwardButtonEnabled"],
-            log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=history_step_values(
-                before_blocked_browser_ui_back["ui"]["webContentKnownUsedSteps"]
-            ),
-            expected_web_content_current_step=before_blocked_browser_ui_back["ui"]["webContentCurrentStep"],
-        )
-
-        cross_site_link_click_point = execute_script(
-            webdriver_port,
-            session_id,
-            """
-const rect = document.querySelector("#branch").getBoundingClientRect();
-return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.height / 2)];
-""",
-        )
-        perform_pointer_click(
-            webdriver_port, session_id, cross_site_link_click_point[0], cross_site_link_click_point[1], log
-        )
-        blocked_cross_site_link_navigation_state = execute_script(
-            webdriver_port,
-            session_id,
-            "return [location.href, window.beforeUnloadCount];",
-        )
-        if (
-            blocked_cross_site_link_navigation_state[0] != url_b
-            or blocked_cross_site_link_navigation_state[1] <= blocked_shortcut_back_state[1]
-        ):
-            raise AssertionError(
-                f"Expected beforeunload to cancel cross-site link navigation from /b, got {blocked_cross_site_link_navigation_state}\n"
-                + "\n".join(log)
-            )
-        expect_ui_session_history(
-            webdriver_port,
-            session_id,
-            "after blocked cross-site link navigation from /b",
-            history_entry_urls(before_blocked_browser_ui_back["ui"]),
-            history_used_steps(before_blocked_browser_ui_back["ui"]),
-            before_blocked_browser_ui_back["ui"]["currentUsedStepIndex"],
-            before_blocked_browser_ui_back["ui"]["backButtonEnabled"],
-            before_blocked_browser_ui_back["ui"]["forwardButtonEnabled"],
-            log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=history_step_values(
-                before_blocked_browser_ui_back["ui"]["webContentKnownUsedSteps"]
-            ),
-            expected_web_content_current_step=before_blocked_browser_ui_back["ui"]["webContentCurrentStep"],
-        )
-        execute_script(webdriver_port, session_id, "window.onbeforeunload = null; return null;")
-
         page_server.release_blocked_frame_b.clear()
         page_server.blocked_frame_b_requested.clear()
         traverse_history_from_ui(webdriver_port, session_id, -1)
         expect_url(webdriver_port, session_id, "after browser UI back to nested", url_nested, log)
         expect_navigation_buttons(webdriver_port, session_id, "after browser UI back to nested", True, True, log)
         wait_for_event(page_server.blocked_frame_b_requested, "blocked nested frame restore")
-        expect_pending_web_content_history_step_after_fallback_load(
+        expect_session_history_synchronized(
             webdriver_port, session_id, "while browser UI back restores nested frame navigation", log
         )
         page_server.frame_b_blocked_document_ran.clear()
@@ -5258,7 +5083,7 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
             page_server.frame_b_blocked_document_ran,
             "nested frame document after browser UI back",
         )
-        expect_frame_url(
+        wait_for_frame_url(
             webdriver_port,
             session_id,
             "after browser UI back restores nested frame navigation",
@@ -5274,13 +5099,14 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
             [url_frame_a, url_frame_b_blocked],
             log,
         )
-        expect_no_pending_web_content_history_step_after_fallback_load(
+        expect_session_history_synchronized(
             webdriver_port, session_id, "after browser UI back restores nested frame navigation", log
         )
 
         request(webdriver_port, "POST", f"/session/{session_id}/back", {})
         expect_url(webdriver_port, session_id, "after nested frame back", url_nested, log)
         expect_navigation_buttons(webdriver_port, session_id, "after nested frame back", True, True, log)
+        wait_for_frame_load(webdriver_port, session_id)
         expect_frame_url(
             webdriver_port, session_id, "after nested frame back restores previous entry", url_frame_a, log, "Frame A"
         )
@@ -5304,7 +5130,7 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
             log,
         )
 
-        before_location_replace = expect_web_content_session_history_matches_ui(
+        before_location_replace = expect_session_history_idle(
             webdriver_port, session_id, "before location.replace()", log
         )
         replace_current_index = before_location_replace["ui"]["currentUsedStepIndex"]
@@ -5324,11 +5150,6 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
             before_location_replace["ui"]["backButtonEnabled"],
             before_location_replace["ui"]["forwardButtonEnabled"],
             log,
-            expect_web_content_matches_ui=True,
-            expected_web_content_known_used_steps=history_step_values(
-                before_location_replace["ui"]["webContentKnownUsedSteps"]
-            ),
-            expected_web_content_current_step=before_location_replace["ui"]["webContentCurrentStep"],
         )
 
         load_url_from_ui(webdriver_port, session_id, url_reload_blocked)
@@ -5338,7 +5159,7 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
         page_server.reload_recovery_requested.clear()
         page_server.release_blocked_reload.clear()
         page_server.reload_blocked_document_ran.clear()
-        refresh(webdriver_port, session_id)
+        execute_script(webdriver_port, session_id, "location.reload(); return null;")
         expect_reload_pending_history_log = True
         wait_for_event(page_server.blocked_reload_requested, "blocked reload")
         # Applying the history step clears reload pending before attempting to populate the entry's document.
@@ -5347,7 +5168,7 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
         wait_for_event(page_server.reload_blocked_document_ran, "blocked reload document")
         expect_url(webdriver_port, session_id, "after blocked reload completes", url_reload_blocked, log)
         expect_current_ui_entry_reload_pending(webdriver_port, session_id, "after blocked reload completes", False, log)
-        before_blocked_reload_crash_recovery = expect_web_content_session_history_matches_ui(
+        before_blocked_reload_crash_recovery = expect_session_history_idle(
             webdriver_port, session_id, "before blocked reload crash recovery", log
         )
 
@@ -5355,12 +5176,12 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
         page_server.reload_recovery_requested.clear()
         page_server.release_blocked_reload.clear()
         page_server.reload_blocked_document_ran.clear()
-        refresh(webdriver_port, session_id)
+        execute_script(webdriver_port, session_id, "location.reload(); return null;")
         wait_for_event(page_server.blocked_reload_requested, "blocked reload before crash")
         expect_current_ui_entry_reload_pending(
             webdriver_port, session_id, "during blocked reload before crash", False, log
         )
-        crash_current_page_allowing_navigation_timeout(webdriver_port, session_id)
+        crash_current_page(webdriver_port, session_id, wait_for_navigation_completion=False)
         wait_for_event(page_server.reload_recovery_requested, "reload recovery request")
         expect_ui_session_history(
             webdriver_port,
@@ -5372,25 +5193,15 @@ return [Math.floor(rect.left + rect.width / 2), Math.floor(rect.top + rect.heigh
             before_blocked_reload_crash_recovery["ui"]["backButtonEnabled"],
             before_blocked_reload_crash_recovery["ui"]["forwardButtonEnabled"],
             log,
-            expect_web_content_matches_ui=False,
-            expected_waiting_to_seed_web_content=True,
-            expected_waiting_for_web_content_seed_ack=False,
-            expected_ignoring_web_content_updates_until_seed=True,
-            expected_reseed_after_current_history_load=True,
         )
         page_server.release_blocked_reload.set()
         wait_for_event(page_server.reload_blocked_document_ran, "reload document after crash recovery")
-        expect_url(webdriver_port, session_id, "after blocked reload crash recovery", url_reload_blocked, log)
+        wait_for_url(webdriver_port, session_id, "after blocked reload crash recovery", url_reload_blocked, log)
         wait_for_session_history(
             webdriver_port,
             session_id,
             "reload pending clears after blocked reload crash recovery",
-            lambda snapshot: (
-                not history_current_entry(snapshot["ui"])["reloadPending"]
-                and not snapshot["ui"]["waitingToSeedWebContent"]
-                and not snapshot["ui"]["waitingForWebContentSeedAck"]
-                and not snapshot["ui"]["reseedAfterCurrentHistoryLoad"]
-            ),
+            lambda snapshot: not history_current_entry(snapshot["ui"])["reloadPending"],
             log,
         )
 

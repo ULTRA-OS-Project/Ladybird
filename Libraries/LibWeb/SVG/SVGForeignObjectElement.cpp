@@ -5,9 +5,8 @@
  */
 
 #include <LibGC/Heap.h>
+#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/Parser/Parser.h>
-#include <LibWeb/Layout/BlockContainer.h>
-#include <LibWeb/Layout/SVGForeignObjectBox.h>
 #include <LibWeb/SVG/AttributeNames.h>
 #include <LibWeb/SVG/SVGAnimatedLength.h>
 #include <LibWeb/SVG/SVGForeignObjectElement.h>
@@ -15,10 +14,8 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGForeignObjectElement);
-
-SVGForeignObjectElement::SVGForeignObjectElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGGraphicsElement(document, move(qualified_name))
+SVGForeignObjectElement::SVGForeignObjectElement(DOM::RustMadePrefix prefix)
+    : SVGGraphicsElement(prefix)
 {
 }
 
@@ -28,9 +25,13 @@ void SVGForeignObjectElement::initialize_element()
 {
 }
 
-RefPtr<Layout::Node> SVGForeignObjectElement::create_layout_node(NonnullRefPtr<CSS::ComputedValues const> style)
+CSS::ElementBoxKind SVGForeignObjectElement::box_kind() const
 {
-    return make_ref_counted<Layout::SVGForeignObjectBox>(document(), *this, style);
+    // NB: A mask or a pattern renders its content only where it is referenced, and foreign content is not part of
+    //     that rendering. Thus a foreignObject in a never-rendered subtree gets no box.
+    if (is_in_never_rendered_subtree())
+        return CSS::ElementBoxKind::NoBox;
+    return CSS::ElementBoxKind::SvgForeignObject;
 }
 
 void SVGForeignObjectElement::visit_edges(GC::Cell::Visitor& visitor)

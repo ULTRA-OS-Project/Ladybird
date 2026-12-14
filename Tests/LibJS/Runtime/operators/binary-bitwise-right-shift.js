@@ -65,6 +65,16 @@ test("shifting with non-numeric values", () => {
     expect(-Infinity >> Infinity).toBe(0);
 });
 
+test("shift count that is not finite", () => {
+    function shift(a, b) {
+        return a >> b;
+    }
+
+    expect(shift(2 ** 31, Infinity)).toBe(-2147483648);
+    expect(shift(-1.5, NaN)).toBe(-1);
+    expect(shift(-0, Infinity)).toBe(0);
+});
+
 describe("logical right shift on big ints", () => {
     expect(3n >> 1n).toBe(1n);
     expect(3n >> 2n).toBe(0n);
@@ -73,4 +83,16 @@ describe("logical right shift on big ints", () => {
     expect(-3n >> 128n).toBe(-1n);
     expect(-3n >> -6n).toBe(-192n);
     expect(-3n >> 0n).toBe(-3n);
+});
+
+test("big int operands are converted once", () => {
+    let calls = 0;
+    const lhs = {
+        valueOf() {
+            calls++;
+            return 4n;
+        },
+    };
+    expect(lhs >> 1n).toBe(2n);
+    expect(calls).toBe(1);
 });

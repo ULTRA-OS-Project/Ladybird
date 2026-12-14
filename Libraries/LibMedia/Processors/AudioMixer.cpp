@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Checked.h>
 #include <LibCore/EventLoop.h>
 #include <LibMedia/PipelineStatus.h>
 #include <LibMedia/Processors/AudioMixer.h>
@@ -20,29 +21,24 @@ AudioMixer::AudioMixer() = default;
 
 AudioMixer::~AudioMixer()
 {
-    Sync::MutexLocker locker { m_mutex };
     for (auto& [input, input_data] : m_inputs)
         input->set_wake_handler(nullptr);
 }
 
 ErrorOr<void> AudioMixer::connect_input(NonnullRefPtr<AudioProducer> const& input)
 {
-    Sync::MutexLocker locker { m_mutex };
+    input->set_wake_handler([this] {
+        dispatch_wake();
+    });
+
+    MutexLocker locker { m_mutex };
     VERIFY(!m_inputs.contains(input));
     m_inputs.set(input, InputMixingData());
-    input->set_wake_handler([this] {
-        bool should_wake;
-        {
-            Sync::MutexLocker locker { m_mutex };
-            should_wake = m_downstream_needs_wake;
-            m_downstream_needs_wake = false;
-        }
-        if (should_wake)
-            dispatch_wake();
-    });
     if (m_sample_specification.is_valid()) {
         if (auto result = input->set_output_sample_specification(m_sample_specification); result.is_error()) {
-            disconnect_input_while_locked(input);
+            remove_input_while_locked(input);
+            locker.unlock();
+            input->set_wake_handler(nullptr);
             return result.release_error();
         }
         input->set_playback_rate(m_playback_rate);
@@ -55,14 +51,16 @@ ErrorOr<void> AudioMixer::connect_input(NonnullRefPtr<AudioProducer> const& inpu
 
 void AudioMixer::disconnect_input(NonnullRefPtr<AudioProducer> const& input)
 {
-    Sync::MutexLocker locker { m_mutex };
-    VERIFY(m_inputs.contains(input));
-    disconnect_input_while_locked(input);
+    {
+        MutexLocker locker { m_mutex };
+        VERIFY(m_inputs.contains(input));
+        remove_input_while_locked(input);
+    }
+    input->set_wake_handler(nullptr);
 }
 
-void AudioMixer::disconnect_input_while_locked(NonnullRefPtr<AudioProducer> const& input)
+void AudioMixer::remove_input_while_locked(NonnullRefPtr<AudioProducer> const& input)
 {
-    input->set_wake_handler(nullptr);
     m_inputs.remove(input);
     // Removing an input can change what we can mix; wake downstream so it re-pulls.
     Core::deferred_invoke([self = NonnullRefPtr(*this)] {
@@ -72,26 +70,31 @@ void AudioMixer::disconnect_input_while_locked(NonnullRefPtr<AudioProducer> cons
 
 ErrorOr<void> AudioMixer::set_output_sample_specification(Audio::SampleSpecification sample_specification)
 {
-    Sync::MutexLocker locker { m_mutex };
-    if (m_sample_specification == sample_specification)
-        return {};
-    m_sample_specification = sample_specification;
-
     Vector<NonnullRefPtr<AudioProducer>> failed_inputs;
     Optional<Error> error;
-    auto timestamp = mix_head_timestamp();
-    for (auto& [input, input_data] : m_inputs) {
-        auto result = input->set_output_sample_specification(m_sample_specification);
-        if (result.is_error()) {
-            failed_inputs.append(input);
-            error = result.release_error();
-            continue;
+    {
+        MutexLocker locker { m_mutex };
+        if (m_sample_specification == sample_specification)
+            return {};
+        m_sample_specification = sample_specification;
+
+        auto timestamp = mix_head_timestamp();
+        for (auto& [input, input_data] : m_inputs) {
+            auto result = input->set_output_sample_specification(m_sample_specification);
+            if (result.is_error()) {
+                failed_inputs.append(input);
+                error = result.release_error();
+                continue;
+            }
+            input->seek(timestamp);
         }
-        input->seek(timestamp);
+
+        for (auto const& failed_input : failed_inputs)
+            remove_input_while_locked(failed_input);
     }
 
     for (auto const& failed_input : failed_inputs)
-        disconnect_input_while_locked(failed_input);
+        failed_input->set_wake_handler(nullptr);
 
     if (error.has_value())
         return error.release_value();
@@ -100,7 +103,7 @@ ErrorOr<void> AudioMixer::set_output_sample_specification(Audio::SampleSpecifica
 
 void AudioMixer::start()
 {
-    Sync::MutexLocker locker { m_mutex };
+    MutexLocker locker { m_mutex };
     m_started = true;
     for (auto& [input, input_data] : m_inputs)
         input->start();
@@ -113,7 +116,7 @@ Audio::SampleSpecification AudioMixer::sample_specification() const
 
 void AudioMixer::set_playback_rate(float rate)
 {
-    Sync::MutexLocker locker { m_mutex };
+    MutexLocker locker { m_mutex };
     if (m_playback_rate == rate)
         return;
     for (auto& [input, input_data] : m_inputs)
@@ -129,7 +132,7 @@ AK::Duration AudioMixer::mix_head_timestamp() const
 void AudioMixer::seek(AK::Duration timestamp)
 {
     {
-        Sync::MutexLocker locker { m_mutex };
+        MutexLocker locker { m_mutex };
         if (!m_sample_specification.is_valid())
             return;
 
@@ -141,8 +144,6 @@ void AudioMixer::seek(AK::Duration timestamp)
             input_data.next_frame = m_next_frame_to_write;
             input_data.last_status = PipelineStatus::Pending;
         }
-
-        m_downstream_needs_wake = true;
     }
 
     if (m_inputs.is_empty()) {
@@ -158,32 +159,64 @@ void AudioMixer::seek(AK::Duration timestamp)
 
 void AudioMixer::set_wake_handler(PipelineWakeHandler handler)
 {
-    m_wake_handler = move(handler);
+    m_wake_handler.set(move(handler));
 }
 
 void AudioMixer::dispatch_wake()
 {
-    if (m_wake_handler)
-        m_wake_handler();
+    m_wake_handler.dispatch();
 }
 
 AudioProducerOutput AudioMixer::peek()
 {
     VERIFY(m_sample_specification.is_valid());
-    Sync::MutexLocker locker { m_mutex };
+    MutexLocker locker { m_mutex };
     auto status = PipelineStatus::HaveData;
-    if (m_output_block.is_empty())
+    if (any_input_is_suspended_while_locked()) {
+        drop_buffered_data_while_locked();
+        status = PipelineStatus::Suspended;
+    } else if (m_output_block.is_empty()) {
         status = mix_into_output_block_while_locked();
+    }
     if (!m_output_block.is_empty())
         status = PipelineStatus::HaveData;
-    m_downstream_needs_wake = is_waiting_for_data(status);
-    return { m_output_block.is_empty() ? nullptr : &m_output_block, status };
+    return { m_output_block.is_empty() ? nullptr : &m_output_block, status, oldest_input_checkpoint_while_locked() };
 }
 
 void AudioMixer::consume()
 {
-    Sync::MutexLocker locker { m_mutex };
+    MutexLocker locker { m_mutex };
     m_output_block.clear();
+}
+
+bool AudioMixer::any_input_is_suspended_while_locked()
+{
+    for (auto& [input, input_data] : m_inputs) {
+        auto output = input->peek();
+        // A mix stops at the first input with nothing to mix, so the status of every other input is taken here. An
+        // input whose block is still being mixed keeps the status it had when the block was taken.
+        if (input_data.current_block.is_empty())
+            input_data.last_status = output.status;
+        input_data.last_checkpoint = output.checkpoint;
+        if (output.status == PipelineStatus::Suspended)
+            return true;
+    }
+    return false;
+}
+
+PipelineCheckpoint AudioMixer::oldest_input_checkpoint_while_locked() const
+{
+    Optional<PipelineCheckpoint> checkpoint;
+    for (auto const& [input, input_data] : m_inputs)
+        checkpoint = min(checkpoint.value_or(input_data.last_checkpoint), input_data.last_checkpoint);
+    return checkpoint.value_or(0);
+}
+
+void AudioMixer::drop_buffered_data_while_locked()
+{
+    m_output_block.clear();
+    for (auto& [input, input_data] : m_inputs)
+        input_data.current_block.clear();
 }
 
 PipelineStatus AudioMixer::mix_into_output_block_while_locked()
@@ -192,7 +225,14 @@ PipelineStatus AudioMixer::mix_into_output_block_while_locked()
     auto max_frame_count = AudioBlock::max_frame_count(channel_count);
 
     auto buffer_start_frame = m_next_frame_to_write;
-    auto frames_end_cap = buffer_start_frame + static_cast<i64>(max_frame_count);
+    Checked<i64> checked_frames_end_cap = buffer_start_frame;
+    checked_frames_end_cap += static_cast<i64>(max_frame_count);
+    // A seek to the end of representable time has no frames left to mix.
+    if (checked_frames_end_cap.has_overflow()) {
+        drop_buffered_data_while_locked();
+        return PipelineStatus::EndOfStream;
+    }
+    auto frames_end_cap = checked_frames_end_cap.value();
 
     auto combined_status_after_mix = PipelineStatus::EndOfStream;
     i64 latest_mixed_frame = frames_end_cap;
@@ -240,11 +280,10 @@ PipelineStatus AudioMixer::mix_into_output_block_while_locked()
             current_block.clear();
             auto output = input.peek();
             input_data.last_status = output.status;
-            // A suspended input only resumes on demand; seek it to the position this mix needs.
+            input_data.last_checkpoint = output.checkpoint;
             if (output.status == PipelineStatus::Suspended) {
-                input.seek(AK::Duration::from_time_units(input_data.next_frame, 1, m_sample_specification.sample_rate()));
-                input_data.last_status = PipelineStatus::Pending;
-                break;
+                drop_buffered_data_while_locked();
+                return PipelineStatus::Suspended;
             }
             if (output.status == PipelineStatus::EndOfStream) {
                 input_data.next_frame = frames_end_cap;

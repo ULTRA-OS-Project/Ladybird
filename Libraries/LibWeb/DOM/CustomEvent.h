@@ -1,46 +1,38 @@
 /*
  * Copyright (c) 2021, Luke Wilde <lukew@serenityos.org>
  * Copyright (c) 2022, Andreas Kling <andreas@ladybird.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
 #pragma once
 
-#include <AK/FlyString.h>
-#include <LibJS/Runtime/Value.h>
-#include <LibWeb/Bindings/CustomEvent.h>
-#include <LibWeb/DOM/Event.h>
+#include <AK/Utf16FlyString.h>
+#include <LibGC/Ptr.h>
 #include <LibWeb/Export.h>
+#include <LibWeb/Forward.h>
+#include <LibWebCommon/HighResolutionTime/DOMHighResTimeStamp.h>
+
+namespace Web::Bindings {
+
+enum class InterfaceName : u16;
+class RustInterfaceCell;
+
+}
 
 namespace Web::DOM {
 
-using CustomEventInit = Bindings::CustomEventInit;
+// NB: The detail is the wrapper, in the realm of the settings object, of an object of an interface implemented in Rust.
+WEB_API GC::Ref<Event> create_custom_event(HighResolutionTime::DOMHighResTimeStamp, Utf16FlyString const& type, HTML::EnvironmentSettingsObject& detail_settings_object, Bindings::InterfaceName, Bindings::RustInterfaceCell& detail);
 
-// https://dom.spec.whatwg.org/#customevent
-class WEB_API CustomEvent : public Event {
-    WEB_WRAPPABLE(CustomEvent, Event);
-    GC_DECLARE_ALLOCATOR(CustomEvent);
+template<typename T>
+requires(IsBaseOf<Bindings::RustInterfaceCell, T> && requires { T::s_interface_name; })
+GC::Ref<Event> create_custom_event(HighResolutionTime::DOMHighResTimeStamp time_stamp, Utf16FlyString const& type, HTML::EnvironmentSettingsObject& detail_settings_object, T& detail)
+{
+    return create_custom_event(time_stamp, type, detail_settings_object, T::s_interface_name, detail);
+}
 
-public:
-    [[nodiscard]] static GC::Ref<CustomEvent> create(JS::Object const& relevant_global_object, FlyString const& event_name, CustomEventInit const& = {});
-    [[nodiscard]] static GC::Ref<CustomEvent> create(FlyString const& event_name, CustomEventInit const&, HighResolutionTime::DOMHighResTimeStamp);
-    [[nodiscard]] static GC::Ref<CustomEvent> create_for_constructor(Utf16String const& event_name, CustomEventInit const&, HighResolutionTime::DOMHighResTimeStamp);
-
-    virtual ~CustomEvent() override;
-
-    // https://dom.spec.whatwg.org/#dom-customevent-detail
-    JS::Value const& detail() const { return m_detail; }
-
-    virtual void visit_edges(GC::Cell::Visitor&) override;
-
-    void init_custom_event(Utf16FlyString const& type, bool bubbles, bool cancelable, JS::Value detail);
-
-private:
-    CustomEvent(FlyString const& event_name, CustomEventInit const& event_init, HighResolutionTime::DOMHighResTimeStamp);
-
-    // https://dom.spec.whatwg.org/#dom-customevent-initcustomevent-type-bubbles-cancelable-detail-detail
-    JS::Value m_detail { JS::js_null() };
-};
+GC::Ref<Event> create_custom_event(HighResolutionTime::DOMHighResTimeStamp);
 
 }

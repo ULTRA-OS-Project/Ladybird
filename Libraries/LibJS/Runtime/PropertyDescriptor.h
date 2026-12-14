@@ -7,8 +7,10 @@
 #pragma once
 
 #include <AK/Optional.h>
-#include <AK/String.h>
+#include <AK/Utf16String.h>
+#include <AK/Vector.h>
 #include <LibGC/Cell.h>
+#include <LibGC/Ptr.h>
 #include <LibJS/Export.h>
 #include <LibJS/Forward.h>
 #include <LibJS/Runtime/Value.h>
@@ -17,26 +19,15 @@ namespace JS {
 
 // 6.2.5 The Property Descriptor Specification Type, https://tc39.es/ecma262/#sec-property-descriptor-specification-type
 
-Value from_property_descriptor(VM&, Optional<PropertyDescriptor> const&);
-ThrowCompletionOr<PropertyDescriptor> to_property_descriptor(VM&, Value);
-
 class JS_API PropertyDescriptor {
 public:
     [[nodiscard]] bool is_accessor_descriptor() const;
     [[nodiscard]] bool is_data_descriptor() const;
-    [[nodiscard]] bool is_generic_descriptor() const;
-
-    [[nodiscard]] PropertyAttributes attributes() const;
-
-    void complete();
-
     // Not a standard abstract operation, but "If every field in Desc is absent".
     [[nodiscard]] bool is_empty() const
     {
-        return !value.has_value() && !get.has_value() && !set.has_value() && !writable.has_value() && !enumerable.has_value() && !configurable.has_value() && !unimplemented.has_value();
+        return !value.has_value() && !get.has_value() && !set.has_value() && !writable.has_value() && !enumerable.has_value() && !configurable.has_value();
     }
-
-    void visit_edges(GC::Cell::Visitor&);
 
     Optional<Value> value {};
     Optional<GC::Ptr<FunctionObject>> get {};
@@ -44,8 +35,7 @@ public:
     Optional<bool> writable {};
     Optional<bool> enumerable {};
     Optional<bool> configurable {};
-    Optional<bool> unimplemented {};
-
+    // The property's slot in its object's storage, which the runtime's inline caches are filled from.
     Optional<u32> property_offset {};
 };
 
@@ -70,8 +60,6 @@ struct Formatter<JS::PropertyDescriptor> : Formatter<FormatString> {
             TRY(parts.try_append(Utf16String::formatted("[[Enumerable]]: {}", *property_descriptor.enumerable)));
         if (property_descriptor.configurable.has_value())
             TRY(parts.try_append(Utf16String::formatted("[[Configurable]]: {}", *property_descriptor.configurable)));
-        if (property_descriptor.unimplemented.has_value())
-            TRY(parts.try_append(Utf16String::formatted("[[Unimplemented]]: {}", *property_descriptor.unimplemented)));
         return Formatter<Utf16String> {}.format(builder, Utf16String::formatted("PropertyDescriptor {{ {} }}", Utf16String::join(", "sv, parts)));
     }
 };

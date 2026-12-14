@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <AK/ByteString.h>
+#include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/NonnullRawPtr.h>
 #include <AK/Optional.h>
@@ -13,41 +15,62 @@
 #include <AK/SourceLocation.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
+#include <AK/Time.h>
 #include <AK/WeakPtr.h>
+#include <LibAudio/Audibility.h>
+#include <LibAudio/PlaybackGroupId.h>
+#include <LibCamera/DeviceInfo.h>
+#include <LibCompositing/Types.h>
 #include <LibCore/Forward.h>
 #include <LibGfx/Point.h>
 #include <LibGfx/SharedImage.h>
 #include <LibHTTP/Header.h>
 #include <LibIPC/ConnectionToServer.h>
 #include <LibIPC/Transport.h>
-#include <LibRequests/CameFromCache.h>
+#include <LibMediaClient/Client.h>
+#include <LibRequests/CacheState.h>
 #include <LibRequests/NetworkError.h>
 #include <LibRequests/RequestTimingInfo.h>
-#include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/Navigation.h>
-#include <LibWeb/CSS/StyleSheetIdentifier.h>
-#include <LibWeb/Compositor/Types.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
-#include <LibWeb/Forward.h>
-#include <LibWeb/HTML/ActivateTab.h>
-#include <LibWeb/HTML/CrossProcessId.h>
-#include <LibWeb/HTML/FileFilter.h>
-#include <LibWeb/HTML/HistoryHandlingBehavior.h>
-#include <LibWeb/HTML/ReplicatedNavigableState.h>
-#include <LibWeb/HTML/SameDocumentNavigationEntry.h>
-#include <LibWeb/HTML/Scripting/ScriptRegistry.h>
-#include <LibWeb/HTML/SelectItem.h>
-#include <LibWeb/HTML/SessionHistoryEntry.h>
-#include <LibWeb/HTML/UserNavigationInvolvement.h>
-#include <LibWeb/HTML/VisibilityState.h>
-#include <LibWeb/HTML/WebViewHints.h>
-#include <LibWeb/HTML/WorkerAgentTypes.h>
-#include <LibWeb/Page/EventResult.h>
-#include <LibWeb/Page/ScreenWakeLockHandle.h>
-#include <LibWeb/Page/ViewportIsFullscreen.h>
-#include <LibWeb/StorageAPI/StorageEndpoint.h>
+#include <LibURL/Origin.h>
+#include <LibURL/URL.h>
+#include <LibWebCommon/Bindings/Navigation.h>
+#include <LibWebCommon/CSS/StyleSheetIdentifier.h>
+#include <LibWebCommon/Forward.h>
+#include <LibWebCommon/Gamepad/GamepadSnapshot.h>
+#include <LibWebCommon/HTML/ActivateTab.h>
+#include <LibWebCommon/HTML/ApplyHistoryStep.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/HTML/FileFilter.h>
+#include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
+#include <LibWebCommon/HTML/HistoryOperation.h>
+#include <LibWebCommon/HTML/MuteState.h>
+#include <LibWebCommon/HTML/ReplicatedNavigableState.h>
+#include <LibWebCommon/HTML/SameDocumentNavigationEntry.h>
+#include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
+#include <LibWebCommon/HTML/Scripting/ScriptRegistryTypes.h>
+#include <LibWebCommon/HTML/SelectItem.h>
+#include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
+#include <LibWebCommon/HTML/UserNavigationInvolvement.h>
+#include <LibWebCommon/HTML/VisibilityState.h>
+#include <LibWebCommon/HTML/WebViewHints.h>
+#include <LibWebCommon/HTML/WorkerAgentTypes.h>
+#include <LibWebCommon/Loader/LoaderConfigSnapshot.h>
+#include <LibWebCommon/Page/EventResult.h>
+#include <LibWebCommon/Page/PageId.h>
+#include <LibWebCommon/Page/ScreenWakeLockState.h>
+#include <LibWebCommon/Page/ViewportIsFullscreen.h>
+#include <LibWebCommon/StorageAPI/StorageEndpoint.h>
+#include <LibWebCommon/WebView/Debugger.h>
+#include <LibWebView/AudioServerActivity.h>
+#include <LibWebView/BlobURLStore.h>
+#include <LibWebView/BrowsingSession.h>
+#include <LibWebView/ChildIdentity.h>
 #include <LibWebView/Forward.h>
-#include <LibWebView/PrivateBrowsing.h>
+#include <LibWebView/IndexedDBRegistry.h>
+#include <LibWebView/RequestServerSiteBindings.h>
+#include <LibWebView/StorageAreaRegistry.h>
+#include <LibWebView/WebContentPage.h>
+#include <LibWebView/WebDriverBiDiNetworkEvents.h>
 #include <WebContent/WebContentClientEndpoint.h>
 #include <WebContent/WebContentServerEndpoint.h>
 
@@ -56,259 +79,362 @@ namespace WebView {
 class ViewImplementation;
 
 class WEBVIEW_API WebContentClient final
-    : public IPC::ConnectionToServer<WebContentClientEndpoint, WebContentServerEndpoint>
-    , public WebContentClientEndpoint {
+    : public IPC::ConnectionToServer<WebContentClientEndpoint, WebContentServerEndpoint, WebContentClientPageRoutingStub>
+    , public WebContentClientEndpoint
+    , public StorageAreaListener
+    , public IndexedDBClientOwner {
     C_OBJECT_ABSTRACT(WebContentClient);
 
-public:
-    using InitTransport = Messages::WebContentServer::InitTransport;
+    friend class WebContentTestClient;
 
+public:
     template<CallableAs<IterationDecision, WebContentClient&> Callback>
     static void for_each_client(Callback callback);
 
     static size_t client_count() { return clients().size(); }
-    static Optional<WebContentClient&> client_for_compositor_context_id(Web::Compositor::CompositorContextId);
+    static Optional<WebContentClient&> client_for_compositor_context_id(Web::CompositorContextId);
 
-    WebContentClient(NonnullOwnPtr<IPC::Transport>, IsPrivate, u64 initial_page_id, Web::HTML::CrossProcessId root_navigable_id);
+    virtual Messages::WebContentClient::DidRequestFileSystemOperationResponse did_request_file_system_operation(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request request) override;
+    virtual Messages::WebContentClient::DidAddBlobUrlEntryResponse did_add_blob_url_entry(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry) override;
+    virtual void did_remove_blob_url_entries(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls) override;
+    virtual void close_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token) override;
+    virtual void did_retain_blob_url_token(Web::HTML::CrossProcessId navigable_id, URL::BlobURLEntry::Token token) override;
+    virtual Messages::WebContentClient::DidRequestBlobUrlEntryResponse did_request_blob_url_entry(Utf16String url, Optional<URL::BlobURLEntry::Token> token) override;
+
+    WebContentClient(NonnullOwnPtr<IPC::Transport>, BrowsingSession&, Web::PageId initial_page_id, Web::HTML::CrossProcessId root_navigable_id);
     ~WebContentClient();
 
     IsPrivate is_private() const { return m_is_private; }
+    BrowsingSession& session() const { return *m_session; }
 
-    void assign_view(Badge<Application>, ViewImplementation&);
-    void register_view(u64 page_id, ViewImplementation&);
-    void unregister_view(u64 page_id);
+    RequestServerSiteBindings& request_server_site_bindings() { return m_request_server_site_bindings; }
+    RequestServerSiteBindings const& request_server_site_bindings() const { return m_request_server_site_bindings; }
+    void remove_blob_url_entries();
+
+    void connect_test_endpoint(NonnullOwnPtr<IPC::Transport>);
+    // Null outside test mode: the test endpoint is only connected when the UI process runs tests.
+    WebContentTestClient* test_connection() { return m_test_connection; }
+
+    void set_initial_top_level_history_entry(Badge<Application>, Web::HTML::SessionHistoryEntryDescriptor entry, Web::HTML::CrossProcessId document_id, Web::HTML::EnvironmentId environment_id)
+    {
+        m_initial_top_level_history_entry = move(entry);
+        m_initial_top_level_document_id = document_id;
+        m_initial_top_level_environment_id = move(environment_id);
+    }
+    WebContentPage& open_initial_page_for_new_top_level_traversable();
+    WebContentPage& open_page_for_new_top_level_traversable(Web::PageId, CanonicalTraversable&);
+    void discard_page_of_undisplayed_top_level_traversable(Web::PageId);
+    void close_page_of_closed_tab(Web::PageId page_id);
 
     void set_compositor_connection_id(Badge<Application>, i32);
     Optional<i32> compositor_connection_id(Badge<Application>) const { return m_compositor_connection_id; }
 
-    void prepare_for_detached_close(u64 page_id);
-    void request_close(u64 page_id);
+    virtual void did_misbehave(StringView message_name, StringView reason) override;
+    // The process is about to be ended for using more memory than the limit.
+    void did_exceed_memory_limit() { m_exceeded_memory_limit = true; }
+    // A tab that a page of this process belongs to was shown or hidden.
+    void did_change_visibility_of_a_tab();
+    enum class HTTPCookieAccess : u8 {
+        Allowed,
+        // A WebDriver cookie command runs, but for another document, which the renderer may not have heard of yet.
+        RefusedForURL,
+        Refused,
+    };
+    HTTPCookieAccess http_cookie_access_for(URL::URL const&) const;
+    static bool renderers_may_synthesize_input_for_testing();
+    bool may_read_local_files() const;
 
-    void web_ui_disconnected(Badge<WebUI>);
-    void register_embedded_page(u64 page_id, CanonicalNavigable&);
-    void unregister_embedded_page(u64 page_id);
+    // The site compatibility data a test gave the process, which the navigations the UI process fetches for its pages
+    // read too.
+    RefPtr<Web::SharedSiteCompatibilityData const> const& site_compatibility_data_for_testing() const { return m_site_compatibility_data_for_testing; }
+    void set_site_compatibility_data_for_testing(NonnullRefPtr<Web::SharedSiteCompatibilityData const> data) { m_site_compatibility_data_for_testing = move(data); }
+    // Documents with no site, such as those of an opaque origin, come with whatever made them, so they do not count.
+    void did_host_document_of_site(Utf16String site);
 
-    CanonicalNavigable* embedded_page_host(u64 page_id);
-    CanonicalNavigable* navigable_for_page(u64 page_id);
-    Optional<CanonicalNavigable&> hosted_navigable_for_page(u64 page_id, Web::HTML::CrossProcessId navigable_id);
+    // Connects a client to the ImageDecoder of this process, for its main thread or for a worker on a thread of it.
+    Optional<IPC::TransportHandle> connect_new_image_decoder_client(Optional<u64>& client_generation);
 
-    Optional<CanonicalNavigable&> child_frame(u64 page_id, Web::HTML::CrossProcessId frame_id);
+    // A process that has hosted local file content may read local files. Site isolation gives such content processes
+    // of its own, which host nothing else.
+    bool has_hosted_local_file_content() const { return m_has_hosted_local_file_content; }
+    void set_has_hosted_local_file_content() { m_has_hosted_local_file_content = true; }
+    // The WebUI whose documents the process has hosted, whose channel the process may have. Site isolation gives such
+    // documents processes of their own, which host nothing else.
+    Optional<String> const& hosted_web_ui() const { return m_hosted_web_ui; }
+    void set_hosted_web_ui(String host) { m_hosted_web_ui = move(host); }
+    // A process can take in a tab of an origin only if all it has ever hosted, and so may still hold, is tabs of that
+    // origin with their same-site and data: URL iframes. An origin-keyed tab keeps apart from the other origins of
+    // its site, so it only joins origin-keyed tabs of its origin, in a process that has not hosted iframes of those
+    // other origins. The user may let the tabs of all origins of a site share processes, which then go by site.
+    void note_hosted_document(CanonicalDocument const&);
+    bool has_hosted_only_tabs_like(CanonicalDocument const&) const;
+    bool has_hosted_only_tabs_unlike(CanonicalDocument const&) const;
+    void register_embedded_page(Web::PageId page_id, CanonicalTraversable&);
+    void unregister_embedded_page(Web::PageId page_id);
+    Optional<Web::PageId> page_id_for_traversable(CanonicalTraversable const&) const;
+    bool holds_part_of_a_tab_in_the_group_of(CanonicalTraversable const&);
+    void release_unneeded_representing_pages();
+    bool hosts_an_environment_with_storage_key(Web::StorageAPI::StorageKey const&);
+    Optional<CanonicalEnvironmentSettingsObject const&> hosted_environment(Web::HTML::EnvironmentId const& environment_id);
+    bool hosts_a_document_of_origin(URL::Origin const&);
 
-    bool has_views() const { return !m_views.is_empty(); }
+    WebContentPage* page(Web::PageId page_id) const;
+    template<CallableAs<IterationDecision, WebContentPage&> Callback>
+    void for_each_page(Callback);
 
-    void notify_all_views_of_crash();
+    Optional<CanonicalNavigable&> hosted_navigable(Web::HTML::CrossProcessId navigable_id);
+    // True for every page ID the UI process has handed to this connection, closed pages included, since a
+    // message the connection sent while it had the page can arrive after the page is gone.
+    virtual bool may_act_for_page(Web::PageId page_id) const override;
+    // True for every storage area ID the UI process has handed to this connection, torn-down areas included, for
+    // the same reason.
+    virtual bool may_act_for_storage_area(Web::StorageAPI::StorageAreaId) const override;
+
+    // The tabs with an open page in this process, each listed once.
+    Vector<u64> performance_owners() const;
+    Optional<u64> exclusive_performance_owner() const;
+
+    void did_lose_process();
+    void did_save_crash_report(ByteString const& report_name);
     ErrorOr<void> reconnect_to_compositor_process(Badge<Application>);
     ErrorOr<void> recreate_compositor_contexts(Badge<Application>);
+    // The user let the page at the URL capture audio. The process's AudioServer hears of the permission before this
+    // returns, so a page told afterwards finds it in place.
+    // A file: page's microphone grant, which has no origin to be kept for; every other site's is the PermissionManager's.
+    ErrorOr<void> grant_audio_capture_to_file(URL::URL const&);
+
+    // The sites this process asked for the permissions of, which the UI process keeps it up to date on.
+    Vector<URL::Origin> const& permission_origins() const { return m_permission_origins; }
+    // Keeps the process up to date on a site's permissions from now on.
+    void add_permission_origin(URL::Origin const&);
+    // The permission follows the origins the process's open pages show, so it goes with a navigation away.
+    void update_audio_capture_permission();
+    // The same for the camera, whose permission is another: the process's CameraServer hears of it.
+    ErrorOr<void> grant_camera_capture_to_file(URL::URL const&);
+    void update_camera_capture_permission();
+    // The cameras by name, the default one marked, if the process has looked for cameras; none otherwise.
+    Vector<Camera::DeviceInfo> camera_devices() const;
+    // The camera the user chose, which every process's pages get from here on when they name none. It lasts as long as
+    // the browser runs.
+    // FIXME: Keep it with the settings, and offer the choice there too.
+    static void set_preferred_camera(ByteString device_id);
+    // Both, for a change that says nothing of which.
+    void update_capture_permissions();
+    u64 audio_capture_decision_count() const { return m_audio_capture_decision_count; }
+    u64 audio_capture_refusal_count() const { return m_audio_capture_refusal_count; }
+    // Stands in for the AudioServer reporting a capture stream with the given label, which the renderer chooses.
+    void report_audio_capture_for_testing(Web::PageId labelled_page_id, bool capturing);
+    // The process's AudioServer plays the page's sound while the page is authorized. It hears of an authorization
+    // before this returns, so a document the page goes on to run is heard from its start.
+    void authorize_audio_playback(Web::PageId);
+    void revoke_audio_playback(Web::PageId);
+    // Muting the page leaves its sound out whether or not it is authorized, and authorizes nothing.
+    void set_audio_playback_mute_state(Web::PageId, Web::HTML::MuteState);
+    void forget_audio_playback(Web::PageId);
     void replay_compositor_view_state_after_reconnect(Badge<Application>);
     void notify_compositor_process_reconnected(Badge<Application>);
-    Web::Compositor::CompositorContextId compositor_context_id_for_page(u64 page_id);
-    Optional<u64> page_id_for_compositor_context_id(Web::Compositor::CompositorContextId) const;
-    bool send_async_scroll_to_compositor(u64 page_id, Gfx::FloatPoint position, Gfx::FloatPoint delta_in_device_pixels);
-    bool handle_mouse_event_in_compositor(u64 page_id, Web::MouseEvent const&);
-    bool handle_pinch_event_in_compositor(u64 page_id, Web::PinchEvent const&);
-    void dispatch_mouse_event_to_web_content(u64 page_id, Web::MouseEvent const&);
-    void notify_presented_bitmap_ready_to_paint(u64 page_id, i32 bitmap_id);
-    void did_present_backing_stores(u64 page_id, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores);
-    void did_present_bitmap(u64 page_id, Gfx::IntRect content_rect, Gfx::IntRect damage_rect, i32 bitmap_id);
+    Web::CompositorContextId compositor_context_id_for_page(WebContentPage const&);
+    Web::CompositorContextId allocate_compositor_context(Web::PageId page_id, Web::PagePresentationRegistration);
+    Optional<Web::PageId> page_id_for_compositor_context_id(Web::CompositorContextId) const;
+    bool has_requested_close() const { return m_requested_close; }
+    void close_server_if_unused();
 
-    pid_t pid() const { return m_process_handle.pid; }
-    void set_pid(pid_t pid) { m_process_handle.pid = pid; }
+    pid_t pid() const { return m_child_identity.pid; }
+    u64 child_id() const { return m_child_identity.child_id; }
+    void set_child_identity(ChildIdentity identity) { m_child_identity = identity; }
 
 private:
-    friend class SiteIsolationManager;
-
-    void maybe_record_history_visit_for_current_load(u64 page_id, URL::URL const&, Optional<String> title, StringView reason);
-    void close_server_if_unused();
-    bool forget_compositor_context(Web::Compositor::CompositorContextId);
+    bool forget_compositor_context(Web::CompositorContextId);
     void destroy_all_compositor_contexts();
+    void cancel_navigation_transactions();
+
+    virtual WebContentClientPageStub* page_stub(Web::PageId const& page_id) override { return page(page_id); }
 
     virtual void die() override;
 
-    virtual Messages::WebContentClient::AllocateCompositorContextIdResponse allocate_compositor_context_id(u64 page_id, Web::Compositor::PagePresentationRegistration) override;
-    virtual void did_destroy_compositor_context(Web::Compositor::CompositorContextId) override;
-    virtual Messages::WebContentClient::DecideNavigationProcessResponse decide_navigation_process(u64 page_id, Optional<Web::HTML::CrossProcessId> frame_id, URL::URL current_url, URL::URL target_url, Web::NavigationTarget) override;
-    virtual void did_request_new_process_for_navigation(u64 page_id, URL::URL url, Web::HTML::DocumentResource document_resource, Web::Bindings::NavigationHistoryBehavior history_handling, Optional<Web::HTML::NavigationSourceSnapshot> source_snapshot) override;
-    virtual void did_request_new_process_for_child_frame_navigation(u64 page_id, Web::HTML::CrossProcessId frame_id, URL::URL url, Web::HTML::DocumentResource document_resource, Web::Bindings::NavigationHistoryBehavior history_handling, Optional<Web::HTML::NavigationSourceSnapshot> source_snapshot) override;
-    virtual void did_create_child_frame(u64 page_id, Web::HTML::CrossProcessId parent_frame_id, Web::HTML::CrossProcessId frame_id, Web::HTML::ReplicatedNavigableState replicated_state) override;
-    virtual void did_update_child_frame_viewport(u64 page_id, Web::HTML::CrossProcessId frame_id, Web::DevicePixelRect viewport_rect, double device_pixel_ratio) override;
-    virtual void did_commit_child_frame_navigation(u64 page_id, Web::HTML::CrossProcessId frame_id, Web::HTML::ReplicatedNavigableState replicated_state) override;
-    virtual void did_change_top_level_active_document(u64 page_id, Web::HTML::ReplicatedNavigableState replicated_state) override;
-    virtual void did_destroy_child_frame(u64 page_id, Web::HTML::CrossProcessId frame_id) override;
-    virtual void did_start_webdriver_navigation(u64 page_id, URL::URL url) override;
-    virtual void did_finish_loading(u64 page_id, Optional<Utf16String>, URL::URL) override;
-    virtual void did_request_refresh(u64 page_id) override;
-    virtual void did_request_cursor_change(u64 page_id, Gfx::Cursor) override;
-    virtual void did_change_title(u64 page_id, Utf16String) override;
-    virtual void did_update_editing_history_state(u64 page_id, bool can_undo, bool can_redo) override;
-    virtual void did_change_url(u64 page_id, URL::URL) override;
-    virtual void did_request_tooltip_override(u64 page_id, Gfx::IntPoint, ByteString) override;
-    virtual void did_stop_tooltip_override(u64 page_id) override;
-    virtual void did_enter_tooltip_area(u64 page_id, ByteString) override;
-    virtual void did_leave_tooltip_area(u64 page_id) override;
-    virtual void did_hover_link(u64 page_id, URL::URL) override;
-    virtual void did_unhover_link(u64 page_id) override;
-    virtual void did_click_link(u64 page_id, URL::URL, ByteString, unsigned) override;
-    virtual void did_middle_click_link(u64 page_id, URL::URL, ByteString, unsigned) override;
-    virtual void did_start_loading(u64 page_id, Optional<Utf16String>, URL::URL, Web::HTML::DocumentResource, bool, Web::Bindings::NavigationHistoryBehavior) override;
-    virtual void did_cancel_loading(u64 page_id, Optional<Utf16String>, URL::URL) override;
-    virtual Messages::WebContentClient::DidStartDownloadWithoutRequestResponse did_start_download_without_request(u64 page_id, URL::URL, ByteString suggested_filename, Optional<u64> total_size) override;
-    virtual Messages::WebContentClient::DidStartDownloadResponse did_start_download(u64 page_id, URL::URL, ByteString suggested_filename, Optional<u64> total_size, int request_server_client_id, u64 request_server_request_id, ByteBuffer initial_data) override;
-    virtual void did_receive_download_data(u64 page_id, u64 download_id, ByteBuffer data) override;
-    virtual void did_finish_download(u64 page_id, u64 download_id) override;
-    virtual void did_fail_download(u64 page_id, u64 download_id, String error) override;
-    virtual void did_request_context_menu(u64 page_id, Gfx::IntPoint, Web::ContextMenuForInputEventsTarget) override;
-    virtual void did_request_link_context_menu(u64 page_id, Gfx::IntPoint, URL::URL, ByteString, unsigned) override;
-    virtual void did_request_image_context_menu(u64 page_id, Gfx::IntPoint, URL::URL, ByteString, unsigned, Optional<Gfx::ShareableBitmap>) override;
-    virtual void did_request_media_context_menu(u64 page_id, Gfx::IntPoint, ByteString, unsigned, Web::Page::MediaContextMenu) override;
-    virtual void did_get_source(u64 page_id, URL::URL, URL::URL, Utf16String) override;
-    virtual void did_inspect_dom_tree(u64 page_id, String) override;
-    virtual void did_inspect_storage(u64 page_id, u64 request_id, String) override;
-    virtual void did_inspect_dom_node(u64 page_id, DOMNodeProperties) override;
-    virtual void did_inspect_grid_layouts(u64 page_id, String) override;
-    virtual void did_inspect_current_grid(u64 page_id, String) override;
-    virtual void did_inspect_current_flexbox(u64 page_id, String) override;
-    virtual void did_inspect_indexed_database(u64 page_id, u64 request_id, String) override;
-    virtual void did_inspect_accessibility_tree(u64 page_id, String) override;
-    virtual void did_get_hovered_node_id(u64 page_id, Web::UniqueNodeID node_id) override;
-    virtual void did_get_node_id_at_position(u64 page_id, u64 request_id, Web::UniqueNodeID node_id) override;
-    virtual void did_finish_editing_dom_node(u64 page_id, Optional<Web::UniqueNodeID> node_id) override;
-    virtual void did_mutate_dom(u64 page_id, Mutation) override;
-    virtual void did_get_dom_node_html(u64 page_id, String html) override;
-    virtual void did_list_style_sheets(u64 page_id, Vector<Web::CSS::StyleSheetIdentifier> stylesheets) override;
-    virtual void did_get_style_sheet_source(u64 page_id, Web::CSS::StyleSheetIdentifier identifier, URL::URL, Utf16String source) override;
-    virtual void did_list_devtools_sources(u64 page_id, u64 request_id, Vector<Web::HTML::ScriptRegistry::Description> sources) override;
-    virtual void did_get_devtools_source(u64 page_id, Web::HTML::ScriptRegistry::Identifier source_id, Optional<Web::HTML::ScriptRegistry::Content> source) override;
-    virtual void did_add_devtools_source(u64 page_id, Web::HTML::ScriptRegistry::Description source) override;
-    virtual void did_resolve_dom_node_url(u64 page_id, u64 request_id, String resolved_url) override;
-    virtual void did_take_screenshot(u64 page_id, Gfx::ShareableBitmap screenshot) override;
-    virtual void did_get_internal_page_info(u64 page_id, PageInfoType, Optional<Core::AnonymousBuffer>) override;
-    virtual void did_execute_js_console_input(u64 page_id, JsonValue) override;
-    virtual void did_output_js_console_message(u64 page_id, ConsoleOutput) override;
-    virtual void did_start_network_request(u64 page_id, u64 request_id, URL::URL, ByteString method, Vector<HTTP::Header>, ByteBuffer request_body, Optional<String> initiator_type, String referrer_policy, bool is_navigation_request, Web::Fetch::Infrastructure::Request::Priority) override;
-    virtual void did_receive_network_response_headers(u64 page_id, u64 request_id, u32 status_code, Optional<String> reason_phrase, Vector<HTTP::Header>, Requests::CameFromCache) override;
-    virtual void did_receive_network_response_body(u64 page_id, u64 request_id, ByteBuffer data) override;
-    virtual void did_finish_network_request(u64 page_id, u64 request_id, u64 body_size, Requests::RequestTimingInfo, Optional<Requests::NetworkError>) override;
-    virtual void did_change_favicon(u64 page_id, Gfx::ShareableBitmap) override;
-    virtual void did_request_alert(u64 page_id, Utf16String) override;
-    virtual void did_request_confirm(u64 page_id, Utf16String) override;
-    virtual void did_request_prompt(u64 page_id, Utf16String, Utf16String) override;
-    virtual void did_request_set_prompt_text(u64 page_id, Utf16String message) override;
-    virtual void did_request_accept_dialog(u64 page_id) override;
-    virtual void did_request_dismiss_dialog(u64 page_id) override;
-    virtual void did_request_document_cookie_version_index(u64 page_id, i64 document_id, String domain) override;
-    virtual Messages::WebContentClient::DidRequestAllCookiesWebdriverResponse did_request_all_cookies_webdriver(URL::URL) override;
-    virtual Messages::WebContentClient::DidRequestAllCookiesCookiestoreResponse did_request_all_cookies_cookiestore(URL::URL) override;
+    virtual Messages::WebContentClient::AllocateCompositorContextIdResponse allocate_compositor_context_id(Web::PageId page_id, Web::PagePresentationRegistration) override;
+    virtual void did_destroy_compositor_context(Web::CompositorContextId) override;
+    virtual Messages::WebContentClient::DidRequestAllCookiesWebdriverResponse did_request_all_cookies_webdriver(URL::URL, Optional<HTTP::Cookie::PartitionContext>) override;
+    virtual Messages::WebContentClient::DidRequestAllCookiesCookiestoreResponse did_request_all_cookies_cookiestore(Web::PageId page_id, Web::HTML::EnvironmentId, URL::URL) override;
+    virtual Messages::WebContentClient::DidRequestPermissionSnapshotResponse did_request_permission_snapshot(Web::PageId, URL::Origin top_level_origin) override;
     virtual Messages::WebContentClient::DidRequestNamedCookieResponse did_request_named_cookie(URL::URL, String) override;
-    virtual Messages::WebContentClient::DidRequestCookieResponse did_request_cookie(u64 page_id, URL::URL, HTTP::Cookie::Source) override;
-    virtual void did_set_cookie(URL::URL, HTTP::Cookie::ParsedCookie, HTTP::Cookie::Source) override;
+    virtual Messages::WebContentClient::DidRequestNotificationsStateForTestingResponse did_request_notifications_state_for_testing(Web::PageId) override;
+    virtual Messages::WebContentClient::DidRequestIsUserVerifyingPlatformAuthenticatorAvailableResponse did_request_is_user_verifying_platform_authenticator_available(Web::PageId) override;
+    virtual Messages::WebContentClient::DidRequestVirtualAuthenticatorCommandForTestingResponse did_request_virtual_authenticator_command_for_testing(Web::PageId, String command, String parameters) override;
+    virtual Messages::WebContentClient::DidRequestCookieResponse did_request_cookie(Web::PageId page_id, Optional<Web::HTML::EnvironmentId>, URL::URL, HTTP::Cookie::Source) override;
+    virtual void did_close_browsing_context(Web::PageId page_id) override;
+    virtual Messages::WebContentClient::DidRequestMediaDeviceSaltResponse did_request_media_device_salt(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) override;
+    virtual Messages::WebContentClient::DidRequestStorageUsageResponse did_request_storage_usage(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) override;
+    virtual Messages::WebContentClient::ConnectToStorageAreaResponse connect_to_storage_area(Web::PageId page_id, Web::StorageAPI::StorageEndpointType, Web::HTML::EnvironmentId environment_id) override;
+    virtual void disconnect_from_storage_area(Web::StorageAPI::StorageAreaId) override;
+    virtual void set_storage_item(Web::StorageAPI::StorageAreaId, Utf16String key, Utf16String value, String url) override;
+    virtual void remove_storage_item(Web::StorageAPI::StorageAreaId, Utf16String key, String url) override;
+    virtual void clear_storage_area(Web::StorageAPI::StorageAreaId, String url) override;
+    virtual Messages::WebContentClient::ConnectToIndexedDbResponse connect_to_indexed_db(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) override;
+    virtual void indexed_db_request(u64 client_id, ByteBuffer request) override;
+    virtual void disconnect_from_indexed_db(u64 client_id) override;
+    virtual Messages::WebContentClient::IndexedDbInspectResponse indexed_db_inspect(u64 client_id, ByteBuffer inspection) override;
+    virtual void indexed_db_events(u64 client_id, ByteBuffer events) override;
+
+    // StorageAreaListener: what the registry tells this process about the areas it mirrors.
+    virtual void storage_area_changed(Web::StorageAPI::StorageAreaId, Optional<Utf16String> const& key, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value, String const& url) override;
+    virtual void storage_area_write_acknowledged(Web::StorageAPI::StorageAreaId) override;
+    virtual void storage_area_write_refused(Web::StorageAPI::StorageAreaId, Vector<StorageItem>) override;
+    virtual void storage_area_reset(Web::StorageAPI::StorageAreaId, Vector<StorageItem>) override;
+    virtual Messages::WebContentClient::DidRequestNewWebViewResponse did_request_new_web_view(Web::PageId page_id, Web::HTML::ActivateTab, Web::HTML::WebViewHints, Web::HTML::CrossProcessId current_navigable_id, Utf16String name, bool no_opener, Optional<URL::URL> current_document_base_url) override;
+    virtual Messages::WebContentClient::StartWorkerAgentResponse start_worker_agent(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request) override;
+    virtual void register_dedicated_worker(Web::PageId page_id, Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport) override;
     virtual void did_update_cookie(HTTP::Cookie::Cookie) override;
-    virtual void did_expire_cookies_with_time_offset(AK::Duration) override;
-    virtual void did_request_delete_all_cookies(u64 page_id, u64 request_id, URL::URL) override;
-    virtual void did_store_hsts_policy(String, HTTP::HSTS::ParsedHSTSPolicy) override;
-    virtual Messages::WebContentClient::DidIsKnownHstsHostResponse did_is_known_hsts_host(String) override;
-    virtual Messages::WebContentClient::DidLoseRequestServerConnectionResponse did_lose_request_server_connection() override;
-    virtual Messages::WebContentClient::DidRequestStorageItemResponse did_request_storage_item(Web::StorageAPI::StorageEndpointType storage_endpoint, String storage_key, Utf16String bottle_key) override;
-    virtual Messages::WebContentClient::DidSetStorageItemResponse did_set_storage_item(Web::StorageAPI::StorageEndpointType storage_endpoint, String storage_key, Utf16String bottle_key, Utf16String value) override;
-    virtual void did_remove_storage_item(Web::StorageAPI::StorageEndpointType storage_endpoint, String storage_key, Utf16String bottle_key) override;
-    virtual Messages::WebContentClient::DidRequestStorageKeysResponse did_request_storage_keys(Web::StorageAPI::StorageEndpointType storage_endpoint, String storage_key) override;
-    virtual void did_clear_storage(Web::StorageAPI::StorageEndpointType storage_endpoint, String storage_key) override;
-    virtual Messages::WebContentClient::DidRequestStorageUsageResponse did_request_storage_usage(String storage_key) override;
-    virtual void did_change_storage_item(u64 page_id, Web::StorageAPI::StorageEndpointType storage_endpoint, String url, Optional<Utf16String> key, Optional<Utf16String> old_value, Optional<Utf16String> new_value) override;
-    virtual void did_update_indexed_database(u64 page_id, String update) override;
-    virtual void did_post_broadcast_channel_message(u64 page_id, Web::HTML::BroadcastChannelMessage message) override;
-    virtual Messages::WebContentClient::DidRequestNewWebViewResponse did_request_new_web_view(u64 page_id, Web::HTML::ActivateTab, Web::HTML::WebViewHints) override;
-    virtual void did_request_activate_tab(u64 page_id) override;
-    virtual void did_close_browsing_context(u64 page_id) override;
-    virtual void did_change_needs_beforeunload_check(u64 page_id, bool needs_beforeunload_check) override;
-    virtual void did_request_traverse_the_history_by_delta(u64 page_id, i32 delta, Web::HistoryTraversalPrecheck) override;
-    virtual void did_request_history_traversal_target_by_delta(u64 page_id, u64 request_id, i32 delta) override;
-    virtual void did_request_traverse_the_history_to_step(u64 page_id, i32 step, Web::HistoryTraversalPrecheck) override;
-    virtual void did_request_navigation_api_traversal_target(u64 page_id, u64 request_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_api_key) override;
-    virtual void did_request_webdriver_history_traversal(u64 page_id, u64 request_id, i32 delta) override;
-    virtual Messages::WebContentClient::DidRequestWebdriverLoadUrlFromUiResponse did_request_webdriver_load_url_from_ui(u64 page_id, URL::URL url) override;
-    virtual Messages::WebContentClient::DidRequestWebdriverTraverseHistoryFromUiResponse did_request_webdriver_traverse_history_from_ui(u64 page_id, i32 delta) override;
-    virtual Messages::WebContentClient::DidRequestWebdriverMarkWebContentSessionHistoryStaleResponse did_request_webdriver_mark_web_content_session_history_stale(u64 page_id) override;
-    virtual Messages::WebContentClient::DidRequestWebdriverSessionHistoryResponse did_request_webdriver_session_history(u64 page_id) override;
-    virtual void did_request_webdriver_navigation_completion(u64 page_id, u64 request_id, Optional<u64> page_load_timeout) override;
-    virtual void did_update_resource_count(u64 page_id, i32 count_waiting) override;
-    virtual void did_request_restore_window(u64 page_id) override;
-    virtual void did_request_reposition_window(u64 page_id, Gfx::IntPoint) override;
-    virtual void did_request_resize_window(u64 page_id, Gfx::IntSize) override;
-    virtual void did_request_maximize_window(u64 page_id) override;
-    virtual void did_request_minimize_window(u64 page_id) override;
-    virtual void did_request_fullscreen_window(u64 page_id) override;
-    virtual void did_request_exit_fullscreen(u64 page_id) override;
-    virtual void did_request_file(u64 page_id, ByteString path, i32) override;
-    virtual void did_request_color_picker(u64 page_id, Color current_color) override;
-    virtual void did_request_geolocation_position(u64 page_id, u64 request_id) override;
-    virtual void did_cancel_geolocation_position_request(u64 page_id, u64 request_id) override;
-    virtual void did_start_geolocation_position_watch(u64 page_id, u64 request_id) override;
-    virtual void did_stop_geolocation_position_watch(u64 page_id, u64 request_id) override;
-    virtual void did_request_file_picker(u64 page_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles) override;
-    virtual void did_request_select_dropdown(u64 page_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) override;
-    virtual void did_finish_handling_input_event(u64 page_id, Web::EventResult event_result) override;
-    virtual void did_update_input_method_state(u64 page_id, Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) override;
-    virtual void did_finish_test(u64 page_id, String text) override;
-    virtual void did_set_test_timeout(u64 page_id, double milliseconds) override;
-    virtual void did_receive_reference_test_metadata(u64 page_id, JsonValue) override;
-    virtual void did_set_browser_zoom(u64 page_id, double factor) override;
-    virtual void did_find_in_page(u64 page_id, size_t current_match_index, Optional<size_t> total_match_count) override;
-    virtual void did_change_theme_color(u64 page_id, Gfx::Color color) override;
-    virtual void did_change_background_color(u64 page_id, Gfx::Color color) override;
-    virtual void did_insert_clipboard_item(u64 page_id, Web::Clipboard::SystemClipboardItem, String presentation_style) override;
-    virtual void did_request_clipboard_entries(u64 page_id, u64 request_id) override;
-    virtual void did_request_primary_paste(u64 page_id) override;
-    virtual void did_update_primary_selection(u64 page_id, String) override;
-    virtual void did_change_audio_play_state(u64 page_id, Web::HTML::AudioPlayState) override;
-    virtual void did_change_screen_wake_lock_state(u64 page_id, Web::ScreenWakeLockState) override;
-    virtual void did_create_top_level_traversable(u64 page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry) override;
-    virtual void did_update_session_history_entry_navigation_api_state(u64 page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_api_key, Web::HTML::StorageSerializationRecord navigation_api_state) override;
-    virtual void did_update_session_history_entry_scroll_restoration_mode(u64 page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_api_key, Web::HTML::ScrollRestorationMode scroll_restoration_mode) override;
-    virtual void did_update_session_history_entry_scroll_position_data(u64 page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_api_key, Web::HTML::SessionHistoryEntryScrollPositionData scroll_position_data) override;
-    virtual void did_update_session_history_entry_document_state_navigable_target_name(u64 page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_api_key, Utf16String navigable_target_name) override;
-    virtual void did_set_session_history_entry_document_state_reload_pending(u64 page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_api_key, bool reload_pending) override;
-    virtual void did_append_nested_history(u64 page_id, Web::HTML::CrossProcessId parent_navigable_id, Web::HTML::SessionHistoryNestedHistoryDescriptor nested_history) override;
-    virtual void did_remove_nested_history(u64 page_id, Web::HTML::CrossProcessId parent_navigable_id, Web::HTML::CrossProcessId child_navigable_id) override;
-    virtual void did_request_finalize_same_document_navigation(u64 page_id, u64 operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SameDocumentNavigationEntry target_entry, bool replaces_current_entry, Web::HTML::HistoryHandlingBehavior history_handling, Web::HTML::UserNavigationInvolvement user_involvement) override;
-    virtual void did_finalize_cross_document_navigation(u64 page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor history_entry, Optional<Utf16String> entry_to_replace_navigation_api_key) override;
-    virtual void did_set_current_session_history_step(u64 page_id, i32 current_session_history_step) override;
-    virtual Messages::WebContentClient::DidRequestUiProcessSessionHistoryForTestingResponse did_request_ui_process_session_history_for_testing(u64 page_id) override;
-    virtual Messages::WebContentClient::DidRequestSiteIsolationProcessTreeForTestingResponse did_request_site_isolation_process_tree_for_testing(u64 page_id) override;
-    virtual Messages::WebContentClient::DidUpdateSessionHistoryAndRequestUiProcessSessionHistoryForTestingResponse did_update_session_history_and_request_ui_process_session_history_for_testing(u64 page_id, Vector<Web::HTML::SessionHistoryEntryDescriptor>, Vector<i32>, size_t current_used_step_index) override;
-    virtual void did_set_top_level_session_history(u64 page_id, bool accepted, Vector<Web::HTML::SessionHistoryEntryDescriptor>, Vector<i32> used_steps, size_t current_used_step_index) override;
-    virtual void did_traverse_the_history_to_step(u64 page_id, i32 step, bool step_was_available, Web::HTML::HistoryStepResult) override;
-    virtual void did_check_if_traverse_history_step_is_canceled(
-        u64 page_id, u64 request_id, i32 step, Web::HTML::HistoryStepResult) override;
-    virtual void did_reset_session_history_for_testing(u64 page_id) override;
-    virtual Messages::WebContentClient::StartWorkerAgentResponse start_worker_agent(u64 page_id, Web::HTML::WorkerAgentStartRequest request) override;
-    virtual void close_worker_agent(u64 page_id, Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token) override;
+    virtual Messages::WebContentClient::DidLoseRequestServerConnectionResponse did_lose_request_server_connection(Optional<Utf16String> top_level_site) override;
+    virtual void request_media_server_connection() override;
+    virtual Messages::WebContentClient::RequestAudioServerConnectionResponse request_audio_server_connection() override;
+    virtual Messages::WebContentClient::RequestCameraServerConnectionResponse request_camera_server_connection() override;
+    virtual Messages::WebContentClient::RequestWebrtcClientConnectionResponse request_webrtc_client_connection() override;
+    virtual Messages::WebContentClient::RequestImageDecoderConnectionResponse request_image_decoder_connection() override;
+    virtual void did_release_image_decoder() override;
+    virtual void request_video_presentation_channel() override;
+    virtual void gamepad_play_effect(Web::Gamepad::GamepadHandle handle, Web::Gamepad::GamepadEffect effect) override;
+    virtual void gamepad_stop_effects(Web::Gamepad::GamepadHandle handle) override;
+    virtual void did_observe_webdriver_bidi_network_activity(Web::Fetch::Infrastructure::FetchControllerToken, Optional<u64> request, Web::Fetch::Engine::Event::FetchNetworkActivity, double end_time) override;
+    virtual void did_stop_webdriver_bidi_observed_fetch(Web::Fetch::Infrastructure::FetchControllerToken, Optional<u64> request_id, Optional<Web::Fetch::Engine::Event::ObservedRequest>, bool request_is_done, String error_text, double end_time) override;
+    virtual void did_forget_webdriver_bidi_observed_fetch(Web::Fetch::Infrastructure::FetchControllerToken) override;
+    virtual void did_forget_webdriver_bidi_network_request(u64 request) override;
+    virtual void did_answer_webdriver_bidi_network_interception(u64 answer_id, bool was_taken) override;
 
-    Optional<ViewImplementation&> view_for_page_id(u64, SourceLocation = SourceLocation::current());
+    void remember_compositor_context(Web::CompositorContextId, Optional<Web::PageId> page_id);
 
-    void remember_compositor_context(Web::Compositor::CompositorContextId, Optional<u64> page_id);
-    bool is_renderer_owned_download(u64 page_id, u64 download_id) const;
-    void forget_renderer_owned_download(u64 download_id);
-    void fail_renderer_owned_downloads();
+    RefPtr<WebContentTestClient> m_test_connection;
 
     IsPrivate m_is_private { IsPrivate::No };
+    RefPtr<BrowsingSession> m_session;
+    RequestServerSiteBindings m_request_server_site_bindings;
+    bool m_requested_close { false };
+    bool m_rejected_ipc { false };
+    RefPtr<Web::SharedSiteCompatibilityData const> m_site_compatibility_data_for_testing;
+    bool m_exceeded_memory_limit { false };
+    // The site of the documents this process hosts, if it has only hosted those of one.
+    Optional<Utf16String> m_site_of_hosted_documents;
+    Optional<u64> m_image_decoder_client_generation;
+    bool m_has_hosted_documents_of_several_sites { false };
+    bool m_has_hosted_local_file_content { false };
+    Optional<String> m_hosted_web_ui;
+    Optional<URL::Origin> m_origin_of_hosted_tabs;
+    bool m_hosted_tabs_are_origin_keyed { false };
+    bool m_has_hosted_more_than_tabs_of_one_origin { false };
+    // NB: Such a process takes in more tabs only while the tabs of a site share processes.
+    bool m_has_hosted_tabs_of_more_than_one_origin_of_a_site { false };
+    Vector<u64> m_crashed_view_ids;
 
-    HashMap<u64, NonnullRawPtr<ViewImplementation>> m_views;
-    HashMap<u64, WeakPtr<CanonicalNavigable>> m_embedded_pages;
-    HashTable<u64> m_detached_pages_pending_close;
-    HashMap<Web::Compositor::CompositorContextId, Optional<u64>> m_compositor_contexts;
-    HashMap<u64, u64> m_renderer_owned_downloads;
-    HashMap<u64, String> m_history_recorded_urls_for_current_load;
+    bool has_hosted_only_tabs_of_the_site_of(CanonicalDocument const&) const;
+    WebContentPage& open_page(Web::PageId, CanonicalTraversable&);
+    WebContentPage* find_page(Web::PageId) const;
+
+    // Every page ID the UI process has handed to this connection. A page stays in the map once it closes,
+    // because messages the connection sent while it had the page can arrive after the page is gone.
+    HashMap<Web::PageId, NonnullRefPtr<WebContentPage>> m_pages;
+    HashMap<Web::CompositorContextId, Optional<Web::PageId>> m_compositor_contexts;
+
+    // The fetches of this process whose network activity WebDriver BiDi observes, by their controller's serial.
+    struct WebDriverBiDiObservedFetch {
+        NonnullRefPtr<BiDiObservedFetch> fetch;
+        Web::HTML::CrossProcessId navigable_id;
+    };
+    bool reports_webdriver_bidi_network_navigable(Web::Fetch::Infrastructure::FetchControllerToken, Web::HTML::CrossProcessId) const;
+    bool hosts_or_populates_navigable(Web::HTML::CrossProcessId) const;
+    void forget_webdriver_bidi_observed_fetches();
+    void resolve_webdriver_bidi_network_interception(Web::Fetch::Infrastructure::FetchControllerToken, Web::Fetch::Engine::ContinuationId, Web::Fetch::Engine::NetworkDecision, Function<void(bool was_taken)> on_answered);
+    void share_webdriver_bidi_network_request(Optional<u64> request, BiDiObservedFetch const&);
+    WebDriverBiDiObservedFetch& ensure_webdriver_bidi_observed_fetch(Web::Fetch::Infrastructure::FetchControllerToken, Optional<u64> request, Web::HTML::CrossProcessId navigable_id);
+    HashMap<u64, WebDriverBiDiObservedFetch> m_webdriver_bidi_observed_fetches;
+    // The WebDriver BiDi state of the requests this process names, which their fetches share while the request lives.
+    HashMap<u64, NonnullRefPtr<BiDiNetworkRequest>> m_webdriver_bidi_network_requests;
+    // The answers to network interceptions this process has yet to acknowledge.
+    HashMap<u64, Function<void(bool was_taken)>> m_unacknowledged_webdriver_bidi_network_interception_answers;
+    u64 m_next_webdriver_bidi_network_interception_answer_id { 1 };
     Optional<i32> m_compositor_connection_id;
-    u64 m_initial_page_id { 0 };
+    Optional<Web::PageId> m_unassigned_initial_page_id;
     Web::HTML::CrossProcessId m_root_navigable_id;
+    Optional<Web::HTML::SessionHistoryEntryDescriptor> m_initial_top_level_history_entry;
+    Web::HTML::CrossProcessId m_initial_top_level_document_id;
+    Optional<Web::HTML::EnvironmentId> m_initial_top_level_environment_id;
 
-    ProcessHandle m_process_handle;
+    ChildIdentity m_child_identity;
+
+    ErrorOr<IPC::TransportHandle> connect_audio_server_client();
+    ErrorOr<void> ensure_audio_server_controller();
+    ErrorOr<void> initialize_audio_server_controller();
+    ErrorOr<void> tell_audio_server_of_capture_permission();
+    ErrorOr<void> tell_audio_server_of_playback_authorization(Audio::PlaybackGroupId);
+    void did_change_audio_playback_audibility(Audio::PlaybackGroupId, Audio::Audibility);
+    static String audio_capture_permission_key(URL::URL const&);
+    bool audio_capture_permitted() const { return page_permitting_audio_capture(); }
+    WebContentPage* page_permitting_audio_capture() const;
+    bool page_permits_audio_capture(WebContentPage const&) const;
+    void decide_audio_capture_request(u64 request_id, Audio::PlaybackGroupId);
+    void send_audio_capture_decision(u64 request_id, bool allowed);
+    void update_audio_capture_indicators();
+    // Whether the tab the page is part of has the permission, by the site's decision or, for a file, by its own grant.
+    bool page_may_capture(WebContentPage const&, Web::Permissions::PermissionName, HashTable<String> const& file_grants) const;
+    // Whether the page's documents may use what the tab was granted, too.
+    bool page_permits_capture(WebContentPage const&, Web::Permissions::PermissionName, Web::PermissionsPolicy::PolicyControlledFeature, HashTable<String> const& file_grants) const;
+
+    ErrorOr<IPC::TransportHandle> connect_camera_server_client();
+    ErrorOr<void> ensure_camera_server_controller();
+    ErrorOr<void> tell_camera_server_of_capture_permission();
+    bool page_permits_camera_capture(WebContentPage const&) const;
+    WebContentPage* page_permitting_camera_capture() const;
+    void decide_camera_capture_request(u64 request_id, u64 page_label);
+    void update_camera_capture_indicators();
+
+    // The controller connections to the MediaServer and AudioServer spawned for this process, from its first media use
+    // until it exits. The AudioServer mixes for this process alone, so a compromised one hears only its own site.
+    RefPtr<MediaClient::Client> m_media_server_client;
+    Optional<int> m_media_server_client_id;
+    RefPtr<AudioServerControlClient> m_audio_server_client;
+    u64 m_audio_tab_id { 0 };
+    // The pages the user let capture audio, and whether an open page is one of them; the AudioServer is told of the latter,
+    // again whenever it relaunches, and rules on nothing itself.
+    HashTable<String> m_audio_capture_grants;
+    Vector<URL::Origin> m_permission_origins;
+    bool m_audio_capture_permitted { false };
+    u64 m_audio_capture_decision_count { 0 };
+    u64 m_audio_capture_refusal_count { 0 };
+    // Likewise, the AudioServer is told again of the groups it may play, and of those the user has muted.
+    HashTable<Audio::PlaybackGroupId> m_authorized_audio_playback_groups;
+    HashTable<Audio::PlaybackGroupId> m_muted_audio_playback_groups;
+    AudioServerActivity m_audio_server_activity {
+        [this](Audio::PlaybackGroupId group, Audio::Audibility audibility) { did_change_audio_playback_audibility(group, audibility); },
+        [this] { update_audio_capture_indicators(); },
+    };
+    // The CameraServer spawned for this process, from the first time it looks for a camera until it exits; it is told
+    // what the AudioServer is of the microphone, and rules on nothing itself either.
+    RefPtr<CameraServerControlClient> m_camera_server_client;
+    HashTable<String> m_camera_capture_grants;
+    bool m_camera_capture_permitted { false };
+    // The labels the CameraServer holds capture streams for, which the renderer chose.
+    HashTable<u64> m_camera_capturing_labels;
     RefPtr<Core::Timer> m_detached_page_close_timer;
 
-    RefPtr<WebUI> m_web_ui;
+    bool all_tabs_are_hidden() const;
+    void release_memory_of_hidden_tabs();
+    RefPtr<Core::Timer> m_release_memory_of_hidden_tabs_timer;
+
+    // When this process last got a WebRTCClient, so that it can't make us spawn them in a loop.
+    Vector<MonotonicTime> m_webrtc_client_launch_times;
 
     static HashTable<WebContentClient*>& clients();
 };
+
+template<CallableAs<IterationDecision, WebContentPage&> Callback>
+void WebContentClient::for_each_page(Callback callback)
+{
+    for (auto const& [page_id, page] : m_pages) {
+        if (!page->is_open())
+            continue;
+        if (callback(*page) == IterationDecision::Break)
+            return;
+    }
+}
 
 template<CallableAs<IterationDecision, WebContentClient&> Callback>
 void WebContentClient::for_each_client(Callback callback)

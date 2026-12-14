@@ -1,0 +1,25 @@
+before inert:
+text: text-row / #text
+contents: contents / #text
+pseudo: pseudo / pseudo
+first letter: letter-row / #text
+container inert:
+text: body / #text
+contents: body / #text
+pseudo: body / pseudo
+first letter: body / #text
+container inert removed:
+text: text-row / #text
+contents: contents / #text
+pseudo: pseudo / pseudo
+first letter: letter-row / #text
+display: contents span inert:
+text: text-row / #text
+contents: contents-row / #text
+pseudo: pseudo / pseudo
+first letter: letter-row / #text
+display: contents span inert removed:
+text: text-row / #text
+contents: contents / #text
+pseudo: pseudo / pseudo
+first letter: letter-row / #text

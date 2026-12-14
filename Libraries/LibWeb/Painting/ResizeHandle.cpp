@@ -6,43 +6,35 @@
 
 #include <LibGC/WeakInlines.h>
 #include <LibWeb/DOM/Element.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Page/ElementResizeAction.h>
-#include <LibWeb/Painting/Paintable.h>
+#include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/ResizeHandle.h>
 #include <LibWeb/UIEvents/EventNames.h>
-#include <LibWeb/UIEvents/MouseButton.h>
-#include <LibWeb/UIEvents/PointerEvent.h>
+#include <LibWebCommon/UIEvents/MouseButton.h>
 
 namespace Web::Painting {
 
-NonnullRefPtr<ResizeHandle> ResizeHandle::create(Paintable& paintable_box)
+NonnullRefPtr<ResizeHandle> ResizeHandle::create(Layout::NodeArena& arena, Compositing::RustFFI::NodeSlotId slot)
 {
-    return adopt_ref(*new ResizeHandle(paintable_box));
+    return adopt_ref(*new ResizeHandle(arena, slot));
 }
 
-ResizeHandle::ResizeHandle(Paintable& paintable_box)
-    : ChromeWidget(paintable_box)
-    , m_element(as<DOM::Element>(*paintable_box.dom_node()))
+ResizeHandle::ResizeHandle(Layout::NodeArena& arena, Compositing::RustFFI::NodeSlotId slot)
+    : ChromeWidget(arena, slot)
+    , m_element(as<DOM::Element>(*layout_node()->dom_node()))
 {
-}
-
-bool ResizeHandle::contains(CSSPixelPoint position, ChromeMetrics const& metrics) const
-{
-    auto paintable_box = paintable();
-    if (!paintable_box)
-        return false;
-    return paintable_box->resizer_contains(position, metrics);
 }
 
 Optional<CSS::CursorPredefined> ResizeHandle::cursor() const
 {
-    auto paintable_box = paintable();
-    if (!paintable_box)
+    auto* node = layout_node();
+    if (!node)
         return {};
-    auto axes = paintable_box->physical_resize_axes();
+    auto axes = physical_resize_axes(*node);
     if (axes.vertical) {
         if (axes.horizontal) {
-            if (paintable_box->is_chrome_mirrored())
+            if (Layout::RustFFI::layout_row_paintable_is_chrome_mirrored(node->document_host(), committed_row_slot(*node)))
                 return CSS::CursorPredefined::SwResize;
             return CSS::CursorPredefined::SeResize;
         }
@@ -57,7 +49,8 @@ MouseAction ResizeHandle::handle_pointer_event(Utf16FlyString const& type, unsig
         if (!m_resize_action)
             return MouseAction::None;
     } else if (button != UIEvents::MouseButton::Primary) {
-        return MouseAction::None;
+        // NB: Another button pressed or released during a resize leaves the resize going, until primary is released.
+        return m_resize_action ? MouseAction::CaptureInput : MouseAction::None;
     }
 
     auto element = m_element.ptr();

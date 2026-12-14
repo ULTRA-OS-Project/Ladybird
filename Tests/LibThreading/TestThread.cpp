@@ -4,10 +4,20 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Platform.h>
+#include <AK/StackInfo.h>
 #include <AK/Time.h>
 #include <LibCore/System.h>
 #include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
+
+#if defined(AK_OS_LINUX)
+#    include <sys/resource.h>
+#endif
+
+#if defined(AK_OS_MACOS)
+#    include <sys/qos.h>
+#endif
 
 using namespace AK::TimeLiterals;
 
@@ -71,3 +81,47 @@ TEST_CASE(join_dead_thread)
     auto join_result = TRY_OR_FAIL(thread->join<int*>());
     EXPECT_EQ(join_result, static_cast<int*>(0));
 }
+
+#if defined(AK_OS_MACOS)
+TEST_CASE(threads_start_with_the_requested_qos_class)
+{
+    IGNORE_USE_IN_ESCAPING_LAMBDA Atomic<int> default_thread_qos_class { QOS_CLASS_UNSPECIFIED };
+    auto default_thread = Threading::Thread::construct("QoSDefault"sv, [&default_thread_qos_class] {
+        default_thread_qos_class = qos_class_self();
+        return 0;
+    });
+    default_thread->start();
+    TRY_OR_FAIL(default_thread->join());
+    EXPECT_EQ(default_thread_qos_class.load(), static_cast<int>(QOS_CLASS_USER_INITIATED));
+
+    IGNORE_USE_IN_ESCAPING_LAMBDA Atomic<int> utility_thread_qos_class { QOS_CLASS_UNSPECIFIED };
+    auto utility_thread = Threading::Thread::construct("QoSUtility"sv, [&utility_thread_qos_class] {
+        utility_thread_qos_class = qos_class_self();
+        return 0;
+    });
+    utility_thread->set_qos(Core::Platform::ThreadQoS::Utility);
+    utility_thread->start();
+    TRY_OR_FAIL(utility_thread->join());
+    EXPECT_EQ(utility_thread_qos_class.load(), static_cast<int>(QOS_CLASS_UTILITY));
+}
+#endif
+
+#if defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID)
+TEST_CASE(threads_get_as_much_stack_as_glibc_gives_them)
+{
+    // glibc gives a thread as much stack as the main thread's size limit, and musl gets 8 MiB from LibThreading.
+    rlimit limit {};
+    VERIFY(getrlimit(RLIMIT_STACK, &limit) == 0);
+    if (limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur < 8 * MiB)
+        return;
+
+    IGNORE_USE_IN_ESCAPING_LAMBDA Atomic<size_t> stack_size = 0;
+    auto thread = Threading::Thread::construct("StackSizeTest"sv, [&stack_size]() {
+        stack_size = StackInfo().size();
+        return 0;
+    });
+    thread->start();
+    TRY_OR_FAIL(thread->join());
+    EXPECT(stack_size >= 8 * MiB - 64 * KiB);
+}
+#endif

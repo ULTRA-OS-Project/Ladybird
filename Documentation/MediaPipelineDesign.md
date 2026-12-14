@@ -34,9 +34,10 @@ being forced to accept data it may have no room for.
 
 `PipelineStatus` is the shared status language between nodes:
 
-- `Pending`: Data is not available yet, but may become available later.
+- `Pending`: Data is not available yet, but will become available without any new input.
 - `HaveData`: A peek exposes data.
-- `Blocked`: Data is not available yet, i.e. we have run out of buffered data from over the network.
+- `Blocked`: Data will remain unavailable until new input arrives.
+  `Blocked` holds nothing that could become output without that input.
 - `Suspended`: The upstream node has released its decoding resources and will not produce data until
   it receives a seek.
 - `EndOfStream`: We have reached the end of the input data.
@@ -51,16 +52,32 @@ that normally polls for upstream input seeing these should sleep until its wake 
 "waiting" statuses for helper APIs, because no more data is required to decide the seek has
 completed.
 
+A node that combines inputs reports `Blocked` when any input it requires is `Blocked`, since its
+output cannot progress until that input does. A processor reports `Blocked` only when its input is
+`Blocked` and none of the data it holds can be output.
+
 ## Wake Handlers
 
 Wake handlers do not carry state. A wake means the downstream node should `peek()` again.
 
-Nodes should dispatch a wake when the downstream node may be waiting, and the status has changed to
-one that resolves a seek: `HaveData`, `EndOfStream`, or `Error`.
+Nodes should dispatch a wake when the downstream node may be waiting, and the status has changed.
+This includes changes between `Pending` and `Blocked`, so that sinks can report both.
 
 Some nodes (i.e. AudioMixer) may also wake when moving away from a previously dispatched
 `EndOfStream`, so stale EOS state can be recovered after a seek or after new input becomes
 available.
+
+## Checkpoints
+
+The pipeline can carry a `PipelineCheckpoint`, a monotonic integer indicating what data has been
+processed so far by the pipeline. When a node peeks a checkpoint, it passes it on downstream
+immediately, rather than waiting for its output to reach the data the checkpoint was introduced at.
+A node that takes multiple inputs only passes on their oldest checkpoint, ensuring that the output
+only advances to a new checkpoint once all its inputs have produced it.
+
+This is used by the playback manager to determine when its state may still be pending a change due
+to appended data. This is exposed to the media element to allow it to stay alive while a source
+buffer's append is still propagating through the pipeline.
 
 ## Seeking
 
@@ -88,6 +105,10 @@ so it can refill the queue. When the queue is full and no downstream activity oc
 timeout, the producer auto-suspends: it drops its decoder, its queue, and any frame pool buffers it
 can free, then wakes the consumer with a `Suspended` status.
 
+A producer reports `Blocked` while its queue is empty, its demuxer read is blocked, and its decoder
+has no decode in progress that could produce output. When the coded data that a blocked read needs
+becomes available, the producer stops reporting `Blocked` immediately.
+
 `peek()` and `consume()` defer the idle timeout, but they never resume a suspended producer. When a
 downstream node needs new data, it must explicitly `seek()` the suspended node to resume it, so that
 the pipeline may insert pre-roll data at any stage where it is needed (i.e. for audio stretching).
@@ -106,6 +127,23 @@ seeking.
 The media time is derived from the audio sink when audio is used, otherwise `GenericTimeProvider`
 calculates time from the monotonic clock.
 
+## Live Playback
+
+A `PlaybackManager` in `PlaybackMode::Live` plays media as it is captured, such as a MediaStream. Its
+aim is to present what is happening now, a short fixed delay behind capture, rather than to present
+every piece of media that was captured.
+
+- Each source is a `LiveDemuxer`, which places media on the timeline by when it was captured. Audio
+  and video from different sources line up with each other, and media that arrives too late for the
+  current time is dropped.
+- The playback never waits for data. Its time follows the monotonic clock at a fixed rate, and
+  `LiveAudioSink` plays whatever audio is due when its output plays, with silence where none has
+  arrived. Video holds its last frame until the next one is due.
+- Resuming after a pause goes on from what is being captured at that moment.
+- Media that can't be decoded doesn't stop playback. The track goes on from its next keyframe.
+- Playback ends once every source has ended and their media has played out. Paused playback ends as soon as
+  every source has ended, as resuming would go on from after all of their media.
+
 ## Audio Pipeline
 
 The usual audio path is:
@@ -119,7 +157,8 @@ DecodedAudioProducer
 ```
 
 `AudioPlaybackSink` owns a small queue of `AudioBlock`s pulled from upstream, which it fills on a
-separate thread to avoid blocking the `PlaybackStream` data callback. When its input reaches
+separate thread to avoid blocking the `PlaybackStream` data callback. It starts pulling input when
+its `start()` method is called, so that all inputs can be connected first. When its input reaches
 `EndOfStream`, it continues producing silence to allow the time to advance in case there is video
 data still available.
 

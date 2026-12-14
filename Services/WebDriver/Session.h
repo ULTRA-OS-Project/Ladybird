@@ -8,13 +8,16 @@
 
 #pragma once
 
+#include <AK/AtomicRefCounted.h>
 #include <AK/Error.h>
 #include <AK/JsonValue.h>
 #include <AK/NonnullRefPtr.h>
-#include <AK/RefCounted.h>
+#include <AK/Queue.h>
 #include <AK/RefPtr.h>
 #include <AK/ScopeGuard.h>
 #include <AK/String.h>
+#include <AK/ThreadSafeWeakable.h>
+#include <AK/Vector.h>
 #include <LibCore/EventLoop.h>
 #if !defined(AK_OS_MACOS)
 #    include <LibCore/LocalServer.h>
@@ -24,17 +27,30 @@
 #endif
 #include <LibCore/Process.h>
 #include <LibCore/Promise.h>
-#include <LibWeb/WebDriver/Capabilities.h>
-#include <LibWeb/WebDriver/Error.h>
-#include <LibWeb/WebDriver/Response.h>
+#include <LibWebCommon/WebDriver/Capabilities.h>
+#include <LibWebCommon/WebDriver/Error.h>
+#include <LibWebCommon/WebDriver/Response.h>
+#include <LibWebCommon/WebDriver/SessionBrowsingContext.h>
+#include <LibWebCommon/WebDriver/TimeoutsConfiguration.h>
+#include <WebDriver/BiDiSession.h>
+#include <WebDriver/BrowserConnection.h>
 #include <WebDriver/Client.h>
-#include <WebDriver/WebContentConnection.h>
 
 namespace WebDriver {
 
-class Session : public RefCounted<Session> {
+class Session
+    : public AtomicRefCounted<Session>
+    , public ThreadSafeWeakable<Session> {
 public:
-    static ErrorOr<NonnullRefPtr<Session>> create(NonnullRefPtr<Client> client, JsonObject& capabilities, Web::WebDriver::SessionFlags flags);
+    using WebDriverPromise = Core::Promise<JsonValue, Web::WebDriver::Error>;
+
+    struct NewSession {
+        NonnullRefPtr<Session> session;
+        JsonValue capabilities;
+    };
+    using NewSessionPromise = Core::Promise<NewSession, Web::WebDriver::Error>;
+
+    static ErrorOr<NonnullRefPtr<NewSessionPromise>> create(NonnullRefPtr<Client> client, JsonValue capabilities, Web::WebDriver::SessionFlags flags);
     ~Session();
 
     enum class AllowInvalidWindowHandle {
@@ -43,22 +59,14 @@ public:
     };
     static ErrorOr<NonnullRefPtr<Session>, Web::WebDriver::Error> find_session(StringView session_id, Web::WebDriver::SessionFlags = Web::WebDriver::SessionFlags::Default, AllowInvalidWindowHandle = AllowInvalidWindowHandle::No);
     static size_t session_count(Web::WebDriver::SessionFlags);
+    static bool has_pending_http_session_creation();
     static void close_all();
+
+    NonnullRefPtr<WebDriverPromise> enqueue_http_request(Function<NonnullRefPtr<WebDriverPromise>()>);
 
     struct Window {
         String handle;
-        RefPtr<WebContentConnection> web_content_connection;
-        bool is_awaiting_replacement { false };
     };
-
-    WebContentConnection& web_content_connection() const
-    {
-        auto current_window = m_windows.get(m_current_window_handle);
-        VERIFY(current_window.has_value());
-        VERIFY(current_window->web_content_connection);
-
-        return *current_window->web_content_connection;
-    }
 
     void close();
 
@@ -68,68 +76,70 @@ public:
     bool test_hooks_enabled() const { return m_options.enable_test_hooks; }
 
     bool has_window_handle(StringView handle) const { return m_windows.contains(handle); }
+    using WindowHandleBecameAvailableCallbackID = u64;
+    // Registrations are dispatched at most once. Callers must remove them when handling a timeout.
+    WindowHandleBecameAvailableCallbackID add_window_handle_became_available_callback(String const& handle, Function<void()> callback, Function<void()> on_session_close);
+    void remove_window_handle_became_available_callback(String const& handle, WindowHandleBecameAvailableCallbackID);
 
+    Web::WebDriver::Response get_timeouts() const;
     Web::WebDriver::Response set_timeouts(JsonValue);
-    Web::WebDriver::Response close_window();
-    Web::WebDriver::Response switch_to_window(StringView);
+    NonnullRefPtr<WebDriverPromise> close_window();
+    NonnullRefPtr<WebDriverPromise> switch_to_window(StringView);
     Web::WebDriver::Response get_window_handles() const;
-    ErrorOr<void, Web::WebDriver::Error> ensure_current_window_handle_is_valid() const;
-    ErrorOr<bool, Web::WebDriver::Error> wait_for_current_window_to_have_web_content_connection();
-    void mark_current_window_as_awaiting_replacement(WebContentConnection const&);
 
-    enum class WebContentReplacement {
-        Disallow,
-        Allow,
+    enum class HandleUserPrompts {
+        No,
+        Yes,
     };
+    NonnullRefPtr<WebDriverPromise> navigate_to(URL::URL);
+    NonnullRefPtr<WebDriverPromise> refresh();
+    NonnullRefPtr<WebDriverPromise> wait_for_navigation_completion();
+    NonnullRefPtr<WebDriverPromise> traverse_history(i32 delta, HandleUserPrompts);
+    NonnullRefPtr<WebDriverPromise> session_history();
+    NonnullRefPtr<WebDriverPromise> set_permission(JsonValue parameters);
+    NonnullRefPtr<WebDriverPromise> load_url(URL::URL);
+    NonnullRefPtr<WebDriverPromise> switch_to_parent_frame();
+    NonnullRefPtr<WebDriverPromise> run_content_command(StringView name, JsonValue payload = {}, Vector<String> arguments = {});
+    NonnullRefPtr<WebDriverPromise> run_top_level_content_command(StringView name, JsonValue payload = {}, Vector<String> arguments = {});
+    ErrorOr<void, Web::WebDriver::Error> ensure_current_window_handle_is_valid() const;
 
-    template<typename Action>
-    Web::WebDriver::Response perform_async_action(Action&& action, WebContentReplacement web_content_replacement = WebContentReplacement::Disallow)
-    {
-        Optional<Web::WebDriver::Response> response;
-        RefPtr connection { &web_content_connection() };
+    // https://w3c.github.io/webdriver-bidi/#bidi-flag
+    BiDiSession* bidi_session() { return m_bidi_session.ptr(); }
 
-        ScopeGuard guard { [&]() { connection->on_driver_execution_complete = nullptr; } };
-        connection->on_driver_execution_complete = [&](auto result) { response = move(result); };
+    // https://w3c.github.io/webdriver/#dfn-active-session
+    bool is_active() const;
 
-        TRY(action(*connection));
+    Vector<String> top_level_traversable_ids() const;
 
-        Core::EventLoop::current().spin_until([&]() {
-            if (response.has_value())
-                return true;
-
-            if (web_content_replacement == WebContentReplacement::Disallow)
-                return false;
-
-            auto current_window = m_windows.get(m_current_window_handle);
-            return !current_window.has_value() || (current_window->is_awaiting_replacement && !current_window->web_content_connection);
-        });
-
-        if (response.has_value())
-            return response.release_value();
-
-        TRY(wait_for_current_window_to_have_web_content_connection());
-        if (response.has_value())
-            return response.release_value();
-
-        return JsonValue {};
-    }
+    NonnullRefPtr<WebDriverPromise> perform_bidi_browser_command(StringView method, JsonValue params);
+    NonnullRefPtr<WebDriverPromise> get_bidi_top_level_traversables(Vector<String> navigable_ids);
+    NonnullRefPtr<WebDriverPromise> run_bidi_subscribe_steps(String const& event_name, Vector<String> top_level_traversable_ids);
+    void set_bidi_enabled_events(Vector<String> event_names, HashMap<String, Optional<Vector<String>>> event_contexts);
 
 private:
     Session(NonnullRefPtr<Client> client, JsonObject const& capabilities, String session_id, Web::WebDriver::SessionFlags flags);
 
-    using ServerPromise = Core::Promise<ErrorOr<void>>;
+    using ServerPromise = Core::Promise<Empty>;
 
-    ErrorOr<void> start(LaunchBrowserCallback const&);
-    ErrorOr<void> accept_web_content_transport(NonnullOwnPtr<IPC::Transport>, NonnullRefPtr<ServerPromise> promise);
-    ErrorOr<void> create_server(NonnullRefPtr<ServerPromise> promise);
-    void web_content_connection_closed(WebContentConnection const&);
-    void did_update_window_handle(String window_handle, WebContentConnection const&);
-    void did_start_window_replacement(String const& window_handle, WebContentConnection const&);
-    void did_close_window(String const& window_handle, WebContentConnection const&);
+    ErrorOr<NonnullRefPtr<ServerPromise>> start(LaunchBrowserCallback const&);
+    ErrorOr<void> accept_browser_transport(NonnullOwnPtr<IPC::Transport>);
+    NonnullRefPtr<WebDriverPromise> perform_browser_command(Function<void(u64 command_id)> send_command);
+    Optional<u64> page_load_timeout() const;
+    NonnullRefPtr<WebDriverPromise> reset_current_browsing_context();
+    NonnullRefPtr<WebDriverPromise> run_content_command(Web::WebDriver::SessionBrowsingContext, StringView name, JsonValue payload, Vector<String> arguments);
+    ErrorOr<void> create_server();
     void remove_window(StringView window_handle);
+    void dispatch_window_handle_became_available_callbacks(String const& window_handle);
+    void reject_pending_browser_commands();
+    void arm_browser_startup_timeout(NonnullRefPtr<ServerPromise>);
+    void cancel_browser_startup_timeout();
+    void reject_start_promise(AK::Error);
+    void process_next_http_request();
+    void dequeue_current_http_request();
 
     NonnullRefPtr<Client> m_client;
     Web::WebDriver::LadybirdOptions m_options;
+    Optional<ByteString> m_proxy_autoconfig_url;
 
     String m_session_id;
     Web::WebDriver::SessionFlags m_session_flags { Web::WebDriver::SessionFlags::Default };
@@ -137,23 +147,51 @@ private:
     HashMap<String, Window> m_windows;
     String m_current_window_handle;
 
-    HashMap<u64, NonnullRefPtr<WebContentConnection>> m_pending_connections;
-    u64 m_next_pending_connection_id { 0 };
+    RefPtr<BrowserConnection> m_browser_connection;
+    bool m_closing { false };
 
-    ByteString m_web_content_endpoint;
+    OwnPtr<BiDiSession> m_bidi_session;
+
+    u64 m_next_browser_command_id { 1 };
+    HashMap<u64, NonnullRefPtr<WebDriverPromise>> m_pending_browser_commands;
+    RefPtr<ServerPromise> m_start_promise;
+    RefPtr<Core::Timer> m_start_timer;
+
+    struct PendingHttpRequest {
+        Function<NonnullRefPtr<WebDriverPromise>()> handler;
+        NonnullRefPtr<WebDriverPromise> promise;
+    };
+
+    // https://w3c.github.io/webdriver/#dfn-request-queue
+    // An HTTP session has an associated request queue which is a queue of requests that are currently awaiting
+    // processing.
+    Queue<PendingHttpRequest> m_http_request_queue;
+
+    ByteString m_browser_endpoint;
     Optional<Core::Process> m_browser_process;
     Core::EventLoop& m_event_loop;
 
 #if defined(AK_OS_MACOS)
-    OwnPtr<IPC::MachBootstrapListener> m_web_content_mach_port_server;
+    OwnPtr<IPC::MachBootstrapListener> m_browser_mach_port_server;
     IPC::TransportBootstrapMachServer m_transport_bootstrap_server;
 #else
-    RefPtr<Core::LocalServer> m_web_content_server;
+    RefPtr<Core::LocalServer> m_browser_server;
 #endif
 
     Web::WebDriver::PageLoadStrategy m_page_load_strategy { Web::WebDriver::PageLoadStrategy::Normal };
+    Web::WebDriver::TimeoutsConfiguration m_timeouts;
     Optional<JsonValue> m_timeouts_configuration;
     bool m_strict_file_interactiblity { false };
+
+    struct WindowHandleBecameAvailableCallback {
+        WindowHandleBecameAvailableCallbackID id;
+        Function<void()> callback;
+        Function<void()> on_session_close;
+    };
+    HashMap<String, Vector<WindowHandleBecameAvailableCallback>> m_window_handle_became_available_callbacks;
+    WindowHandleBecameAvailableCallbackID m_next_window_handle_became_available_callback_id { 1 };
 };
+
+NonnullRefPtr<Session::WebDriverPromise> continue_with_promise(NonnullRefPtr<Session::WebDriverPromise>, Function<NonnullRefPtr<Session::WebDriverPromise>()>);
 
 }

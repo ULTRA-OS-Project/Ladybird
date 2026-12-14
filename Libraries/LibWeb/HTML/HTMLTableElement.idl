@@ -4,35 +4,35 @@ interface HTMLTableElement : HTMLElement {
 
     [HTMLConstructor] constructor();
 
-    [CEReactions] attribute HTMLTableCaptionElement? caption;
-    HTMLTableCaptionElement createCaption();
-    [CEReactions] undefined deleteCaption();
+    [CEReactions, ImplementedIn=Rust] attribute HTMLTableCaptionElement? caption;
+    [ImplementedIn=Rust] HTMLTableCaptionElement createCaption();
+    [CEReactions, ImplementedIn=Rust] undefined deleteCaption();
 
-    [CEReactions] attribute HTMLTableSectionElement? tHead;
-    HTMLTableSectionElement createTHead();
-    [CEReactions] undefined deleteTHead();
+    [CEReactions, ImplementedIn=Rust] attribute HTMLTableSectionElement? tHead;
+    [ImplementedIn=Rust] HTMLTableSectionElement createTHead();
+    [CEReactions, ImplementedIn=Rust] undefined deleteTHead();
 
-    [CEReactions] attribute HTMLTableSectionElement? tFoot;
-    HTMLTableSectionElement createTFoot();
-    [CEReactions] undefined deleteTFoot();
+    [CEReactions, ImplementedIn=Rust] attribute HTMLTableSectionElement? tFoot;
+    [ImplementedIn=Rust] HTMLTableSectionElement createTFoot();
+    [CEReactions, ImplementedIn=Rust] undefined deleteTFoot();
 
-    [SameObject] readonly attribute HTMLCollection tBodies;
-    HTMLTableSectionElement createTBody();
+    [SameObject, ImplementedIn=Rust] readonly attribute HTMLCollection tBodies;
+    [ImplementedIn=Rust] HTMLTableSectionElement createTBody();
 
-    [SameObject] readonly attribute HTMLCollection rows;
-    HTMLTableRowElement insertRow(optional long index = -1);
-    [CEReactions] undefined deleteRow(long index);
+    [SameObject, ImplementedIn=Rust] readonly attribute HTMLCollection rows;
+    [ImplementedIn=Rust] HTMLTableRowElement insertRow(optional long index = -1);
+    [CEReactions, ImplementedIn=Rust] undefined deleteRow(long index);
 
     // Obsolete
-    [CEReactions, Reflect] attribute Utf16DOMString align;
-    [CEReactions, Reflect] attribute Utf16DOMString border;
-    [CEReactions, Reflect] attribute Utf16DOMString frame;
-    [CEReactions, Reflect] attribute Utf16DOMString rules;
-    [CEReactions, Reflect] attribute Utf16DOMString summary;
-    [CEReactions, Reflect] attribute Utf16DOMString width;
+    [CEReactions, Reflect] attribute DOMString align;
+    [CEReactions, Reflect] attribute DOMString border;
+    [CEReactions, Reflect] attribute DOMString frame;
+    [CEReactions, Reflect] attribute DOMString rules;
+    [CEReactions, Reflect] attribute DOMString summary;
+    [CEReactions, Reflect] attribute DOMString width;
 
-    [CEReactions, LegacyNullToEmptyString, Reflect=bgcolor] attribute Utf16DOMString bgColor;
-    [CEReactions, LegacyNullToEmptyString, Reflect=cellpadding] attribute Utf16DOMString cellPadding;
-    [CEReactions, LegacyNullToEmptyString, Reflect=cellspacing] attribute Utf16DOMString cellSpacing;
+    [CEReactions, LegacyNullToEmptyString, Reflect=bgcolor] attribute DOMString bgColor;
+    [CEReactions, LegacyNullToEmptyString, Reflect=cellpadding] attribute DOMString cellPadding;
+    [CEReactions, LegacyNullToEmptyString, Reflect=cellspacing] attribute DOMString cellSpacing;
 
 };

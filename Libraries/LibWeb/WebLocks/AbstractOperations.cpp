@@ -4,62 +4,86 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/NeverDestroyed.h>
 #include <LibGC/Function.h>
-#include <LibJS/Runtime/Realm.h>
+#include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/HTML/Window.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebLocks/AbstractOperations.h>
 
 namespace Web::WebLocks {
 
+extern "C" {
+void web_locks_queue_task(HTML::EnvironmentSettingsObject*, GC::Cell*, void (*steps)(void*));
+void web_locks_queue_callback_task(WebIDL::CallbackType*, GC::Cell*, void (*steps)(void*));
+void web_locks_queue_notices_task(void (*steps)());
+
+u64 web_rust_web_locks_agent_id();
+void web_rust_web_locks_terminate_remaining_locks_and_requests_of_agent(u64 agent_id);
+void web_rust_web_locks_terminate_remaining_locks_and_requests_of_client(HTML::EnvironmentSettingsObject*);
+}
+
 // https://w3c.github.io/web-locks/#lock-task-queue
-HTML::ParallelQueue& lock_task_queue()
+static HTML::ParallelQueue& lock_task_queue()
 {
     // A user agent has a lock task queue which is the result of starting a new parallel queue.
-    static NeverDestroyed<NonnullRefPtr<HTML::ParallelQueue>> queue { HTML::ParallelQueue::create() };
-    return **queue;
+    // NB: A parallel queue queues tasks on the agent that uses it, so this is one queue per agent. The lock managers that
+    //     agents share are in a table behind a lock, and each agent acts on its own requests and locks from its own queue.
+    auto& agent = HTML::surrounding_agent();
+    if (!agent.lock_task_queue)
+        agent.lock_task_queue = HTML::ParallelQueue::create();
+    return *agent.lock_task_queue;
 }
 
-void queue_web_locks_task(JS::Realm& realm, GC::Ref<GC::Function<void()>> steps)
+void web_locks_queue_task(HTML::EnvironmentSettingsObject* settings_object, GC::Cell* cell, void (*steps)(void*))
 {
-    lock_task_queue().enqueue(GC::create_function(realm.heap(), [realm = GC::Ref { realm }, steps]() {
-        HTML::TemporaryExecutionContext execution_context { realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-        steps->function()();
+    lock_task_queue().enqueue(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *settings_object }, GC::Ref { *cell }, steps), [](auto& settings_object, auto& cell, auto& steps) {
+        HTML::TemporaryExecutionContext execution_context { settings_object, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
+        steps(cell.ptr());
     }));
 }
 
-void queue_web_locks_task_on_relevant_event_loop(GC::Ref<WebIDL::CallbackType> callback, GC::Ref<GC::Function<void()>> steps)
+void web_locks_queue_callback_task(WebIDL::CallbackType* callback, GC::Cell* cell, void (*steps)(void*))
 {
     auto& callback_context = callback->callback_context;
-    HTML::queue_global_task(HTML::Task::Source::WebLocks, callback_context->global_object(), GC::create_function(callback_context->realm().heap(), [callback, steps]() {
+    HTML::queue_global_task(HTML::Task::Source::WebLocks, *callback_context, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *callback }, GC::Ref { *cell }, steps), [](auto& callback, auto& cell, auto& steps) {
         HTML::TemporaryExecutionContext execution_context { callback->callback_context, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes };
-        steps->function()();
+        steps(cell.ptr());
     }));
 }
 
-// https://w3c.github.io/web-locks/#obtain-a-lock-manager
-LockManager& obtain_lock_manager(HTML::EnvironmentSettingsObject& environment)
+// NB: The steps act on objects of more than one realm, and enter the realm of each themselves.
+void web_locks_queue_notices_task(void (*steps)())
 {
-    // 1. Let map be the result of obtaining a local storage bottle map given environment and "web-locks".
-    // 2. If map is failure, then return failure.
-    // 3. Let bottle be map’s associated storage bottle.
-    // 4. Return bottle’s associated lock manager.
-
-    // FIXME: Spec issue: Storing and obtaining a lock manager in the environment's storage is currently not well
-    //        defined. So we store a single instance per environment for now. See:
-    //        https://w3c.github.io/web-locks/#issue-73644ca1
-    return environment.lock_manager();
+    lock_task_queue().enqueue(GC::create_function(GC::Heap::the(), GC::captures(steps), [](auto& steps) {
+        steps();
+    }));
 }
 
-// https://w3c.github.io/web-locks/#get-the-lock-request-queue
-LockRequestQueue& get_lock_request_queue(LockRequestQueueMap& queue_map, Utf16String const& name)
+u64 lock_agent_id()
 {
-    // 1. If queueMap[name] does not exist, set queueMap[name] to a new empty lock request queue.
-    // 2. Return queueMap[name].
-    return queue_map.ensure(name);
+    return web_rust_web_locks_agent_id();
+}
+
+void terminate_remaining_locks_and_requests(u64 lock_agent_id)
+{
+    web_rust_web_locks_terminate_remaining_locks_and_requests_of_agent(lock_agent_id);
+}
+
+void run_unloading_cleanup_steps(DOM::Document& document)
+{
+    // Whenever the unloading document cleanup steps run with a document, terminate remaining locks and requests with its
+    // agent.
+    // NB: The documents of this process share one agent, so this terminates the locks and requests of the document's
+    //     environment only. A window that another document takes over keeps its environment, and so its locks.
+    auto window = document.window();
+    if (!window || &window->associated_document() != &document || document.window_is_taken_over_after_unload())
+        return;
+    auto& environment = HTML::relevant_settings_object(*window);
+    web_rust_web_locks_terminate_remaining_locks_and_requests_of_client(&environment);
 }
 
 }

@@ -12,6 +12,7 @@
 #include <AK/JsonObject.h>
 #include <AK/NumericLimits.h>
 #include <AK/Vector.h>
+#include <AK/WeakPtr.h>
 #if !defined(AK_OS_MACOS)
 #    include <LibCore/LocalServer.h>
 #    include <LibCore/Socket.h>
@@ -20,15 +21,16 @@
 #    include <LibIPC/TransportBootstrapMach.h>
 #    include <LibWebView/Utilities.h>
 #endif
+#include <AK/Random.h>
+#include <LibCore/EventLoop.h>
 #include <LibCore/Process.h>
 #include <LibCore/System.h>
 #include <LibCore/Timer.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibIPC/Transport.h>
-#include <LibWeb/Crypto/Crypto.h>
-#include <LibWeb/WebDriver/Proxy.h>
-#include <LibWeb/WebDriver/TimeoutsConfiguration.h>
-#include <LibWeb/WebDriver/UserPrompt.h>
+#include <LibWebCommon/WebDriver/Proxy.h>
+#include <LibWebCommon/WebDriver/TimeoutsConfiguration.h>
+#include <LibWebCommon/WebDriver/UserPrompt.h>
 #include <WebDriver/Session.h>
 
 namespace WebDriver {
@@ -36,108 +38,221 @@ namespace WebDriver {
 static HashMap<String, NonnullRefPtr<Session>> s_sessions;
 static HashMap<String, NonnullRefPtr<Session>> s_http_sessions;
 
-// https://w3c.github.io/webdriver/#dfn-create-a-session
-ErrorOr<NonnullRefPtr<Session>> Session::create(NonnullRefPtr<Client> client, JsonObject& capabilities, Web::WebDriver::SessionFlags flags)
+// The session whose browser is starting, until it is appended to the active sessions or closed.
+static RefPtr<Session> s_session_being_created;
+
+struct SessionCreationState : public RefCounted<SessionCreationState> {
+    SessionCreationState(JsonValue capabilities)
+        : capabilities(move(capabilities))
+        , promise(Session::NewSessionPromise::construct())
+    {
+    }
+
+    JsonValue capabilities;
+    NonnullRefPtr<Session::NewSessionPromise> promise;
+};
+
+static Web::WebDriver::Error session_not_created_error(AK::Error const& error)
 {
+    return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::SessionNotCreated, MUST(String::formatted("Browser startup failed: {}", error)));
+}
+
+// https://w3c.github.io/webdriver/#dfn-create-a-session
+ErrorOr<NonnullRefPtr<Session::NewSessionPromise>> Session::create(NonnullRefPtr<Client> client, JsonValue capabilities, Web::WebDriver::SessionFlags flags)
+{
+    if (s_session_being_created)
+        return Error::from_string_literal("A session is already being created");
+
+    auto state = adopt_ref(*new SessionCreationState(move(capabilities)));
+
     // 1. Let session id be the result of generating a UUID.
-    auto session_id = Web::Crypto::generate_random_uuid();
+    auto session_id = generate_random_uuid();
 
     // 2. Let session be a new session with session ID session id, and HTTP flag flags contains "http".
-    auto session = adopt_ref(*new Session(client, capabilities, move(session_id), flags));
-    TRY(session->start(client->launch_browser_callback()));
-
-    // 3. Let proxy be the result of getting property "proxy" from capabilities and run the substeps of the first matching statement:
-    // -> proxy is a proxy configuration object
-    if (auto proxy = capabilities.get_object("proxy"sv); proxy.has_value()) {
-        // Take implementation-defined steps to set the user agent proxy using the extracted proxy configuration. If the
-        // defined proxy cannot be configured return error with error code session not created. Otherwise set the has
-        // proxy configuration flag to true.
-        return Error::from_string_literal("Proxy configuration is not yet supported");
+    auto session = adopt_ref(*new Session(client, state->capabilities.as_object(), move(session_id), flags));
+    s_session_being_created = session;
+    auto start_result = session->start(client->launch_browser_callback());
+    if (start_result.is_error()) {
+        auto error = start_result.release_error();
+        session->close();
+        return error;
     }
-    // -> Otherwise
-    else {
-        // Set a property of capabilities with name "proxy" and a value that is a new JSON Object.
-        capabilities.set("proxy"sv, JsonObject {});
-    }
+    auto start_promise = start_result.release_value();
+    state->promise->add_child(start_promise);
 
-    // FIXME: 4. If capabilites has a property named "acceptInsecureCerts", set the endpoint node's accept insecure TLS flag
-    //           to the result of getting a property named "acceptInsecureCerts" from capabilities.
+    start_promise->when_resolved([state, session, flags](Empty&) mutable {
+                     auto& capabilities = state->capabilities.as_object();
 
-    // 5. Let user prompt handler capability be the result of getting property "unhandledPromptBehavior" from capabilities.
-    auto user_prompt_handler_capability = capabilities.get_object("unhandledPromptBehavior"sv);
+                     // 3. Let proxy be the result of getting property "proxy" from capabilities and run the substeps of the first matching statement:
+                     // -> proxy is a proxy configuration object
+                     if (auto proxy = capabilities.get_object("proxy"sv); proxy.has_value()) {
+                         // Take implementation-defined steps to set the user agent proxy using the extracted proxy configuration. If the
+                         // defined proxy cannot be configured return error with error code session not created. Otherwise set the has
+                         // proxy configuration flag to true.
+                         // The browser was already launched with the proxy configuration.
+                         if (!Web::WebDriver::is_supported_proxy_configuration(*proxy)) {
+                             session->close();
+                             state->promise->reject(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::SessionNotCreated, "Proxy configuration is not yet supported"sv));
+                             return;
+                         }
+                         Web::WebDriver::set_has_proxy_configuration(true);
+                     }
+                     // -> Otherwise
+                     else {
+                         // Set a property of capabilities with name "proxy" and a value that is a new JSON Object.
+                         capabilities.set("proxy"sv, JsonObject {});
+                     }
 
-    // 6. If user prompt handler capability is not undefined, update the user prompt handler with user prompt handler capability.
-    if (user_prompt_handler_capability.has_value())
-        Web::WebDriver::update_the_user_prompt_handler(*user_prompt_handler_capability);
+                     // FIXME: 4. If capabilites has a property named "acceptInsecureCerts", set the endpoint node's accept insecure TLS flag
+                     //           to the result of getting a property named "acceptInsecureCerts" from capabilities.
 
-    session->web_content_connection().async_set_user_prompt_handler(Web::WebDriver::user_prompt_handler());
+                     // 5. Let user prompt handler capability be the result of getting property "unhandledPromptBehavior" from capabilities.
+                     auto user_prompt_handler_capability = capabilities.get_object("unhandledPromptBehavior"sv);
 
-    // 7. Let serialized user prompt handler be serialize the user prompt handler.
-    auto serialized_user_prompt_handler = Web::WebDriver::serialize_the_user_prompt_handler();
+                     // 6. If user prompt handler capability is not undefined, update the user prompt handler with user prompt handler capability.
+                     if (user_prompt_handler_capability.has_value())
+                         Web::WebDriver::update_the_user_prompt_handler(*user_prompt_handler_capability);
 
-    // 8. Set a property on capabilities with the name "unhandledPromptBehavior", and the value serialized user prompt handler.
-    capabilities.set("unhandledPromptBehavior"sv, move(serialized_user_prompt_handler));
+                     session->m_browser_connection->async_set_user_prompt_handler(Web::WebDriver::user_prompt_handler());
 
-    // 9. If flags contains "http":
-    if (has_flag(flags, Web::WebDriver::SessionFlags::Http)) {
-        // 1. Let strategy be the result of getting property "pageLoadStrategy" from capabilities. If strategy is a
-        //    string, set the session's page loading strategy to strategy. Otherwise, set the page loading strategy to
-        //    normal and set a property of capabilities with name "pageLoadStrategy" and value "normal".
-        if (auto strategy = capabilities.get_string("pageLoadStrategy"sv); strategy.has_value()) {
-            session->m_page_load_strategy = Web::WebDriver::page_load_strategy_from_string(*strategy);
-            session->web_content_connection().async_set_page_load_strategy(session->m_page_load_strategy);
-        } else {
-            capabilities.set("pageLoadStrategy"sv, "normal"sv);
-        }
+                     // 7. Let serialized user prompt handler be serialize the user prompt handler.
+                     auto serialized_user_prompt_handler = Web::WebDriver::serialize_the_user_prompt_handler();
 
-        // 3. Let strictFileInteractability be the result of getting property "strictFileInteractability" from .
-        //    capabilities. If strictFileInteractability is a boolean, set session's strict file interactability to
-        //    strictFileInteractability.
-        if (auto strict_file_interactiblity = capabilities.get_bool("strictFileInteractability"sv); strict_file_interactiblity.has_value()) {
-            session->m_strict_file_interactiblity = *strict_file_interactiblity;
-            session->web_content_connection().async_set_strict_file_interactability(session->m_strict_file_interactiblity);
-        }
+                     // 8. Set a property on capabilities with the name "unhandledPromptBehavior", and the value serialized user prompt handler.
+                     capabilities.set("unhandledPromptBehavior"sv, move(serialized_user_prompt_handler));
 
-        // 4. Let timeouts be the result of getting a property "timeouts" from capabilities. If timeouts is not
-        //    undefined, set session's session timeouts to timeouts.
-        if (auto timeouts = capabilities.get_object("timeouts"sv); timeouts.has_value()) {
-            MUST(session->set_timeouts(*timeouts));
-        }
+                     // 9. If flags contains "http":
+                     if (has_flag(flags, Web::WebDriver::SessionFlags::Http)) {
+                         // 1. Let strategy be the result of getting property "pageLoadStrategy" from capabilities. If strategy is a
+                         //    string, set the session's page loading strategy to strategy. Otherwise, set the page loading strategy to
+                         //    normal and set a property of capabilities with name "pageLoadStrategy" and value "normal".
+                         if (auto strategy = capabilities.get_string("pageLoadStrategy"sv); strategy.has_value()) {
+                             session->m_page_load_strategy = Web::WebDriver::page_load_strategy_from_string(*strategy);
+                             session->m_browser_connection->async_set_page_load_strategy(session->m_page_load_strategy);
+                         } else {
+                             capabilities.set("pageLoadStrategy"sv, "normal"sv);
+                         }
 
-        // 5. Set a property on capabilities with name "timeouts" and value serialize the timeouts configuration with
-        //    session's session timeouts.
-        capabilities.set("timeouts"sv, session->m_timeouts_configuration.value_or_lazy_evaluated([]() {
-            return Web::WebDriver::timeouts_object({});
-        }));
-    }
+                         // 3. Let strictFileInteractability be the result of getting property "strictFileInteractability" from .
+                         //    capabilities. If strictFileInteractability is a boolean, set session's strict file interactability to
+                         //    strictFileInteractability.
+                         if (auto strict_file_interactiblity = capabilities.get_bool("strictFileInteractability"sv); strict_file_interactiblity.has_value()) {
+                             session->m_strict_file_interactiblity = *strict_file_interactiblity;
+                             session->m_browser_connection->async_set_strict_file_interactability(session->m_strict_file_interactiblity);
+                         }
 
-    // FIXME: 10. Process any extension capabilities in capabilities in an implementation-defined manner.
+                         // 4. Let timeouts be the result of getting a property "timeouts" from capabilities. If timeouts is not
+                         //    undefined, set session's session timeouts to timeouts.
+                         if (auto timeouts = capabilities.get_object("timeouts"sv); timeouts.has_value()) {
+                             auto result = session->set_timeouts(*timeouts);
+                             if (result.is_error()) {
+                                 session->close();
+                                 state->promise->reject(result.release_error());
+                                 return;
+                             }
+                         }
 
-    // FIXME: 11. Run any WebDriver new session algorithm defined in external specifications, with arguments session, capabilities, and flags.
+                         // 5. Set a property on capabilities with name "timeouts" and value serialize the timeouts configuration with
+                         //    session's session timeouts.
+                         capabilities.set("timeouts"sv, session->m_timeouts_configuration.value_or_lazy_evaluated([]() {
+                             return Web::WebDriver::timeouts_object({});
+                         }));
+                     }
 
-    // 12. Append session to active sessions.
-    s_sessions.set(session->session_id(), session);
+                     // FIXME: 10. Process any extension capabilities in capabilities in an implementation-defined manner.
 
-    // 13. If flags contains "http", append session to active HTTP sessions.
-    if (has_flag(flags, Web::WebDriver::SessionFlags::Http))
-        s_http_sessions.set(session->session_id(), session);
+                     // 11. Run any WebDriver new session algorithm defined in external specifications, with arguments session, capabilities, and flags.
+                     // https://w3c.github.io/webdriver-bidi/#establishing
+                     [&] {
+                         // 1. If flags contains "bidi", return.
+                         // NB: We do not support BiDi-only sessions, so flags never contains "bidi".
+                         // 2. Let webSocketUrl be the result of getting a property named "webSocketUrl" from capabilities.
+                         auto web_socket_url = capabilities.get("webSocketUrl"sv);
 
-    // 14. Set the webdriver-active flag to true.
-    session->web_content_connection().async_set_is_webdriver_active(true);
+                         // 3. If webSocketUrl is undefined, return.
+                         if (!web_socket_url.has_value())
+                             return;
 
-    return session;
+                         // 4. Assert: webSocketUrl is true.
+                         VERIFY(web_socket_url->is_bool() && web_socket_url->as_bool());
+
+                         // 5. Let listener be the result of start listening for a WebSocket connection given session.
+                         // 6. Set webSocketUrl to the result of construct a WebSocket URL with listener and session.
+                         auto url = BiDiSession::start_listening_for_a_websocket_connection(*session);
+                         if (url.is_error()) {
+                             warnln("Unable to listen for WebSocket connections: {}", url.error());
+                             return;
+                         }
+
+                         // 7. Set a property on capabilities named "webSocketUrl" to webSocketUrl.
+                         capabilities.set("webSocketUrl"sv, url.release_value());
+
+                         // 8. Set session's BiDi flag to true.
+                         session->m_bidi_session = make<BiDiSession>(*session);
+
+                         // 9. Append "bidi" to flags.
+                         // NB: The flags are not used after the session is created, and its BiDi session marks it as a BiDi session.
+                     }();
+
+                     // NB: A session that requested a WebSocket URL but could not listen for one is not created.
+                     if (capabilities.has("webSocketUrl"sv) && !session->m_bidi_session) {
+                         session->close();
+                         state->promise->reject(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::SessionNotCreated, "Unable to listen for WebSocket connections"sv));
+                         return;
+                     }
+
+                     // 12. Append session to active sessions.
+                     s_session_being_created = nullptr;
+                     s_sessions.set(session->session_id(), session);
+
+                     // 13. If flags contains "http", append session to active HTTP sessions.
+                     if (has_flag(flags, Web::WebDriver::SessionFlags::Http))
+                         s_http_sessions.set(session->session_id(), session);
+
+                     // 14. Set the webdriver-active flag to true.
+                     // NB: WebContent sets the flag when a page's WebDriver session is created.
+
+                     state->promise->resolve(NewSession { session, move(state->capabilities) });
+                 })
+        .when_rejected([state, session](Error& error) {
+            auto web_driver_error = session_not_created_error(error);
+            session->close();
+            state->promise->reject(move(web_driver_error));
+        });
+
+    return state->promise;
+}
+
+static Optional<ByteString> proxy_autoconfig_url(JsonObject const& capabilities)
+{
+    auto proxy = capabilities.get("proxy"sv);
+    if (!proxy.has_value())
+        return {};
+
+    auto url = Web::WebDriver::proxy_autoconfig_url(*proxy);
+    if (!url.has_value())
+        return {};
+    return url->to_byte_string();
 }
 
 Session::Session(NonnullRefPtr<Client> client, JsonObject const& capabilities, String session_id, Web::WebDriver::SessionFlags flags)
     : m_client(move(client))
     , m_options(capabilities)
+    , m_proxy_autoconfig_url(proxy_autoconfig_url(capabilities))
     , m_session_id(move(session_id))
     , m_session_flags(flags)
     , m_event_loop(Core::EventLoop::current())
 {
 }
 
-Session::~Session() = default;
+Session::~Session()
+{
+    revoke_weak_refs();
+#if defined(AK_OS_MACOS)
+    // NB: Stop bootstrap callbacks before destroying the state they use.
+    m_browser_mach_port_server.clear();
+#endif
+}
 
 ErrorOr<NonnullRefPtr<Session>, Web::WebDriver::Error> Session::find_session(StringView session_id, Web::WebDriver::SessionFlags session_flags, AllowInvalidWindowHandle allow_invalid_window_handle)
 {
@@ -145,7 +260,7 @@ ErrorOr<NonnullRefPtr<Session>, Web::WebDriver::Error> Session::find_session(Str
 
     if (auto session = sessions.get(session_id); session.has_value()) {
         if (allow_invalid_window_handle == AllowInvalidWindowHandle::No)
-            TRY(session.value()->wait_for_current_window_to_have_web_content_connection());
+            TRY(session.value()->ensure_current_window_handle_is_valid());
 
         return *session.release_value();
     }
@@ -160,21 +275,110 @@ size_t Session::session_count(Web::WebDriver::SessionFlags session_flags)
     return s_sessions.size();
 }
 
+bool Session::has_pending_http_session_creation()
+{
+    return s_session_being_created && has_flag(s_session_being_created->session_flags(), Web::WebDriver::SessionFlags::Http);
+}
+
+NonnullRefPtr<Session::WebDriverPromise> Session::enqueue_http_request(Function<NonnullRefPtr<WebDriverPromise>()> handler)
+{
+    auto promise = WebDriverPromise::construct();
+    m_http_request_queue.enqueue({ move(handler), promise });
+    if (m_http_request_queue.size() == 1)
+        process_next_http_request();
+    return promise;
+}
+
+void Session::process_next_http_request()
+{
+    m_event_loop.deferred_invoke([this_ref = NonnullRefPtr { *this }] {
+        auto& request = this_ref->m_http_request_queue.head();
+        auto promise = request.promise;
+
+        // https://w3c.github.io/webdriver/#processing-model
+        // 1. If session is no longer in the list of active sessions, then send an error with error code invalid session id and return.
+        if (!s_sessions.contains(this_ref->m_session_id)) {
+            promise->reject(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::InvalidSessionId, "Invalid session id"sv));
+            this_ref->dequeue_current_http_request();
+            return;
+        }
+
+        auto request_promise = request.handler();
+        promise->add_child(request_promise);
+        request_promise->when_resolved([this_ref, promise](JsonValue& value) {
+                           promise->resolve(value);
+                           this_ref->dequeue_current_http_request();
+                       })
+            .when_rejected([this_ref, promise](Web::WebDriver::Error& error) {
+                promise->reject(Web::WebDriver::Error(error));
+                this_ref->dequeue_current_http_request();
+            });
+    });
+}
+
+void Session::dequeue_current_http_request()
+{
+    (void)m_http_request_queue.dequeue();
+    if (!m_http_request_queue.is_empty())
+        process_next_http_request();
+}
+
 void Session::close_all()
 {
-    // close() unregisters each session as it runs, so snapshot first. s_sessions holds every
-    // session (HTTP ones are also in s_http_sessions), so iterating it alone covers all of them.
+    // Closing unregisters sessions, so snapshot both active and starting sessions first.
     Vector<NonnullRefPtr<Session>> sessions;
-    sessions.ensure_capacity(s_sessions.size());
+    sessions.ensure_capacity(s_sessions.size() + 1);
     for (auto& session : s_sessions)
         sessions.unchecked_append(session.value);
+    if (s_session_being_created)
+        sessions.unchecked_append(*s_session_being_created);
     for (auto& session : sessions)
         session->close();
+}
+
+void Session::reject_pending_browser_commands()
+{
+    auto pending_browser_commands = move(m_pending_browser_commands);
+    for (auto& command : pending_browser_commands) {
+        command.value->reject(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownError, "Browser connection lost"sv));
+    }
+}
+
+void Session::arm_browser_startup_timeout(NonnullRefPtr<ServerPromise> promise)
+{
+    m_start_promise = move(promise);
+    static constexpr u32 BROWSER_STARTUP_TIMEOUT_MS = 30'000;
+    m_start_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(BROWSER_STARTUP_TIMEOUT_MS), [weak_session = make_weak_ref()] {
+        auto session = weak_session.strong_ref();
+        if (!session)
+            return;
+        session->reject_start_promise(Error::from_string_literal("Timed out waiting for browser startup"));
+        session->close();
+    });
+    m_start_timer->start();
+}
+
+void Session::cancel_browser_startup_timeout()
+{
+    if (auto timer = move(m_start_timer))
+        timer->stop();
+}
+
+void Session::reject_start_promise(AK::Error error)
+{
+    cancel_browser_startup_timeout();
+    if (auto start_promise = move(m_start_promise))
+        start_promise->reject(move(error));
 }
 
 // https://w3c.github.io/webdriver/#dfn-close-the-session
 void Session::close()
 {
+    if (m_closing)
+        return;
+    m_closing = true;
+    revoke_weak_refs();
+
     // NB: Step 2 removes this session from the active-sessions map — usually dropping the last reference to it. So hold
     //     a strong reference across close() — so removal can't destroy the session while the steps below still use it.
     auto protector = NonnullRefPtr { *this };
@@ -185,6 +389,13 @@ void Session::close()
 
     // 2. Remove session from active sessions.
     s_sessions.remove(m_session_id);
+    if (s_session_being_created == this)
+        s_session_being_created = nullptr;
+
+    // https://w3c.github.io/webdriver-bidi/#cleanup-the-session
+    // 1. Close the WebSocket connections with session.
+    if (m_bidi_session)
+        m_bidi_session->close_the_websocket_connections();
 
     // 3. Perform the following substeps based on the remote end's type:
     // -> Remote end is an endpoint node
@@ -202,189 +413,265 @@ void Session::close()
         Web::WebDriver::reset_has_proxy_configuration();
 
         // 5. Optionally, close all top-level browsing contexts, without prompting to unload.
-        for (auto& it : m_windows) {
-            if (!it.value.web_content_connection)
-                continue;
-
-            it.value.web_content_connection->on_close = nullptr;
-            it.value.web_content_connection->on_driver_execution_complete = nullptr;
-            it.value.web_content_connection->on_did_set_window_handle = nullptr;
-            it.value.web_content_connection->on_did_start_window_replacement = nullptr;
-            it.value.web_content_connection->on_did_close_window = nullptr;
-            it.value.web_content_connection->close_session();
-        }
+        // NB: The browser process closes its windows when the session tells it to shut down below.
     }
     // -> Remote end is an intermediary node
     //     1. Close the associated session. If this causes an error to occur, complete the remainder of this algorithm
     //        before returning the error.
 
     // 4. Perform any implementation-specific cleanup steps.
-    for (auto& [_, connection] : m_pending_connections) {
-        connection->on_close = nullptr;
-        connection->on_driver_execution_complete = nullptr;
-        connection->on_did_set_window_handle = nullptr;
-        connection->on_did_start_window_replacement = nullptr;
-        connection->on_did_close_window = nullptr;
+    reject_start_promise(Error::from_string_literal("Session closed during browser startup"));
+    reject_pending_browser_commands();
+    auto window_handle_callbacks = move(m_window_handle_became_available_callbacks);
+    for (auto& callbacks : window_handle_callbacks) {
+        for (auto& callback : callbacks.value)
+            callback.on_session_close();
     }
-    m_pending_connections.clear();
+    if (m_browser_connection) {
+        m_browser_connection->on_close = nullptr;
+        m_browser_connection->on_did_create_window = nullptr;
+        m_browser_connection->on_did_close_window = nullptr;
+        m_browser_connection->on_command_complete = nullptr;
+        m_browser_connection->on_bidi_event = nullptr;
+        m_browser_connection->async_close_session();
+        m_browser_connection = nullptr;
+    }
 
-    if (m_browser_process.has_value())
-        MUST(Core::Process::terminate_process(m_browser_process->pid(), Core::Process::TerminationMode::Graceful));
+    // The browser may have exited on its own already; its death is one of the triggers for
+    // closing the session, so the process being gone is not an error here.
+    if (m_browser_process.has_value()) {
+        if (auto result = m_browser_process->terminate(Core::Process::TerminationMode::Graceful);
+            result.is_error() && result.error().code() != ESRCH) {
+            dbgln("Unable to terminate the browser process: {}", result.error());
+        }
+    }
 
 #if defined(AK_OS_MACOS)
-    m_web_content_mach_port_server = nullptr;
+    m_browser_mach_port_server = nullptr;
 #else
-    if (!m_web_content_endpoint.is_empty())
-        MUST(FileSystem::remove(m_web_content_endpoint, FileSystem::RecursionMode::Disallowed));
+    m_browser_server = nullptr;
+    if (!m_browser_endpoint.is_empty())
+        MUST(FileSystem::remove(m_browser_endpoint, FileSystem::RecursionMode::Disallowed));
 #endif
-    m_web_content_endpoint = {};
+    m_browser_endpoint = {};
 
     // 5. If an error has occurred in any of the steps above, return the error, otherwise return success with data null.
 }
 
-ErrorOr<void> Session::accept_web_content_transport(NonnullOwnPtr<IPC::Transport> transport, NonnullRefPtr<ServerPromise> promise)
+ErrorOr<void> Session::accept_browser_transport(NonnullOwnPtr<IPC::Transport> transport)
 {
-    auto web_content_connection = TRY(adopt_nonnull_ref_or_enomem(new (nothrow) WebContentConnection(move(transport))));
-    dbgln("WebDriver is connected to WebContent");
+    if (m_browser_connection)
+        return {};
 
-    auto connection_id = m_next_pending_connection_id++;
-    // Publish the connection before the initial did_set_window_handle message can race in.
-    m_pending_connections.set(connection_id, web_content_connection);
+    auto browser_connection = TRY(adopt_nonnull_ref_or_enomem(new (nothrow) BrowserConnection(move(transport))));
+    dbgln("WebDriver is connected to the browser process");
 
-    web_content_connection->on_close = [this, promise, connection_id]() {
-        if (m_pending_connections.remove(connection_id)) {
-            dbgln_if(WEBDRIVER_DEBUG, "Pending connection {} closed before sending its handle", connection_id);
-            promise->reject(Error::from_string_literal("Window was closed before sending its handle"));
-        }
+    browser_connection->on_close = [weak_session = make_weak_ref()] {
+        auto session = weak_session.strong_ref();
+        if (!session)
+            return;
+        // Prevent close() from sending to the dead connection.
+        session->m_browser_connection = nullptr;
+        session->reject_start_promise(Error::from_string_literal("Browser connection lost"));
+        session->reject_pending_browser_commands();
+        session->close();
     };
+    browser_connection->on_did_create_window = [weak_session = make_weak_ref()](String window_handle) {
+        auto session = weak_session.strong_ref();
+        if (!session)
+            return;
+        session->cancel_browser_startup_timeout();
+        if (!session->m_windows.contains(window_handle))
+            session->m_windows.set(window_handle, Session::Window { window_handle });
+        if (session->m_current_window_handle.is_empty())
+            session->m_current_window_handle = window_handle;
 
-    web_content_connection->on_did_set_window_handle = [this, promise, connection_id, connection = web_content_connection.ptr()](String window_handle) {
-        auto maybe_pending_connection = m_pending_connections.take(connection_id);
-        if (!maybe_pending_connection.has_value()) {
-            did_update_window_handle(move(window_handle), *connection);
+        session->dispatch_window_handle_became_available_callbacks(window_handle);
+        if (auto start_promise = move(session->m_start_promise))
+            start_promise->resolve({});
+    };
+    browser_connection->on_did_close_window = [weak_session = make_weak_ref()](String window_handle) {
+        if (auto session = weak_session.strong_ref())
+            session->remove_window(window_handle);
+    };
+    browser_connection->on_command_complete = [weak_session = make_weak_ref()](u64 command_id, Web::WebDriver::Response response) {
+        auto session = weak_session.strong_ref();
+        if (!session)
+            return;
+        auto promise = session->m_pending_browser_commands.take(command_id);
+        if (!promise.has_value()) {
+            session->m_browser_connection->did_misbehave("Received response for unknown WebDriver command ID");
             return;
         }
 
-        auto pending_connection = maybe_pending_connection.value();
-
-        dbgln_if(WEBDRIVER_DEBUG, "Window {} registered with WebDriver.", window_handle);
-
-        pending_connection->on_close = [this, connection]() {
-            dbgln_if(WEBDRIVER_DEBUG, "WebContent connection closed remotely.");
-            web_content_connection_closed(*connection);
-        };
-        pending_connection->on_did_start_window_replacement = [this, connection](String replaced_window_handle) {
-            did_start_window_replacement(replaced_window_handle, *connection);
-        };
-        pending_connection->on_did_close_window = [this, connection](String closed_window_handle) {
-            did_close_window(closed_window_handle, *connection);
-        };
-
-        pending_connection->async_set_page_load_strategy(m_page_load_strategy);
-        pending_connection->async_set_strict_file_interactability(m_strict_file_interactiblity);
-        pending_connection->async_set_user_prompt_handler(Web::WebDriver::user_prompt_handler());
-        if (m_timeouts_configuration.has_value())
-            pending_connection->async_set_timeouts(*m_timeouts_configuration);
-
-        if (auto window = m_windows.find(window_handle); window != m_windows.end()) {
-            window->value.web_content_connection = move(pending_connection);
-            window->value.is_awaiting_replacement = false;
-        } else {
-            m_windows.set(window_handle, Session::Window { window_handle, move(pending_connection) });
-        }
-
-        if (m_current_window_handle.is_empty())
-            m_current_window_handle = window_handle;
-
-        promise->resolve({});
+        if (response.is_error())
+            promise.value()->reject(response.release_error());
+        else
+            promise.value()->resolve(response.release_value());
     };
+
+    browser_connection->on_bidi_event = [weak_session = make_weak_ref()](String name, JsonValue params, Vector<String> top_level_traversable_ids, Vector<String> user_context_ids) {
+        auto session = weak_session.strong_ref();
+        if (session && session->m_bidi_session)
+            session->m_bidi_session->did_receive_event(name, move(params), top_level_traversable_ids, user_context_ids);
+    };
+
+    m_browser_connection = move(browser_connection);
+#if defined(AK_OS_MACOS)
+    m_browser_mach_port_server = nullptr;
+#else
+    m_browser_server = nullptr;
+#endif
     return {};
 }
 
-void Session::web_content_connection_closed(WebContentConnection const& connection)
+NonnullRefPtr<Session::WebDriverPromise> Session::perform_browser_command(Function<void(u64 command_id)> send_command)
 {
-    Optional<String> closed_window_handle;
-    for (auto& window : m_windows) {
-        if (window.value.web_content_connection.ptr() != &connection)
-            continue;
-
-        if (window.value.is_awaiting_replacement) {
-            window.value.web_content_connection = nullptr;
-            return;
-        }
-
-        closed_window_handle = window.key;
-        break;
+    auto promise = WebDriverPromise::construct();
+    if (!m_browser_connection) {
+        promise->reject(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownError, "Browser connection lost"sv));
+        return promise;
     }
 
-    if (closed_window_handle.has_value())
-        remove_window(*closed_window_handle);
+    auto command_id = m_next_browser_command_id++;
+    m_pending_browser_commands.set(command_id, promise);
+
+    send_command(command_id);
+    return promise;
 }
 
-void Session::did_update_window_handle(String window_handle, WebContentConnection const& connection)
+NonnullRefPtr<Session::WebDriverPromise> continue_with_promise(NonnullRefPtr<Session::WebDriverPromise> source, Function<NonnullRefPtr<Session::WebDriverPromise>()> continuation)
 {
-    Optional<String> previous_window_handle;
-    for (auto const& window : m_windows) {
-        if (window.value.web_content_connection.ptr() == &connection) {
-            previous_window_handle = window.key;
-            break;
-        }
+    auto promise = Session::WebDriverPromise::construct();
+    promise->add_child(source);
+    source->when_resolved([promise, continuation = move(continuation)](JsonValue&) mutable {
+              auto continuation_promise = continuation();
+              promise->add_child(continuation_promise);
+              continuation_promise->when_resolved([promise](JsonValue& value) {
+                                      promise->resolve(value);
+                                  })
+                  .when_rejected([promise](Web::WebDriver::Error& error) {
+                      promise->reject(Web::WebDriver::Error(error));
+                  });
+          })
+        .when_rejected([promise](Web::WebDriver::Error& error) {
+            promise->reject(Web::WebDriver::Error(error));
+        });
+    return promise;
+}
+
+NonnullRefPtr<Session::WebDriverPromise> Session::navigate_to(URL::URL url)
+{
+    auto navigate_promise = perform_browser_command([this, url = move(url)](u64 command_id) {
+        m_browser_connection->async_navigate_to(command_id, m_current_window_handle, url);
+    });
+    auto navigation_completion_promise = continue_with_promise(move(navigate_promise), [this_ref = NonnullRefPtr { *this }] {
+        return this_ref->wait_for_navigation_completion();
+    });
+
+    // https://w3c.github.io/webdriver/#dfn-navigate-to
+    // 8. Run these steps, but abort when timer's timeout fired flag is set:
+    //    3. Set the current browsing context with session and current top-level browsing context.
+    return continue_with_promise(move(navigation_completion_promise), [this_ref = NonnullRefPtr { *this }] {
+        return this_ref->reset_current_browsing_context();
+    });
+}
+
+NonnullRefPtr<Session::WebDriverPromise> Session::refresh()
+{
+    auto refresh_promise = perform_browser_command([this](u64 command_id) {
+        m_browser_connection->async_refresh(command_id, m_current_window_handle);
+    });
+    auto navigation_completion_promise = continue_with_promise(move(refresh_promise), [this_ref = NonnullRefPtr { *this }] {
+        return this_ref->wait_for_navigation_completion();
+    });
+
+    // https://w3c.github.io/webdriver/#dfn-refresh
+    // 5. Set the current browsing context with session and session's current top-level browsing context.
+    return continue_with_promise(move(navigation_completion_promise), [this_ref = NonnullRefPtr { *this }] {
+        return this_ref->reset_current_browsing_context();
+    });
+}
+
+NonnullRefPtr<Session::WebDriverPromise> Session::wait_for_navigation_completion()
+{
+    if (m_page_load_strategy == Web::WebDriver::PageLoadStrategy::None) {
+        auto promise = WebDriverPromise::construct();
+        promise->resolve(JsonValue {});
+        return promise;
     }
 
-    if (!previous_window_handle.has_value() || *previous_window_handle == window_handle)
-        return;
-
-    auto maybe_window = m_windows.take(*previous_window_handle);
-    if (!maybe_window.has_value())
-        return;
-
-    auto window = maybe_window.release_value();
-    window.handle = window_handle;
-    window.is_awaiting_replacement = false;
-
-    if (auto existing_window = m_windows.find(window_handle); existing_window != m_windows.end()) {
-        existing_window->value.web_content_connection = move(window.web_content_connection);
-        existing_window->value.is_awaiting_replacement = false;
-    } else {
-        m_windows.set(window_handle, move(window));
-    }
-
-    if (m_current_window_handle == *previous_window_handle)
-        m_current_window_handle = move(window_handle);
+    return perform_browser_command([this](u64 command_id) {
+        m_browser_connection->async_wait_for_navigation_completion(command_id, m_current_window_handle, page_load_timeout());
+    });
 }
 
-void Session::did_start_window_replacement(String const& window_handle, WebContentConnection const& connection)
+NonnullRefPtr<Session::WebDriverPromise> Session::traverse_history(i32 delta, HandleUserPrompts handle_user_prompts)
 {
-    auto window = m_windows.find(window_handle);
-    if (window == m_windows.end() || window->value.web_content_connection.ptr() != &connection)
-        return;
-
-    window->value.is_awaiting_replacement = true;
-    window->value.web_content_connection = nullptr;
+    return perform_browser_command([this, delta, handle_user_prompts](u64 command_id) {
+        m_browser_connection->async_traverse_history(command_id, m_current_window_handle, delta, handle_user_prompts == HandleUserPrompts::Yes);
+    });
 }
 
-void Session::mark_current_window_as_awaiting_replacement(WebContentConnection const& connection)
+NonnullRefPtr<Session::WebDriverPromise> Session::set_permission(JsonValue parameters)
 {
-    auto window = m_windows.find(m_current_window_handle);
-    if (window == m_windows.end() || window->value.web_content_connection.ptr() != &connection)
-        return;
-
-    window->value.is_awaiting_replacement = true;
-    window->value.web_content_connection = nullptr;
+    return perform_browser_command([this, parameters = move(parameters)](u64 command_id) mutable {
+        m_browser_connection->async_set_permission(command_id, m_current_window_handle, move(parameters));
+    });
 }
 
-void Session::did_close_window(String const& window_handle, WebContentConnection const& connection)
+NonnullRefPtr<Session::WebDriverPromise> Session::session_history()
 {
-    auto window = m_windows.find(window_handle);
-    if (window == m_windows.end() || window->value.web_content_connection.ptr() != &connection)
-        return;
+    return perform_browser_command([this](u64 command_id) {
+        m_browser_connection->async_get_session_history(command_id, m_current_window_handle);
+    });
+}
 
-    remove_window(window_handle);
+NonnullRefPtr<Session::WebDriverPromise> Session::load_url(URL::URL url)
+{
+    return perform_browser_command([this, url = move(url)](u64 command_id) {
+        m_browser_connection->async_load_url(command_id, m_current_window_handle, url);
+    });
+}
+
+NonnullRefPtr<Session::WebDriverPromise> Session::run_content_command(StringView name, JsonValue payload, Vector<String> arguments)
+{
+    return run_content_command(Web::WebDriver::SessionBrowsingContext::Current, name, move(payload), move(arguments));
+}
+
+NonnullRefPtr<Session::WebDriverPromise> Session::run_top_level_content_command(StringView name, JsonValue payload, Vector<String> arguments)
+{
+    return run_content_command(Web::WebDriver::SessionBrowsingContext::CurrentTopLevel, name, move(payload), move(arguments));
+}
+
+NonnullRefPtr<Session::WebDriverPromise> Session::run_content_command(Web::WebDriver::SessionBrowsingContext browsing_context, StringView name, JsonValue payload, Vector<String> arguments)
+{
+    return perform_browser_command([this, browsing_context, name = MUST(String::from_utf8(name)), payload = move(payload), arguments = move(arguments)](u64 command_id) mutable {
+        m_browser_connection->async_run_content_command(command_id, m_current_window_handle, browsing_context, move(name), move(payload), move(arguments));
+    });
+}
+
+NonnullRefPtr<Session::WebDriverPromise> Session::reset_current_browsing_context()
+{
+    return perform_browser_command([this](u64 command_id) {
+        m_browser_connection->async_set_current_browsing_context_to_top_level(command_id, m_current_window_handle);
+    });
+}
+
+NonnullRefPtr<Session::WebDriverPromise> Session::switch_to_parent_frame()
+{
+    return perform_browser_command([this](u64 command_id) {
+        m_browser_connection->async_switch_to_parent_frame(command_id, m_current_window_handle);
+    });
 }
 
 void Session::remove_window(StringView window_handle)
 {
-    m_windows.remove(window_handle);
+    if (!m_windows.remove(window_handle))
+        return;
+
+    if (m_bidi_session)
+        m_bidi_session->did_close_top_level_traversable(MUST(String::from_utf8(window_handle)));
 
     if (m_current_window_handle == window_handle)
         m_current_window_handle = "NoSuchWindowPleaseSelectANewOne"_string;
@@ -393,28 +680,21 @@ void Session::remove_window(StringView window_handle)
         close();
 }
 
-ErrorOr<void> Session::create_server(NonnullRefPtr<ServerPromise> promise)
+ErrorOr<void> Session::create_server()
 {
-#if defined(AK_OS_WINDOWS)
-    static_assert(IsSame<IPC::Transport, IPC::TransportSocketWindows>, "Need to handle other IPC transports here");
-#elif defined(AK_OS_MACOS)
-    static_assert(IsSame<IPC::Transport, IPC::TransportMachPort>, "Need to handle other IPC transports here");
-#else
-    static_assert(IsSame<IPC::Transport, IPC::TransportSocket>, "Need to handle other IPC transports here");
-#endif
-
-    dbgln("Listening for WebDriver connection on {}", m_web_content_endpoint);
+    dbgln("Listening for WebDriver connection on {}", m_browser_endpoint);
 
 #if defined(AK_OS_MACOS)
-    m_web_content_mach_port_server = make<IPC::MachBootstrapListener>(m_web_content_endpoint);
-    if (!m_web_content_mach_port_server->is_initialized())
+    m_browser_mach_port_server = make<IPC::MachBootstrapListener>(m_browser_endpoint);
+    if (!m_browser_mach_port_server->is_initialized())
         return Error::from_string_literal("Failed to initialize Mach port server for WebDriver");
 
-    m_web_content_mach_port_server->on_bootstrap_request = [this, promise](auto request) {
+    m_browser_mach_port_server->on_bootstrap_request = [this, weak_session = make_weak_ref()](auto request) {
         auto result = m_transport_bootstrap_server.handle_bootstrap_request(request.pid, move(request.reply_port));
         if (result.is_error()) {
-            m_event_loop.deferred_invoke([promise, error = result.release_error()]() mutable {
-                promise->resolve(move(error));
+            m_event_loop.deferred_invoke([weak_session, error = result.release_error()]() mutable {
+                if (auto session = weak_session.strong_ref())
+                    session->reject_start_promise(move(error));
             });
             return;
         }
@@ -423,103 +703,160 @@ ErrorOr<void> Session::create_server(NonnullRefPtr<ServerPromise> promise)
             [](IPC::TransportBootstrapMachServer::ChildTransportHandled) {
                 VERIFY_NOT_REACHED();
             },
-            [this, promise](IPC::TransportBootstrapMachServer::OnDemandTransport& transport) {
-                m_event_loop.deferred_invoke([this, promise, transport = move(transport.ports)]() mutable {
-                    if (auto result = accept_web_content_transport(make<IPC::Transport>(move(transport.receive_right), move(transport.send_right)), promise); result.is_error())
-                        promise->resolve(result.release_error());
+            [this, weak_session](IPC::TransportBootstrapMachServer::OnDemandTransport& transport) {
+                m_event_loop.deferred_invoke([weak_session, transport = move(transport.ports)]() mutable {
+                    auto session = weak_session.strong_ref();
+                    if (!session)
+                        return;
+                    auto browser_transport = IPC::Transport::create(move(transport.receive_right), move(transport.send_right));
+                    if (browser_transport.is_error()) {
+                        session->reject_start_promise(browser_transport.release_error());
+                        return;
+                    }
+                    if (auto result = session->accept_browser_transport(browser_transport.release_value()); result.is_error())
+                        session->reject_start_promise(result.release_error());
                 });
             });
     };
 
     return {};
 #else
-    (void)FileSystem::remove(m_web_content_endpoint, FileSystem::RecursionMode::Disallowed);
+    (void)FileSystem::remove(m_browser_endpoint, FileSystem::RecursionMode::Disallowed);
 
     auto server = Core::LocalServer::construct();
-    server->listen(m_web_content_endpoint);
+    server->listen(m_browser_endpoint);
 
-    server->on_accept = [this, promise](auto client_socket) {
+    server->on_accept = [weak_session = make_weak_ref()](auto client_socket) {
+        auto session = weak_session.strong_ref();
+        if (!session)
+            return;
         auto maybe_transport = IPC::Transport::from_socket(move(client_socket));
         if (maybe_transport.is_error()) {
-            promise->resolve(maybe_transport.release_error());
+            session->reject_start_promise(maybe_transport.release_error());
             return;
         }
-        if (auto result = accept_web_content_transport(maybe_transport.release_value(), promise); result.is_error())
-            promise->resolve(result.release_error());
+        if (auto result = session->accept_browser_transport(maybe_transport.release_value()); result.is_error())
+            session->reject_start_promise(result.release_error());
     };
 
-    server->on_accept_error = [promise](auto error) {
-        promise->resolve(move(error));
+    server->on_accept_error = [weak_session = make_weak_ref()](auto error) {
+        auto session = weak_session.strong_ref();
+        if (!session || session->m_browser_connection)
+            return;
+        session->reject_start_promise(move(error));
     };
 
-    m_web_content_server = server;
+    m_browser_server = server;
     return {};
 #endif
 }
 
-ErrorOr<void> Session::start(LaunchBrowserCallback const& launch_browser_callback)
+ErrorOr<NonnullRefPtr<Session::ServerPromise>> Session::start(LaunchBrowserCallback const& launch_browser_callback)
 {
     auto promise = ServerPromise::construct();
 
 #if defined(AK_OS_MACOS)
-    m_web_content_endpoint = ByteString::formatted("{}.{}", WebView::mach_server_name_for_process("WebDriver"sv, Core::System::getpid()), m_session_id);
+    m_browser_endpoint = ByteString::formatted("{}.{}", WebView::mach_server_name_for_process("WebDriver"sv, Core::System::getpid()), m_session_id);
 #else
-    m_web_content_endpoint = ByteString::formatted("{}/webdriver/session_{}_{}", TRY(Core::StandardPaths::runtime_directory()), Core::System::getpid(), m_session_id);
+    m_browser_endpoint = ByteString::formatted("{}/webdriver/session_{}_{}", TRY(Core::StandardPaths::runtime_directory()), Core::System::getpid(), m_session_id);
 #endif
-    TRY(create_server(promise));
+    TRY(create_server());
 
-    m_browser_process = TRY(launch_browser_callback(m_web_content_endpoint, m_options.headless));
-
-    // FIXME: Allow this to be more asynchronous. For now, this at least allows us to propagate
-    //        errors received while accepting the Browser and WebContent sockets.
-    TRY(TRY(promise->await()));
-
-    return {};
+    m_browser_process = TRY(launch_browser_callback(m_browser_endpoint, m_options.headless, m_proxy_autoconfig_url));
+    arm_browser_startup_timeout(promise);
+    return promise;
 }
 
+// 9.1 Get Timeouts, https://w3c.github.io/webdriver/#dfn-get-timeouts
+Web::WebDriver::Response Session::get_timeouts() const
+{
+    // 1. Let timeouts be the timeouts object for session’s timeouts configuration
+    // 2. Return success with data timeouts.
+    if (m_timeouts_configuration.has_value())
+        return JsonValue { *m_timeouts_configuration };
+    return JsonValue { Web::WebDriver::timeouts_object({}) };
+}
+
+// 9.2 Set Timeouts, https://w3c.github.io/webdriver/#dfn-set-timeouts
 Web::WebDriver::Response Session::set_timeouts(JsonValue payload)
 {
-    m_timeouts_configuration = TRY(web_content_connection().set_timeouts(move(payload)));
+    // FIXME: Spec issue: As written, the spec replaces the timeouts configuration with the newly provided values. But
+    //        all other implementations update the existing configuration with any new values instead. WPT relies on
+    //        this behavior, and sends us one timeout value at time.
+    //        https://github.com/w3c/webdriver/issues/1596
+
+    // 1. Let timeouts be the result of trying to JSON deserialize as a timeouts configuration the request’s parameters.
+    // 2. Make the session timeouts the new timeouts.
+    TRY(Web::WebDriver::json_deserialize_as_a_timeouts_configuration_into(payload, m_timeouts));
+    m_timeouts_configuration = Web::WebDriver::timeouts_object(m_timeouts);
+
+    if (m_browser_connection)
+        m_browser_connection->async_set_timeouts_configuration(*m_timeouts_configuration);
+
+    // 3. Return success with data null.
     return JsonValue {};
 }
 
-// 11.2 Close Window, https://w3c.github.io/webdriver/#dfn-close-window
-Web::WebDriver::Response Session::close_window()
+Optional<u64> Session::page_load_timeout() const
 {
+    Optional<u64> page_load_timeout = Web::WebDriver::TimeoutsConfiguration {}.page_load_timeout;
+    if (m_timeouts_configuration.has_value() && m_timeouts_configuration->is_object()) {
+        if (auto value = m_timeouts_configuration->as_object().get("pageLoad"sv); value.has_value()) {
+            if (value->is_null())
+                page_load_timeout = {};
+            else
+                page_load_timeout = value->get_integer<u64>().value_or(*page_load_timeout);
+        }
+    }
+    return page_load_timeout;
+}
+
+// 11.2 Close Window, https://w3c.github.io/webdriver/#dfn-close-window
+NonnullRefPtr<Session::WebDriverPromise> Session::close_window()
+{
+    auto promise = WebDriverPromise::construct();
+
     // 3. Close the current top-level browsing context.
-    TRY(perform_async_action([&](auto& connection) {
-        return connection.close_window();
-    }));
+    auto close_window_promise = run_top_level_content_command("close_window"sv);
+    promise->add_child(close_window_promise);
+    close_window_promise->when_resolved([this_ref = NonnullRefPtr { *this }, promise](JsonValue&) {
+                            // 4. If there are no more open top-level browsing contexts, then close the session.
+                            auto closed_window_handle = this_ref->m_current_window_handle;
+                            this_ref->remove_window(closed_window_handle);
 
-    // 4. If there are no more open top-level browsing contexts, then close the session.
-    auto closed_window_handle = m_current_window_handle;
-    remove_window(closed_window_handle);
-
-    // 5. Return the result of running the remote end steps for the Get Window Handles command.
-    return get_window_handles();
+                            // 5. Return the result of running the remote end steps for the Get Window Handles command.
+                            auto result = this_ref->get_window_handles();
+                            if (result.is_error())
+                                promise->reject(result.release_error());
+                            else
+                                promise->resolve(result.release_value());
+                        })
+        .when_rejected([promise](Web::WebDriver::Error& error) {
+            promise->reject(Web::WebDriver::Error(error));
+        });
+    return promise;
 }
 
 // 11.3 Switch to Window, https://w3c.github.io/webdriver/#dfn-switch-to-window
-Web::WebDriver::Response Session::switch_to_window(StringView handle)
+NonnullRefPtr<Session::WebDriverPromise> Session::switch_to_window(StringView handle)
 {
+    auto promise = WebDriverPromise::construct();
+
     // 4. If handle is equal to the associated window handle for some top-level browsing context, let context be the that
     //    browsing context, and set the current top-level browsing context with session and context.
     //    Otherwise, return error with error code no such window.
     if (auto it = m_windows.find(handle); it != m_windows.end()) {
-        if (!it->value.web_content_connection)
-            return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownError, "Window is waiting for a replacement WebContent process"sv);
-
         m_current_window_handle = it->key;
     } else {
-        return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchWindow, "Window not found"sv);
+        promise->reject(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchWindow, "Window not found"sv));
+        return promise;
     }
 
     // 5. Update any implementation-specific state that would result from the user selecting the current
     //    browsing context for interaction, without altering OS-level focus.
-    TRY(web_content_connection().switch_to_window(m_current_window_handle));
-
-    // 6. Return success with data null.
-    return JsonValue {};
+    return perform_browser_command([this](u64 command_id) {
+        m_browser_connection->async_switch_to_window(command_id, m_current_window_handle);
+    });
 }
 
 // 11.4 Get Window Handles, https://w3c.github.io/webdriver/#dfn-get-window-handles
@@ -537,62 +874,87 @@ Web::WebDriver::Response Session::get_window_handles() const
     return JsonValue { move(handles) };
 }
 
-ErrorOr<void, Web::WebDriver::Error> Session::ensure_current_window_handle_is_valid() const
+void Session::dispatch_window_handle_became_available_callbacks(String const& window_handle)
 {
-    auto current_window = m_windows.get(m_current_window_handle);
-    if (!current_window.has_value())
-        return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchWindow, "Window not found"sv);
+    // Registrations are one-shot: take() erases them before invoking their callbacks.
+    auto callbacks = m_window_handle_became_available_callbacks.take(window_handle);
+    if (!callbacks.has_value())
+        return;
 
-    if (!current_window->web_content_connection)
-        return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownError, "Window is waiting for a replacement WebContent process"sv);
-
-    return {};
+    for (auto& callback : callbacks.value())
+        callback.callback();
 }
 
-ErrorOr<bool, Web::WebDriver::Error> Session::wait_for_current_window_to_have_web_content_connection()
+Session::WindowHandleBecameAvailableCallbackID Session::add_window_handle_became_available_callback(String const& handle, Function<void()> callback, Function<void()> on_session_close)
 {
-    m_event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+    auto id = m_next_window_handle_became_available_callback_id++;
+    m_window_handle_became_available_callbacks.ensure(handle).append({ id, move(callback), move(on_session_close) });
+    return id;
+}
 
-    auto current_window = m_windows.get(m_current_window_handle);
-    if (!current_window.has_value())
-        return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchWindow, "Window not found"sv);
+void Session::remove_window_handle_became_available_callback(String const& handle, WindowHandleBecameAvailableCallbackID id)
+{
+    auto callbacks = m_window_handle_became_available_callbacks.find(handle);
+    if (callbacks == m_window_handle_became_available_callbacks.end())
+        return;
 
-    if (current_window->web_content_connection)
-        return false;
-
-    Optional<u64> page_load_timeout = Web::WebDriver::TimeoutsConfiguration {}.page_load_timeout;
-    if (m_timeouts_configuration.has_value() && m_timeouts_configuration->is_object()) {
-        if (auto value = m_timeouts_configuration->as_object().get("pageLoad"sv); value.has_value()) {
-            if (value->is_null())
-                page_load_timeout = {};
-            else
-                page_load_timeout = value->get_integer<u64>().value_or(*page_load_timeout);
-        }
-    }
-
-    bool timed_out = false;
-    RefPtr<Core::Timer> timer;
-    if (page_load_timeout.has_value()) {
-        auto timer_interval = *page_load_timeout > NumericLimits<int>::max() ? NumericLimits<int>::max() : static_cast<int>(*page_load_timeout);
-        timer = Core::Timer::create_single_shot(timer_interval, [&timed_out] {
-            timed_out = true;
-        });
-        timer->start();
-    }
-
-    Core::EventLoop::current().spin_until([this, &timed_out] {
-        auto current_window = m_windows.get(m_current_window_handle);
-        return !current_window.has_value() || current_window->web_content_connection || timed_out;
+    callbacks->value.remove_all_matching([id](auto const& callback) {
+        return callback.id == id;
     });
 
-    if (timer)
-        timer->stop();
+    if (callbacks->value.is_empty())
+        m_window_handle_became_available_callbacks.remove(callbacks);
+}
 
-    if (timed_out)
-        return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::Timeout, "Timed out waiting for replacement WebContent process"sv);
+bool Session::is_active() const
+{
+    return s_sessions.contains(m_session_id);
+}
 
-    TRY(ensure_current_window_handle_is_valid());
-    return true;
+Vector<String> Session::top_level_traversable_ids() const
+{
+    // https://w3c.github.io/webdriver-bidi/#type-browsingContext-Browsingcontext
+    // For navigables with an associated WebDriver window handle the navigable id must be the same as the window handle.
+    Vector<String> ids;
+    ids.ensure_capacity(m_windows.size());
+    for (auto const& window_handle : m_windows.keys())
+        ids.unchecked_append(window_handle);
+    return ids;
+}
+
+NonnullRefPtr<Session::WebDriverPromise> Session::perform_bidi_browser_command(StringView method, JsonValue params)
+{
+    return perform_browser_command([this, method = MUST(String::from_utf8(method)), params = move(params)](u64 command_id) mutable {
+        m_browser_connection->async_bidi_command(command_id, move(method), move(params));
+    });
+}
+
+NonnullRefPtr<Session::WebDriverPromise> Session::get_bidi_top_level_traversables(Vector<String> navigable_ids)
+{
+    return perform_browser_command([this, navigable_ids = move(navigable_ids)](u64 command_id) mutable {
+        m_browser_connection->async_bidi_get_top_level_traversables(command_id, move(navigable_ids));
+    });
+}
+
+NonnullRefPtr<Session::WebDriverPromise> Session::run_bidi_subscribe_steps(String const& event_name, Vector<String> top_level_traversable_ids)
+{
+    return perform_browser_command([this, event_name, top_level_traversable_ids = move(top_level_traversable_ids)](u64 command_id) mutable {
+        m_browser_connection->async_bidi_run_subscribe_steps(command_id, event_name, move(top_level_traversable_ids));
+    });
+}
+
+void Session::set_bidi_enabled_events(Vector<String> event_names, HashMap<String, Optional<Vector<String>>> event_contexts)
+{
+    if (m_browser_connection)
+        m_browser_connection->async_set_bidi_enabled_events(move(event_names), move(event_contexts));
+}
+
+ErrorOr<void, Web::WebDriver::Error> Session::ensure_current_window_handle_is_valid() const
+{
+    if (!m_windows.contains(m_current_window_handle))
+        return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchWindow, "Window not found"sv);
+
+    return {};
 }
 
 }

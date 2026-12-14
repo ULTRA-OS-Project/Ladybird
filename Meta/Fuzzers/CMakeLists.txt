@@ -29,6 +29,11 @@ endfunction()
 
 include(fuzzers.cmake)
 
+import_rust_crate(MANIFEST_PATH WasmParser/Cargo.toml CRATE_NAME fuzz_wasm_parser FEATURES allocator)
+if ((LINUX OR BSD) AND NOT BUILD_SHARED_LIBS)
+    target_link_options(fuzz_wasm_parser INTERFACE LINKER:--allow-multiple-definition)
+endif()
+
 foreach(target IN LISTS FUZZER_TARGETS)
   add_simple_fuzzer("Fuzz${target}" "${FUZZER_DEPENDENCIES_${target}}")
 endforeach()
@@ -42,7 +47,7 @@ target_compile_options(FuzzilliJs
     PRIVATE $<$<CXX_COMPILER_ID:Clang>:-g -O1 -fsanitize-coverage=trace-pc-guard>
     )
 target_link_libraries(FuzzilliJs
-    PUBLIC AK LibCore LibJS LibGC
+    PUBLIC AK LibCore LibJSStandalone LibGC
     PRIVATE $<$<CXX_COMPILER_ID:Clang>:-fsanitize-coverage=trace-pc-guard>
     )
 endif()

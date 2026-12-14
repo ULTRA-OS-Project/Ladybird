@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <LibGC/CellAllocator.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 
 namespace Web::HTML {
@@ -23,7 +24,6 @@ protected:
     AnimatedDecodedImageData(GC::Ref<DOM::DocumentObserver>);
 
     virtual void start_animation() = 0;
-    virtual void reset_animation() = 0;
     virtual void stop_animation() = 0;
 
     virtual void on_client_registered() override;

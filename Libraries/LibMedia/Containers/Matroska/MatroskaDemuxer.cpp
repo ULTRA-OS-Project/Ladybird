@@ -5,22 +5,36 @@
  */
 
 #include <AK/Assertions.h>
-#include <AK/Debug.h>
 #include <AK/Utf16String.h>
-#include <LibMedia/CodedFrame.h>
 #include <LibMedia/Containers/Matroska/Utilities.h>
-#include <LibMedia/DecoderError.h>
 #include <LibMedia/MediaStream.h>
 #include <LibMedia/SeekMode.h>
+#include <LibMediaCodecs/CodedFrame.h>
+#include <LibMediaCodecs/DecoderError.h>
 
 #include "MatroskaDemuxer.h"
 
 namespace Media::Matroska {
 
-DecoderErrorOr<NonnullRefPtr<MatroskaDemuxer>> MatroskaDemuxer::from_stream(NonnullRefPtr<MediaStream> const& stream)
+bool MatroskaDemuxer::supports_container_mime_type(ContainerMimeType mime_type)
 {
-    auto cursor = stream->create_cursor();
-    auto demuxer = make_ref_counted<MatroskaDemuxer>(stream, TRY(Reader::from_stream(cursor)));
+    if (mime_type.media_type == ContainerMediaType::Application)
+        return false;
+    return mime_type.container_id == ContainerID::Matroska || mime_type.container_id == ContainerID::WebM;
+}
+
+bool MatroskaDemuxer::supports_codec_in_container(ContainerID container_id, CodecID codec_id)
+{
+    return Matroska::supports_codec_in_container(container_id, codec_id);
+}
+
+DecoderErrorOr<NonnullRefPtr<Demuxer>> MatroskaDemuxer::from_stream(NonnullRefPtr<MediaStream> const& stream)
+{
+    if (!Reader::is_matroska_or_webm(stream->create_cursor()))
+        return DecoderError::with_description(DecoderErrorCategory::UnrecognizedFormat, "Stream is not Matroska or WebM"sv);
+
+    auto demuxer = make_ref_counted<MatroskaDemuxer>(stream, TRY(Reader::from_stream(stream->create_cursor())));
+    demuxer->m_earliest_possible_position = demuxer->m_reader.earliest_possible_position(stream->create_cursor());
     demuxer->start_buffered_scan_thread(TRY(Reader::from_stream(stream->create_cursor())));
     return demuxer;
 }
@@ -29,6 +43,11 @@ MatroskaDemuxer::MatroskaDemuxer(NonnullRefPtr<MediaStream> const& stream, Reade
     : m_stream(stream)
     , m_reader(move(reader))
 {
+}
+
+String MatroskaDemuxer::name() const
+{
+    return m_reader.is_webm() ? "WebM Demuxer"_string : "Matroska Demuxer"_string;
 }
 
 MatroskaDemuxer::~MatroskaDemuxer()
@@ -42,20 +61,16 @@ void MatroskaDemuxer::start_buffered_scan_thread(Reader&& scan_reader)
     auto scan_cursor = m_stream->create_cursor();
     scan_cursor->set_is_blocking(false);
 
-    Vector<Track> tracks;
-    tracks.extend(MUST(get_tracks_for_type(TrackType::Video)));
-    tracks.extend(MUST(get_tracks_for_type(TrackType::Audio)));
-
     DemuxerScanState initial_state;
     initial_state.duration = m_reader.duration().value_or(AK::Duration::zero());
     m_buffered_scan_thread = DemuxerScanThread<BufferedScanPayload>::start(m_stream, move(initial_state),
-        BufferedScanPayload { move(scan_reader), move(scan_cursor), move(tracks) },
-        [](MediaStream& stream, BufferedScanPayload& payload) {
-            auto byte_ranges = stream.available_byte_ranges();
-            HashMap<u64, BufferedRangesScan> scans_by_track_number;
+        BufferedScanPayload { move(scan_reader), move(scan_cursor) },
+        [](MediaStream::Availability const& availability, BufferedScanPayload& payload) {
+            auto const& byte_ranges = availability.byte_ranges;
+            Vector<BufferedRangesScan> scans;
             if (!byte_ranges.is_empty())
-                scans_by_track_number = payload.reader.buffered_time_ranges_by_track_number(payload.scan_cursor, byte_ranges);
-            return DemuxerScanState::create_from_track_scans(payload.tracks, move(scans_by_track_number), payload.reader.duration().value_or(AK::Duration::zero()), stream.closing_bytes_are_available());
+                scans = payload.reader.buffered_time_ranges_by_track(payload.scan_cursor, byte_ranges);
+            return DemuxerScanState::create_from_track_scans(move(scans), payload.reader.duration().value_or(AK::Duration::zero()), availability.closing_bytes_are_available());
         });
 }
 
@@ -77,7 +92,7 @@ static TrackEntry::TrackType matroska_track_type_from_track_type(TrackType type)
 DecoderErrorOr<void> MatroskaDemuxer::create_context_for_track(Track const& track)
 {
     auto iterator = TRY(m_reader.create_sample_iterator(m_stream->create_cursor(), track.identifier()));
-    Sync::MutexLocker locker(m_track_statuses_mutex);
+    MutexLocker locker(m_track_statuses_mutex);
     VERIFY(m_track_statuses.set(track, TrackStatus(move(iterator))) == HashSetResult::InsertedNewEntry);
     return {};
 }
@@ -110,21 +125,10 @@ DecoderErrorOr<Optional<Track>> MatroskaDemuxer::get_preferred_track_for_type(Tr
 
 MatroskaDemuxer::TrackStatus& MatroskaDemuxer::get_track_status(Track const& track)
 {
-    Sync::MutexLocker locker(m_track_statuses_mutex);
+    MutexLocker locker(m_track_statuses_mutex);
     auto track_status = m_track_statuses.get(track);
     VERIFY(track_status.has_value());
     return track_status.release_value();
-}
-
-DecoderErrorOr<CodecID> MatroskaDemuxer::get_codec_id_for_track(Track const& track)
-{
-    auto codec_id = TRY(m_reader.track_for_track_number(track.identifier()))->codec_id();
-    return codec_id_from_matroska_id_string(codec_id);
-}
-
-DecoderErrorOr<ReadonlyBytes> MatroskaDemuxer::get_codec_initialization_data_for_track(Track const& track)
-{
-    return TRY(m_reader.track_for_track_number(track.identifier()))->codec_private_data();
 }
 
 AK::Duration MatroskaDemuxer::select_fast_seek_target_for_track(Track const& track, AK::Duration target, SeekMode mode)
@@ -149,15 +153,16 @@ AK::Duration MatroskaDemuxer::select_fast_seek_target_for_track(Track const& tra
 DecoderErrorOr<DemuxerSeekResult> MatroskaDemuxer::seek_to_most_recent_keyframe(Track const& track, AK::Duration timestamp, DemuxerSeekOptions options)
 {
     auto& track_status = get_track_status(track);
+
+    if (has_flag(options, DemuxerSeekOptions::NeedCodecConfiguration))
+        track_status.needs_codec_configuration = true;
+
     auto seeked_iterator = TRY(m_reader.seek_to_random_access_point(track_status.iterator, timestamp));
 
-    auto last_sample = track_status.iterator.last_timestamp();
-    if (has_flag(options, DemuxerSeekOptions::Force))
-        last_sample = {};
-    if (last_sample.has_value() && seeked_iterator.last_timestamp().has_value()) {
-        bool skip_seek = seeked_iterator.last_timestamp().value() <= last_sample.value() && last_sample.value() <= timestamp;
-        dbgln_if(MATROSKA_DEBUG, "The last available sample at {}ms is {}closer to target timestamp {}ms than the keyframe at {}ms, {}", last_sample->to_milliseconds(), skip_seek ? ""sv : "not "sv, timestamp.to_milliseconds(), seeked_iterator.last_timestamp()->to_milliseconds(), skip_seek ? "skipping seek"sv : "seeking"sv);
-        if (skip_seek)
+    if (!has_flag(options, DemuxerSeekOptions::Force) && track_status.last_keyframe_timestamp.has_value()) {
+        auto keyframe_iterator = seeked_iterator;
+        auto keyframe = keyframe_iterator.next_block();
+        if (!keyframe.is_error() && keyframe.value().timestamp() == track_status.last_keyframe_timestamp)
             return DemuxerSeekResult::KeptCurrentPosition;
     }
 
@@ -165,19 +170,21 @@ DecoderErrorOr<DemuxerSeekResult> MatroskaDemuxer::seek_to_most_recent_keyframe(
     track_status.block = {};
     track_status.frames = {};
     track_status.frame_index = 0;
+    track_status.last_keyframe_timestamp.clear();
     return DemuxerSeekResult::MovedPosition;
 }
 
 DecoderErrorOr<CodedFrame> MatroskaDemuxer::get_next_sample_for_track(Track const& track)
 {
-    // FIXME: This makes a copy of the sample, which shouldn't be necessary.
-    //        Matroska should make a RefPtr<ByteBuffer>, probably.
     auto& status = get_track_status(track);
 
     if (!status.block.has_value() || (!status.frames.is_empty() && status.frame_index >= status.frames.size())) {
         status.block = TRY(status.iterator.next_block());
         status.frames.clear();
         status.frame_index = 0;
+        // Treat the first frame as a random access point, since the file must begin with one to decode.
+        if (status.block->only_keyframes() || !status.last_keyframe_timestamp.has_value())
+            status.last_keyframe_timestamp = status.block->timestamp();
     }
     if (status.frames.is_empty()) {
         status.frames = TRY(status.iterator.get_frames(status.block.value()));
@@ -186,19 +193,33 @@ DecoderErrorOr<CodedFrame> MatroskaDemuxer::get_next_sample_for_track(Track cons
 
     VERIFY(status.block.has_value());
 
+    auto track_entry = TRY(m_reader.track_for_track_number(track.identifier()));
+    auto codec_id = codec_id_from_matroska_track_entry(track_entry);
+
+    // A block has the alpha of one picture. It is read before anything of the frame is taken, so that a read that is
+    // aborted leaves the frame to be handed out when it is asked for again.
+    auto alpha_is_coded_beside_pictures = track_has_alpha_in_block_additions(*track_entry);
+    Optional<FixedArray<u8>> alpha_data;
+    if (status.frame_index == 0 && alpha_is_coded_beside_pictures)
+        alpha_data = TRY(status.iterator.get_alpha_data(status.block.value()));
+
+    Optional<FixedArray<u8>> codec_configuration;
+    if (status.needs_codec_configuration) {
+        status.needs_codec_configuration = false;
+        codec_configuration = DECODER_TRY_ALLOC(FixedArray<u8>::create(track_entry->codec_private_data()));
+    }
+
     auto timestamp = status.block->timestamp().value();
     auto duration = status.block->duration().value_or(AK::Duration::zero());
     auto flags = status.block->only_keyframes() ? FrameFlags::Keyframe : FrameFlags::None;
-    auto aux_data = [&] -> CodedFrame::AuxiliaryData {
-        if (track.type() == TrackType::Video) {
-            return CodedVideoFrameData();
-        }
-        if (track.type() == TrackType::Audio) {
-            return CodedAudioFrameData();
-        }
-        VERIFY_NOT_REACHED();
-    }();
-    return CodedFrame(timestamp, duration, flags, move(status.frames[status.frame_index++]), aux_data);
+    if (alpha_is_coded_beside_pictures)
+        flags |= FrameFlags::AlphaIsCodedBesidePictures;
+
+    CodedFrame frame { codec_id, timestamp, timestamp, duration, flags, move(status.frames[status.frame_index++]), move(codec_configuration) };
+    frame.set_maximum_scene_luminance(status.block->maximum_scene_luminance());
+    if (alpha_data.has_value())
+        frame.set_alpha_data(alpha_data.release_value());
+    return frame;
 }
 
 DecoderErrorOr<AK::Duration> MatroskaDemuxer::total_duration()
@@ -212,9 +233,12 @@ DemuxerScanState const& MatroskaDemuxer::scan_state() const
     return m_buffered_scan_thread->main_thread_state();
 }
 
-void MatroskaDemuxer::set_scan_state_change_handler(Function<void()> handler)
+void MatroskaDemuxer::set_scan_state_change_handler(ScanStateChangeHandler handler)
 {
-    m_buffered_scan_thread->set_change_handler(move(handler));
+    m_buffered_scan_thread->set_change_handler([handler = move(handler)] {
+        if (handler)
+            handler(TimeRanges {});
+    });
 }
 
 DecoderErrorOr<AK::Duration> MatroskaDemuxer::duration_of_track(Track const&)

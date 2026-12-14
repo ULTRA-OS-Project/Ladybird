@@ -64,6 +64,350 @@ describe("correct behavior", () => {
         expect(JSON.stringify(o)).toBe('{"foo":"bar"}');
     });
 
+    test("observes property mutations during serialization", () => {
+        let value = {
+            first: {
+                toJSON() {
+                    value.second = 3;
+                    return 1;
+                },
+            },
+            second: 2,
+        };
+        expect(JSON.stringify(value)).toBe('{"first":1,"second":3}');
+
+        value = {
+            first: {
+                toJSON() {
+                    delete value.second;
+                    return 1;
+                },
+            },
+            second: 2,
+        };
+        expect(JSON.stringify(value)).toBe('{"first":1}');
+
+        value = {
+            first: {
+                toJSON() {
+                    value.third = 3;
+                    return 1;
+                },
+            },
+            second: 2,
+        };
+        expect(JSON.stringify(value)).toBe('{"first":1,"second":2}');
+
+        value = {
+            first: {
+                toJSON() {
+                    delete value.second;
+                    value.second = 3;
+                    return 1;
+                },
+            },
+            second: 2,
+            third: 4,
+        };
+        expect(JSON.stringify(value)).toBe('{"first":1,"second":3,"third":4}');
+
+        value = {
+            first: {
+                toJSON() {
+                    Object.defineProperty(value, "second", {
+                        enumerable: true,
+                        get() {
+                            return 3;
+                        },
+                    });
+                    return 1;
+                },
+            },
+            second: 2,
+        };
+        expect(JSON.stringify(value)).toBe('{"first":1,"second":3}');
+    });
+
+    test("observes packed array mutations during serialization", () => {
+        let array = [
+            {
+                toJSON() {
+                    array[1] = 3;
+                    return 1;
+                },
+            },
+            2,
+        ];
+        expect(JSON.stringify(array)).toBe("[1,3]");
+
+        array = [
+            {
+                toJSON() {
+                    array.length = 1;
+                    return 1;
+                },
+            },
+            2,
+        ];
+        expect(JSON.stringify(array)).toBe("[1,null]");
+
+        array = [
+            {
+                toJSON() {
+                    delete array[1];
+                    Array.prototype[1] = 4;
+                    return 1;
+                },
+            },
+            2,
+        ];
+        try {
+            expect(JSON.stringify(array)).toBe("[1,4]");
+        } finally {
+            delete Array.prototype[1];
+        }
+
+        array = [
+            {
+                toJSON() {
+                    Object.defineProperty(array, "1", {
+                        get() {
+                            return 4;
+                        },
+                    });
+                    return 1;
+                },
+            },
+            2,
+        ];
+        expect(JSON.stringify(array)).toBe("[1,4]");
+
+        array = [
+            {
+                toJSON() {
+                    array.push(3);
+                    return 1;
+                },
+            },
+            2,
+        ];
+        expect(JSON.stringify(array)).toBe("[1,2]");
+    });
+
+    test("invalidates cached toJSON absence when a prototype changes", () => {
+        const first = {};
+        const second = {};
+        Object.defineProperty(first, "value", {
+            enumerable: true,
+            get() {
+                Object.prototype.toJSON = function () {
+                    return this === second ? "second" : this;
+                };
+                return 1;
+            },
+        });
+        Object.defineProperty(second, "value", {
+            enumerable: true,
+            get() {
+                return 2;
+            },
+        });
+
+        try {
+            expect(JSON.stringify([first, second])).toBe('[{"value":1},"second"]');
+        } finally {
+            delete Object.prototype.toJSON;
+        }
+    });
+
+    test("observes cached toJSON changes", () => {
+        let second = {
+            toJSON() {
+                return "old";
+            },
+        };
+        let first = {
+            toJSON() {
+                second.toJSON = () => "new";
+                return 1;
+            },
+        };
+        expect(JSON.stringify([first, second])).toBe('[1,"new"]');
+
+        second = {
+            toJSON() {
+                return "old";
+            },
+        };
+        first = {
+            toJSON() {
+                delete second.toJSON;
+                return 1;
+            },
+        };
+        expect(JSON.stringify([first, second])).toBe("[1,{}]");
+    });
+
+    test("stringifies exotic objects with synthesized own keys", () => {
+        const keys = Array.from({ length: 16 }, (_, index) => `property${index}`);
+        const object = new Proxy(
+            {},
+            {
+                ownKeys() {
+                    return keys;
+                },
+                getOwnPropertyDescriptor() {
+                    return { enumerable: true, configurable: true };
+                },
+                get(_, property) {
+                    return property;
+                },
+            }
+        );
+
+        expect(JSON.parse(JSON.stringify(object))).toEqual(Object.fromEntries(keys.map(key => [key, key])));
+    });
+
+    test("keeps cached shape data stable during recursive serialization", () => {
+        let nested = null;
+        for (let i = 0; i < 80; ++i) nested = { [`property${i}`]: nested };
+        const value = { nested, after: 42 };
+
+        expect(JSON.parse(JSON.stringify(value))).toEqual(value);
+    });
+
+    test("keeps fast-path state alive across garbage collection", () => {
+        const object = {
+            first: {
+                toJSON() {
+                    gc();
+                    object.second = 3;
+                    return 1;
+                },
+            },
+            second: 2,
+        };
+        expect(JSON.stringify(object)).toBe('{"first":1,"second":3}');
+
+        const array = [
+            {
+                toJSON() {
+                    gc();
+                    array[1] = 3;
+                    return 1;
+                },
+            },
+            2,
+        ];
+        expect(JSON.stringify(array)).toBe("[1,3]");
+
+        const cyclic = {};
+        let nested = cyclic;
+        for (let i = 0; i < 64; ++i) nested = nested.child = {};
+        nested.child = {
+            toJSON() {
+                gc();
+                return cyclic;
+            },
+        };
+        expect(() => JSON.stringify(cyclic)).toThrowWithMessage(TypeError, "Cannot stringify circular object");
+    });
+
+    test("detects cycles in deeply nested objects", () => {
+        const value = {};
+        let nested = value;
+        for (let i = 0; i < 64; ++i) nested = nested.child = {};
+        nested.child = value;
+
+        expect(() => JSON.stringify(value)).toThrowWithMessage(TypeError, "Cannot stringify circular object");
+    });
+
+    test("observes toJSON added to a prototype between serializations", () => {
+        class Point {
+            constructor(x) {
+                this.x = x;
+            }
+        }
+        expect(JSON.stringify([new Point(1), new Point(2)])).toBe('[{"x":1},{"x":2}]');
+        Point.prototype.toJSON = function () {
+            return "point " + this.x;
+        };
+        expect(JSON.stringify([new Point(1), new Point(2)])).toBe('["point 1","point 2"]');
+        delete Point.prototype.toJSON;
+        expect(JSON.stringify(new Point(3))).toBe('{"x":3}');
+
+        Object.prototype.toJSON = () => "object";
+        try {
+            expect(JSON.stringify({ x: 1 })).toBe('"object"');
+        } finally {
+            delete Object.prototype.toJSON;
+        }
+        expect(JSON.stringify({ x: 1 })).toBe('{"x":1}');
+
+        const withoutPrototype = Object.create(null);
+        withoutPrototype.x = 1;
+        expect(JSON.stringify([withoutPrototype, withoutPrototype])).toBe('[{"x":1},{"x":1}]');
+    });
+
+    test("serializations nested in toJSON", () => {
+        const inner = { value: 1 };
+        const outer = {
+            inner,
+            nested: {
+                toJSON() {
+                    return JSON.stringify({ inner, outerAgain: JSON.stringify(inner) });
+                },
+            },
+        };
+        expect(JSON.stringify(outer)).toBe(
+            '{"inner":{"value":1},"nested":"{\\"inner\\":{\\"value\\":1},\\"outerAgain\\":\\"{\\\\\\"value\\\\\\":1}\\"}"}'
+        );
+
+        // The object that is being serialized by the outer call is not part of a cycle in the inner one.
+        let depth = 0;
+        const reentered = {
+            a: {
+                toJSON() {
+                    if (depth++ > 0) return "inner";
+                    return JSON.stringify(reentered);
+                },
+            },
+        };
+        expect(JSON.stringify(reentered)).toBe('{"a":"{\\"a\\":\\"inner\\"}"}');
+    });
+
+    test("serializes again after a serialization throws", () => {
+        const cyclic = { a: { b: {} } };
+        cyclic.a.b.c = cyclic;
+        expect(() => JSON.stringify(cyclic)).toThrowWithMessage(TypeError, "Cannot stringify circular object");
+        delete cyclic.a.b.c;
+        expect(JSON.stringify(cyclic)).toBe('{"a":{"b":{}}}');
+
+        const throwing = {
+            a: {
+                get b() {
+                    throw new Error("from a getter");
+                },
+            },
+        };
+        expect(() => JSON.stringify(throwing)).toThrowWithMessage(Error, "from a getter");
+        const shared = { x: 1 };
+        expect(JSON.stringify([throwing.a.c, shared, shared])).toBe('[null,{"x":1},{"x":1}]');
+    });
+
+    test("a replacer function sees the wrapper of the value", () => {
+        const holders = [];
+        const result = JSON.stringify({ a: 1 }, function (key, value) {
+            holders.push([key, this]);
+            return value;
+        });
+        expect(result).toBe('{"a":1}');
+        expect(holders[0][0]).toBe("");
+        expect(Object.getPrototypeOf(holders[0][1])).toBe(Object.prototype);
+        expect(Object.keys(holders[0][1])).toEqual([""]);
+        expect(holders[1][0]).toBe("a");
+    });
+
     test("escape surrogate codepoints in strings", () => {
         expect(JSON.stringify("\ud83d\ude04")).toBe('"😄"');
         expect(JSON.stringify("\ud83d")).toBe('"\\ud83d"');
@@ -91,6 +435,22 @@ describe("correct behavior", () => {
         expect(JSON.stringify("\t")).toBe('"\\t"');
         expect(JSON.stringify("\0")).toBe('"\\u0000"');
         expect(JSON.stringify("\x1f")).toBe('"\\u001f"');
+    });
+
+    test("string escape sequences anywhere in long strings", () => {
+        const text = "abcdefghijklmnopqrstuvwxyz";
+        for (let position = 0; position < text.length; ++position) {
+            for (const [special, escaped] of [
+                ['"', '\\"'],
+                ["\\", "\\\\"],
+                ["\n", "\\n"],
+                ["\x1f", "\\u001f"],
+            ]) {
+                const string = text.slice(0, position) + special + text.slice(position) + "\\";
+                const expected = `"${text.slice(0, position)}${escaped}${text.slice(position)}\\\\"`;
+                expect(JSON.stringify(string)).toBe(expected);
+            }
+        }
     });
 
     test("undefined and functions in arrays become null", () => {

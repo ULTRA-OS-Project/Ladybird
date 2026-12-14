@@ -1,0 +1,5289 @@
+[
+    {
+        "name": "glActiveTexture",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "texture"
+            }
+        ]
+    },
+    {
+        "name": "glAttachShader",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLuint",
+                "name": "shader",
+                "object": true
+            }
+        ]
+    },
+    {
+        "name": "glBeginQuery",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLuint",
+                "name": "id",
+                "object": true
+            }
+        ]
+    },
+    {
+        "name": "glBeginTransformFeedback",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "primitiveMode"
+            }
+        ]
+    },
+    {
+        "name": "glBindAttribLocation",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLchar const*",
+                "name": "name",
+                "string": true
+            }
+        ]
+    },
+    {
+        "name": "glBindBuffer",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLuint",
+                "name": "buffer",
+                "object": true
+            }
+        ]
+    },
+    {
+        "name": "glBindBufferBase",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLuint",
+                "name": "buffer",
+                "object": true
+            }
+        ]
+    },
+    {
+        "name": "glBindBufferRange",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLuint",
+                "name": "buffer",
+                "object": true
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            },
+            {
+                "type": "GLsizeiptr",
+                "name": "size"
+            }
+        ]
+    },
+    {
+        "name": "glBindFramebuffer",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLuint",
+                "name": "framebuffer",
+                "object": true,
+                "zero_means_default": "default_framebuffer"
+            }
+        ]
+    },
+    {
+        "name": "glBindRenderbuffer",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLuint",
+                "name": "renderbuffer",
+                "object": true,
+                "zero_means_default": "default_renderbuffer"
+            }
+        ]
+    },
+    {
+        "name": "glBindSampler",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "unit"
+            },
+            {
+                "type": "GLuint",
+                "name": "sampler",
+                "object": true
+            }
+        ]
+    },
+    {
+        "name": "glBindTexture",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLuint",
+                "name": "texture",
+                "object": true
+            }
+        ]
+    },
+    {
+        "name": "glBindTransformFeedback",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLuint",
+                "name": "id",
+                "object": true
+            }
+        ]
+    },
+    {
+        "name": "glBindVertexArray",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "array",
+                "object": true
+            }
+        ]
+    },
+    {
+        "name": "glBindVertexArrayOES",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "array",
+                "object": true
+            }
+        ]
+    },
+    {
+        "name": "glBlendColor",
+        "args": [
+            {
+                "type": "GLfloat",
+                "name": "red"
+            },
+            {
+                "type": "GLfloat",
+                "name": "green"
+            },
+            {
+                "type": "GLfloat",
+                "name": "blue"
+            },
+            {
+                "type": "GLfloat",
+                "name": "alpha"
+            }
+        ]
+    },
+    {
+        "name": "glBlendEquation",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "mode"
+            }
+        ]
+    },
+    {
+        "name": "glBlendEquationSeparate",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "modeRGB"
+            },
+            {
+                "type": "GLenum",
+                "name": "modeAlpha"
+            }
+        ]
+    },
+    {
+        "name": "glBlendFunc",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "sfactor"
+            },
+            {
+                "type": "GLenum",
+                "name": "dfactor"
+            }
+        ]
+    },
+    {
+        "name": "glBlendFuncSeparate",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "sfactorRGB"
+            },
+            {
+                "type": "GLenum",
+                "name": "dfactorRGB"
+            },
+            {
+                "type": "GLenum",
+                "name": "sfactorAlpha"
+            },
+            {
+                "type": "GLenum",
+                "name": "dfactorAlpha"
+            }
+        ]
+    },
+    {
+        "name": "glBlitFramebuffer",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "srcX0"
+            },
+            {
+                "type": "GLint",
+                "name": "srcY0"
+            },
+            {
+                "type": "GLint",
+                "name": "srcX1"
+            },
+            {
+                "type": "GLint",
+                "name": "srcY1"
+            },
+            {
+                "type": "GLint",
+                "name": "dstX0"
+            },
+            {
+                "type": "GLint",
+                "name": "dstY0"
+            },
+            {
+                "type": "GLint",
+                "name": "dstX1"
+            },
+            {
+                "type": "GLint",
+                "name": "dstY1"
+            },
+            {
+                "type": "GLbitfield",
+                "name": "mask"
+            },
+            {
+                "type": "GLenum",
+                "name": "filter"
+            }
+        ]
+    },
+    {
+        "name": "glBufferData",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLsizeiptr",
+                "name": "size"
+            },
+            {
+                "type": "void const*",
+                "name": "data",
+                "payload": "size",
+                "nullable": true
+            },
+            {
+                "type": "GLenum",
+                "name": "usage"
+            }
+        ]
+    },
+    {
+        "name": "glBufferSubData",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            },
+            {
+                "type": "GLsizeiptr",
+                "name": "size"
+            },
+            {
+                "type": "void const*",
+                "name": "data",
+                "payload": "size"
+            }
+        ]
+    },
+    {
+        "name": "glCheckFramebufferStatus",
+        "return": "GLenum",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glClear",
+        "args": [
+            {
+                "type": "GLbitfield",
+                "name": "mask"
+            }
+        ]
+    },
+    {
+        "name": "glClearBufferfi",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "buffer"
+            },
+            {
+                "type": "GLint",
+                "name": "drawbuffer"
+            },
+            {
+                "type": "GLfloat",
+                "name": "depth"
+            },
+            {
+                "type": "GLint",
+                "name": "stencil"
+            }
+        ]
+    },
+    {
+        "name": "glClearBufferfv",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "buffer"
+            },
+            {
+                "type": "GLint",
+                "name": "drawbuffer"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "value",
+                "payload": "(buffer == GL_COLOR ? 4 : 1) * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glClearBufferiv",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "buffer"
+            },
+            {
+                "type": "GLint",
+                "name": "drawbuffer"
+            },
+            {
+                "type": "GLint const*",
+                "name": "value",
+                "payload": "(buffer == GL_COLOR ? 4 : 1) * sizeof(GLint)"
+            }
+        ]
+    },
+    {
+        "name": "glClearBufferuiv",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "buffer"
+            },
+            {
+                "type": "GLint",
+                "name": "drawbuffer"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "value",
+                "payload": "(buffer == GL_COLOR ? 4 : 1) * sizeof(GLuint)"
+            }
+        ]
+    },
+    {
+        "name": "glClearColor",
+        "args": [
+            {
+                "type": "GLfloat",
+                "name": "red"
+            },
+            {
+                "type": "GLfloat",
+                "name": "green"
+            },
+            {
+                "type": "GLfloat",
+                "name": "blue"
+            },
+            {
+                "type": "GLfloat",
+                "name": "alpha"
+            }
+        ]
+    },
+    {
+        "name": "glClearDepthf",
+        "args": [
+            {
+                "type": "GLfloat",
+                "name": "d"
+            }
+        ]
+    },
+    {
+        "name": "glClearStencil",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "s"
+            }
+        ]
+    },
+    {
+        "name": "glClientWaitSync",
+        "return": "GLenum",
+        "args": [
+            {
+                "type": "GLsync",
+                "name": "sync",
+                "object": true
+            },
+            {
+                "type": "GLbitfield",
+                "name": "flags"
+            },
+            {
+                "type": "GLuint64",
+                "name": "timeout",
+                "host_override": "0"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glColorMask",
+        "args": [
+            {
+                "type": "GLboolean",
+                "name": "red"
+            },
+            {
+                "type": "GLboolean",
+                "name": "green"
+            },
+            {
+                "type": "GLboolean",
+                "name": "blue"
+            },
+            {
+                "type": "GLboolean",
+                "name": "alpha"
+            }
+        ]
+    },
+    {
+        "name": "glCompileShader",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "shader",
+                "object": true
+            }
+        ]
+    },
+    {
+        "name": "glCompressedTexImage2DRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLenum",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLint",
+                "name": "border"
+            },
+            {
+                "type": "GLsizei",
+                "name": "imageSize"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "void const*",
+                "name": "data",
+                "payload": "bufSize"
+            }
+        ]
+    },
+    {
+        "name": "glCompressedTexImage3DRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLenum",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLsizei",
+                "name": "depth"
+            },
+            {
+                "type": "GLint",
+                "name": "border"
+            },
+            {
+                "type": "GLsizei",
+                "name": "imageSize"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "void const*",
+                "name": "data",
+                "payload": "bufSize"
+            }
+        ]
+    },
+    {
+        "name": "glCompressedTexSubImage2DRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLsizei",
+                "name": "imageSize"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "void const*",
+                "name": "data",
+                "payload": "bufSize"
+            }
+        ]
+    },
+    {
+        "name": "glCompressedTexSubImage3DRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "zoffset"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLsizei",
+                "name": "depth"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLsizei",
+                "name": "imageSize"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "void const*",
+                "name": "data",
+                "payload": "bufSize"
+            }
+        ]
+    },
+    {
+        "name": "glCopyBufferSubData",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "readTarget"
+            },
+            {
+                "type": "GLenum",
+                "name": "writeTarget"
+            },
+            {
+                "type": "GLintptr",
+                "name": "readOffset"
+            },
+            {
+                "type": "GLintptr",
+                "name": "writeOffset"
+            },
+            {
+                "type": "GLsizeiptr",
+                "name": "size"
+            }
+        ]
+    },
+    {
+        "name": "glCopyTexImage2D",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLenum",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLint",
+                "name": "x"
+            },
+            {
+                "type": "GLint",
+                "name": "y"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLint",
+                "name": "border"
+            }
+        ]
+    },
+    {
+        "name": "glCopyTexSubImage2D",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "x"
+            },
+            {
+                "type": "GLint",
+                "name": "y"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            }
+        ]
+    },
+    {
+        "name": "glCopyTexSubImage3D",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "zoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "x"
+            },
+            {
+                "type": "GLint",
+                "name": "y"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            }
+        ]
+    },
+    {
+        "name": "glCreateProgram",
+        "return": "GLuint",
+        "category": "gen"
+    },
+    {
+        "name": "glCreateShader",
+        "return": "GLuint",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "type"
+            }
+        ],
+        "category": "gen"
+    },
+    {
+        "name": "glCullFace",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "mode"
+            }
+        ]
+    },
+    {
+        "name": "glDeleteBuffers",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "buffers",
+                "object": true,
+                "payload": "n * sizeof(GLuint)"
+            }
+        ],
+        "deletes_objects": true
+    },
+    {
+        "name": "glDeleteFramebuffers",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "framebuffers",
+                "object": true,
+                "payload": "n * sizeof(GLuint)"
+            }
+        ],
+        "deletes_objects": true
+    },
+    {
+        "name": "glDeleteProgram",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            }
+        ],
+        "deletes_objects": true
+    },
+    {
+        "name": "glDeleteQueries",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "ids",
+                "object": true,
+                "payload": "n * sizeof(GLuint)"
+            }
+        ],
+        "deletes_objects": true
+    },
+    {
+        "name": "glDeleteRenderbuffers",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "renderbuffers",
+                "object": true,
+                "payload": "n * sizeof(GLuint)"
+            }
+        ],
+        "deletes_objects": true
+    },
+    {
+        "name": "glDeleteSamplers",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "samplers",
+                "object": true,
+                "payload": "count * sizeof(GLuint)"
+            }
+        ],
+        "deletes_objects": true
+    },
+    {
+        "name": "glDeleteShader",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "shader",
+                "object": true
+            }
+        ],
+        "deletes_objects": true
+    },
+    {
+        "name": "glDeleteSync",
+        "args": [
+            {
+                "type": "GLsync",
+                "name": "sync",
+                "object": true
+            }
+        ],
+        "deletes_objects": true
+    },
+    {
+        "name": "glDeleteTextures",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "textures",
+                "object": true,
+                "payload": "n * sizeof(GLuint)"
+            }
+        ],
+        "deletes_objects": true
+    },
+    {
+        "name": "glDeleteTransformFeedbacks",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "ids",
+                "object": true,
+                "payload": "n * sizeof(GLuint)"
+            }
+        ],
+        "deletes_objects": true
+    },
+    {
+        "name": "glDeleteVertexArrays",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "arrays",
+                "object": true,
+                "payload": "n * sizeof(GLuint)"
+            }
+        ],
+        "deletes_objects": true
+    },
+    {
+        "name": "glDeleteVertexArraysOES",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "arrays",
+                "object": true,
+                "payload": "n * sizeof(GLuint)"
+            }
+        ],
+        "deletes_objects": true
+    },
+    {
+        "name": "glDepthFunc",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "func"
+            }
+        ]
+    },
+    {
+        "name": "glDepthMask",
+        "args": [
+            {
+                "type": "GLboolean",
+                "name": "flag"
+            }
+        ]
+    },
+    {
+        "name": "glDepthRangef",
+        "args": [
+            {
+                "type": "GLfloat",
+                "name": "n"
+            },
+            {
+                "type": "GLfloat",
+                "name": "f"
+            }
+        ]
+    },
+    {
+        "name": "glDetachShader",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLuint",
+                "name": "shader",
+                "object": true
+            }
+        ]
+    },
+    {
+        "name": "glDisable",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "cap"
+            }
+        ]
+    },
+    {
+        "name": "glDisableVertexAttribArray",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            }
+        ]
+    },
+    {
+        "name": "glDrawArrays",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "mode"
+            },
+            {
+                "type": "GLint",
+                "name": "first"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            }
+        ]
+    },
+    {
+        "name": "glDrawArraysInstanced",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "mode"
+            },
+            {
+                "type": "GLint",
+                "name": "first"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLsizei",
+                "name": "instancecount"
+            }
+        ]
+    },
+    {
+        "name": "glDrawArraysInstancedANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "mode"
+            },
+            {
+                "type": "GLint",
+                "name": "first"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLsizei",
+                "name": "primcount"
+            }
+        ]
+    },
+    {
+        "name": "glDrawBuffers",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLenum const*",
+                "name": "bufs",
+                "payload": "n * sizeof(GLenum)"
+            }
+        ]
+    },
+    {
+        "name": "glDrawBuffersEXT",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLenum const*",
+                "name": "bufs",
+                "payload": "n * sizeof(GLenum)"
+            }
+        ]
+    },
+    {
+        "name": "glDrawElements",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "mode"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "void const*",
+                "name": "indices",
+                "offset": true
+            }
+        ]
+    },
+    {
+        "name": "glDrawElementsInstanced",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "mode"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "void const*",
+                "name": "indices",
+                "offset": true
+            },
+            {
+                "type": "GLsizei",
+                "name": "instancecount"
+            }
+        ]
+    },
+    {
+        "name": "glDrawElementsInstancedANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "mode"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "void const*",
+                "name": "indices",
+                "offset": true
+            },
+            {
+                "type": "GLsizei",
+                "name": "primcount"
+            }
+        ]
+    },
+    {
+        "name": "glDrawRangeElements",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "mode"
+            },
+            {
+                "type": "GLuint",
+                "name": "start"
+            },
+            {
+                "type": "GLuint",
+                "name": "end"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "void const*",
+                "name": "indices",
+                "offset": true
+            }
+        ]
+    },
+    {
+        "name": "glEnable",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "cap"
+            }
+        ]
+    },
+    {
+        "name": "glEnableVertexAttribArray",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            }
+        ]
+    },
+    {
+        "name": "glEndQuery",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            }
+        ]
+    },
+    {
+        "name": "glEndTransformFeedback"
+    },
+    {
+        "name": "glFenceSync",
+        "return": "GLsync",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "condition"
+            },
+            {
+                "type": "GLbitfield",
+                "name": "flags"
+            }
+        ],
+        "category": "gen"
+    },
+    {
+        "name": "glFinish",
+        "category": "sync"
+    },
+    {
+        "name": "glFlush"
+    },
+    {
+        "name": "glFramebufferRenderbuffer",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLenum",
+                "name": "attachment"
+            },
+            {
+                "type": "GLenum",
+                "name": "renderbuffertarget"
+            },
+            {
+                "type": "GLuint",
+                "name": "renderbuffer",
+                "object": true
+            }
+        ]
+    },
+    {
+        "name": "glFramebufferTexture2D",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLenum",
+                "name": "attachment"
+            },
+            {
+                "type": "GLenum",
+                "name": "textarget"
+            },
+            {
+                "type": "GLuint",
+                "name": "texture",
+                "object": true
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            }
+        ]
+    },
+    {
+        "name": "glFramebufferTextureLayer",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLenum",
+                "name": "attachment"
+            },
+            {
+                "type": "GLuint",
+                "name": "texture",
+                "object": true
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "layer"
+            }
+        ]
+    },
+    {
+        "name": "glFrontFace",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "mode"
+            }
+        ]
+    },
+    {
+        "name": "glGenBuffers",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint*",
+                "name": "buffers"
+            }
+        ],
+        "category": "gen"
+    },
+    {
+        "name": "glGenFramebuffers",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint*",
+                "name": "framebuffers"
+            }
+        ],
+        "category": "gen"
+    },
+    {
+        "name": "glGenQueries",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint*",
+                "name": "ids"
+            }
+        ],
+        "category": "gen"
+    },
+    {
+        "name": "glGenRenderbuffers",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint*",
+                "name": "renderbuffers"
+            }
+        ],
+        "category": "gen"
+    },
+    {
+        "name": "glGenSamplers",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLuint*",
+                "name": "samplers"
+            }
+        ],
+        "category": "gen"
+    },
+    {
+        "name": "glGenTextures",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint*",
+                "name": "textures"
+            }
+        ],
+        "category": "gen"
+    },
+    {
+        "name": "glGenTransformFeedbacks",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint*",
+                "name": "ids"
+            }
+        ],
+        "category": "gen"
+    },
+    {
+        "name": "glGenVertexArrays",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint*",
+                "name": "arrays"
+            }
+        ],
+        "category": "gen"
+    },
+    {
+        "name": "glGenVertexArraysOES",
+        "args": [
+            {
+                "type": "GLsizei",
+                "name": "n"
+            },
+            {
+                "type": "GLuint*",
+                "name": "arrays"
+            }
+        ],
+        "category": "gen"
+    },
+    {
+        "name": "glGenerateMipmap",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            }
+        ]
+    },
+    {
+        "name": "glGetActiveAttrib",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint*",
+                "name": "size",
+                "out": true
+            },
+            {
+                "type": "GLenum*",
+                "name": "type",
+                "out": true
+            },
+            {
+                "type": "GLchar*",
+                "name": "name",
+                "out": true,
+                "payload": "bufSize * sizeof(GLchar)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetActiveUniform",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint*",
+                "name": "size",
+                "out": true
+            },
+            {
+                "type": "GLenum*",
+                "name": "type",
+                "out": true
+            },
+            {
+                "type": "GLchar*",
+                "name": "name",
+                "out": true,
+                "payload": "bufSize * sizeof(GLchar)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetActiveUniformBlockName",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLuint",
+                "name": "uniformBlockIndex"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLchar*",
+                "name": "uniformBlockName",
+                "out": true,
+                "payload": "bufSize * sizeof(GLchar)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetActiveUniformBlockivRobustANGLE",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLuint",
+                "name": "uniformBlockIndex"
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize * sizeof(GLint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetActiveUniformsiv",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLsizei",
+                "name": "uniformCount"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "uniformIndices",
+                "payload": "uniformCount * sizeof(GLuint)"
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLint*",
+                "name": "params",
+                "out": true,
+                "payload": "uniformCount * sizeof(GLint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetAttribLocation",
+        "return": "GLint",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLchar const*",
+                "name": "name",
+                "string": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetBooleanvRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLboolean*",
+                "name": "data",
+                "out": true,
+                "payload": "bufSize * sizeof(GLboolean)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetBufferParameterivRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize * sizeof(GLint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetError",
+        "return": "GLenum",
+        "category": "sync"
+    },
+    {
+        "name": "glGetFloatv",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLfloat*",
+                "name": "data"
+            }
+        ],
+        "category": "custom"
+    },
+    {
+        "name": "glGetFloatvRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLfloat*",
+                "name": "data",
+                "out": true,
+                "payload": "bufSize * sizeof(GLfloat)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetInteger64vRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint64*",
+                "name": "data",
+                "out": true,
+                "payload": "bufSize * sizeof(GLint64)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetInteger64i_vRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint64*",
+                "name": "data",
+                "out": true,
+                "payload": "bufSize * sizeof(GLint64)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetIntegerv",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLint*",
+                "name": "data"
+            }
+        ],
+        "category": "custom"
+    },
+    {
+        "name": "glGetIntegervRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint*",
+                "name": "data",
+                "out": true,
+                "payload": "bufSize * sizeof(GLint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetInternalformativRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLenum",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize * sizeof(GLint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetProgramInfoLog",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLchar*",
+                "name": "infoLog",
+                "out": true,
+                "payload": "bufSize * sizeof(GLchar)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetProgramiv",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLint*",
+                "name": "params",
+                "out": true,
+                "payload": "sizeof(GLint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetProgramivRobustANGLE",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize * sizeof(GLint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetQueryObjectuivRobustANGLE",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "id",
+                "object": true
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLuint*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize * sizeof(GLuint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetRenderbufferParameterivRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize * sizeof(GLint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetShaderInfoLog",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "shader",
+                "object": true
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLchar*",
+                "name": "infoLog",
+                "out": true,
+                "payload": "bufSize * sizeof(GLchar)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetShaderPrecisionFormat",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "shadertype"
+            },
+            {
+                "type": "GLenum",
+                "name": "precisiontype"
+            },
+            {
+                "type": "GLint*",
+                "name": "range",
+                "out": true,
+                "payload": "2 * sizeof(GLint)"
+            },
+            {
+                "type": "GLint*",
+                "name": "precision",
+                "out": true,
+                "payload": "sizeof(GLint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetShaderiv",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "shader",
+                "object": true
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLint*",
+                "name": "params",
+                "out": true,
+                "payload": "sizeof(GLint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetShaderivRobustANGLE",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "shader",
+                "object": true
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize * sizeof(GLint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetString",
+        "return": "GLubyte const*",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "name"
+            }
+        ],
+        "category": "custom",
+        "wire_request": [
+            {
+                "type": "GLenum",
+                "name": "name"
+            }
+        ],
+        "wire_reply": [
+            {
+                "type": "WebGLDataSpan",
+                "name": "value"
+            }
+        ]
+    },
+    {
+        "name": "glGetSynciv",
+        "args": [
+            {
+                "type": "GLsync",
+                "name": "sync",
+                "object": true
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint*",
+                "name": "values",
+                "out": true,
+                "payload": "count * sizeof(GLint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetTexParameterfvRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLfloat*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize * sizeof(GLfloat)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetTexParameterivRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize * sizeof(GLint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetUniformfvRobustANGLE",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLfloat*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetUniformivRobustANGLE",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetUniformuivRobustANGLE",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLuint*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetUniformBlockIndex",
+        "return": "GLuint",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLchar const*",
+                "name": "uniformBlockName",
+                "string": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetUniformIndices",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLsizei",
+                "name": "uniformCount"
+            },
+            {
+                "type": "GLchar const* const*",
+                "name": "uniformNames"
+            },
+            {
+                "type": "GLuint*",
+                "name": "uniformIndices"
+            }
+        ],
+        "category": "custom",
+        "wire_request": [
+            {
+                "type": "WebGLObjectId",
+                "name": "program"
+            },
+            {
+                "type": "GLsizei",
+                "name": "uniform_count"
+            },
+            {
+                "type": "WebGLDataSpan",
+                "name": "uniform_names"
+            }
+        ],
+        "wire_reply": [
+            {
+                "type": "WebGLDataSpan",
+                "name": "uniform_indices"
+            }
+        ]
+    },
+    {
+        "name": "glGetUniformLocation",
+        "return": "GLint",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLchar const*",
+                "name": "name",
+                "string": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetVertexAttribPointervRobustANGLE",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length"
+            },
+            {
+                "type": "void**",
+                "name": "pointer"
+            }
+        ],
+        "category": "custom",
+        "wire_request": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            }
+        ],
+        "wire_reply": [
+            {
+                "type": "GLintptr",
+                "name": "pointer"
+            }
+        ]
+    },
+    {
+        "name": "glGetVertexAttribIivRobustANGLE",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize * sizeof(GLint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetVertexAttribIuivRobustANGLE",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLuint*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize * sizeof(GLuint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetVertexAttribfvRobustANGLE",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLfloat*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize * sizeof(GLfloat)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glGetVertexAttribivRobustANGLE",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length",
+                "out": true
+            },
+            {
+                "type": "GLint*",
+                "name": "params",
+                "out": true,
+                "payload": "bufSize * sizeof(GLint)"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glHint",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLenum",
+                "name": "mode"
+            }
+        ]
+    },
+    {
+        "name": "glInvalidateFramebuffer",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLsizei",
+                "name": "numAttachments"
+            },
+            {
+                "type": "GLenum const*",
+                "name": "attachments",
+                "payload": "numAttachments * sizeof(GLenum)"
+            }
+        ]
+    },
+    {
+        "name": "glInvalidateSubFramebuffer",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLsizei",
+                "name": "numAttachments"
+            },
+            {
+                "type": "GLenum const*",
+                "name": "attachments",
+                "payload": "numAttachments * sizeof(GLenum)"
+            },
+            {
+                "type": "GLint",
+                "name": "x"
+            },
+            {
+                "type": "GLint",
+                "name": "y"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            }
+        ]
+    },
+    {
+        "name": "glIsBuffer",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "buffer",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glIsEnabled",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "cap"
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glIsFramebuffer",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "framebuffer",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glIsProgram",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glIsQuery",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "id",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glIsRenderbuffer",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "renderbuffer",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glIsSampler",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "sampler",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glIsShader",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "shader",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glIsTexture",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "texture",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glIsTransformFeedback",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "id",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glIsVertexArray",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "array",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glIsVertexArrayOES",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "array",
+                "object": true
+            }
+        ],
+        "category": "sync"
+    },
+    {
+        "name": "glLineWidth",
+        "args": [
+            {
+                "type": "GLfloat",
+                "name": "width"
+            }
+        ]
+    },
+    {
+        "name": "glLinkProgram",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            }
+        ]
+    },
+    {
+        "name": "glMapBufferRange",
+        "return": "void*",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            },
+            {
+                "type": "GLsizeiptr",
+                "name": "length"
+            },
+            {
+                "type": "GLbitfield",
+                "name": "access"
+            }
+        ],
+        "category": "custom"
+    },
+    {
+        "name": "glPauseTransformFeedback"
+    },
+    {
+        "name": "glPixelStorei",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLint",
+                "name": "param"
+            }
+        ]
+    },
+    {
+        "name": "glPolygonOffset",
+        "args": [
+            {
+                "type": "GLfloat",
+                "name": "factor"
+            },
+            {
+                "type": "GLfloat",
+                "name": "units"
+            }
+        ]
+    },
+    {
+        "name": "glReadBuffer",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "src"
+            }
+        ]
+    },
+    {
+        "name": "glReadPixelsRobustANGLE",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "x"
+            },
+            {
+                "type": "GLint",
+                "name": "y"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "length"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "columns"
+            },
+            {
+                "type": "GLsizei*",
+                "name": "rows"
+            },
+            {
+                "type": "void*",
+                "name": "pixels"
+            }
+        ],
+        "category": "custom"
+    },
+    {
+        "name": "glRenderbufferStorage",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLenum",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            }
+        ]
+    },
+    {
+        "name": "glRenderbufferStorageMultisample",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLsizei",
+                "name": "samples"
+            },
+            {
+                "type": "GLenum",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            }
+        ]
+    },
+    {
+        "name": "glRequestExtensionANGLE",
+        "args": [
+            {
+                "type": "GLchar const*",
+                "name": "name",
+                "string": true
+            }
+        ]
+    },
+    {
+        "name": "glResumeTransformFeedback"
+    },
+    {
+        "name": "glSampleCoverage",
+        "args": [
+            {
+                "type": "GLfloat",
+                "name": "value"
+            },
+            {
+                "type": "GLboolean",
+                "name": "invert"
+            }
+        ]
+    },
+    {
+        "name": "glSamplerParameterf",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "sampler",
+                "object": true
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLfloat",
+                "name": "param"
+            }
+        ]
+    },
+    {
+        "name": "glSamplerParameteri",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "sampler",
+                "object": true
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLint",
+                "name": "param"
+            }
+        ]
+    },
+    {
+        "name": "glScissor",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "x"
+            },
+            {
+                "type": "GLint",
+                "name": "y"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            }
+        ]
+    },
+    {
+        "name": "glShaderSource",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "shader",
+                "object": true
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLchar const* const*",
+                "name": "string"
+            },
+            {
+                "type": "GLint const*",
+                "name": "length"
+            }
+        ],
+        "category": "custom",
+        "wire_command": [
+            {
+                "type": "WebGLObjectId",
+                "name": "shader"
+            },
+            {
+                "type": "WebGLDataSpan",
+                "name": "source"
+            }
+        ]
+    },
+    {
+        "name": "glStencilFunc",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "func"
+            },
+            {
+                "type": "GLint",
+                "name": "ref"
+            },
+            {
+                "type": "GLuint",
+                "name": "mask"
+            }
+        ]
+    },
+    {
+        "name": "glStencilFuncSeparate",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "face"
+            },
+            {
+                "type": "GLenum",
+                "name": "func"
+            },
+            {
+                "type": "GLint",
+                "name": "ref"
+            },
+            {
+                "type": "GLuint",
+                "name": "mask"
+            }
+        ]
+    },
+    {
+        "name": "glStencilMask",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "mask"
+            }
+        ]
+    },
+    {
+        "name": "glStencilMaskSeparate",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "face"
+            },
+            {
+                "type": "GLuint",
+                "name": "mask"
+            }
+        ]
+    },
+    {
+        "name": "glStencilOp",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "fail"
+            },
+            {
+                "type": "GLenum",
+                "name": "zfail"
+            },
+            {
+                "type": "GLenum",
+                "name": "zpass"
+            }
+        ]
+    },
+    {
+        "name": "glStencilOpSeparate",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "face"
+            },
+            {
+                "type": "GLenum",
+                "name": "sfail"
+            },
+            {
+                "type": "GLenum",
+                "name": "dpfail"
+            },
+            {
+                "type": "GLenum",
+                "name": "dppass"
+            }
+        ]
+    },
+    {
+        "name": "glTexImage2DRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLint",
+                "name": "border"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "void const*",
+                "name": "pixels",
+                "payload": "bufSize",
+                "nullable": true
+            }
+        ]
+    },
+    {
+        "name": "glTexImage3DRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLsizei",
+                "name": "depth"
+            },
+            {
+                "type": "GLint",
+                "name": "border"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "void const*",
+                "name": "pixels",
+                "payload": "bufSize",
+                "nullable": true
+            }
+        ]
+    },
+    {
+        "name": "glTexParameterf",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLfloat",
+                "name": "param"
+            }
+        ]
+    },
+    {
+        "name": "glTexParameteri",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLenum",
+                "name": "pname"
+            },
+            {
+                "type": "GLint",
+                "name": "param"
+            }
+        ]
+    },
+    {
+        "name": "glTexStorage2D",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLsizei",
+                "name": "levels"
+            },
+            {
+                "type": "GLenum",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            }
+        ]
+    },
+    {
+        "name": "glTexStorage3D",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLsizei",
+                "name": "levels"
+            },
+            {
+                "type": "GLenum",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLsizei",
+                "name": "depth"
+            }
+        ]
+    },
+    {
+        "name": "glTexSubImage2DRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "void const*",
+                "name": "pixels",
+                "payload": "bufSize",
+                "nullable": true
+            }
+        ]
+    },
+    {
+        "name": "glTexSubImage3DRobustANGLE",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "zoffset"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLsizei",
+                "name": "depth"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLsizei",
+                "name": "bufSize"
+            },
+            {
+                "type": "void const*",
+                "name": "pixels",
+                "payload": "bufSize",
+                "nullable": true
+            }
+        ]
+    },
+    {
+        "name": "glTransformFeedbackVaryings",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLchar const* const*",
+                "name": "varyings"
+            },
+            {
+                "type": "GLenum",
+                "name": "bufferMode"
+            }
+        ],
+        "category": "custom",
+        "wire_command": [
+            {
+                "type": "WebGLObjectId",
+                "name": "program"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "WebGLDataSpan",
+                "name": "varyings"
+            },
+            {
+                "type": "GLenum",
+                "name": "buffer_mode"
+            }
+        ]
+    },
+    {
+        "name": "glUniform1f",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLfloat",
+                "name": "v0"
+            }
+        ]
+    },
+    {
+        "name": "glUniform1fv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "value",
+                "payload": "count * 1 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glUniform1i",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLint",
+                "name": "v0"
+            }
+        ]
+    },
+    {
+        "name": "glUniform1iv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLint const*",
+                "name": "value",
+                "payload": "count * 1 * sizeof(GLint)"
+            }
+        ]
+    },
+    {
+        "name": "glUniform1ui",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLuint",
+                "name": "v0"
+            }
+        ]
+    },
+    {
+        "name": "glUniform1uiv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "value",
+                "payload": "count * 1 * sizeof(GLuint)"
+            }
+        ]
+    },
+    {
+        "name": "glUniform2f",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLfloat",
+                "name": "v0"
+            },
+            {
+                "type": "GLfloat",
+                "name": "v1"
+            }
+        ]
+    },
+    {
+        "name": "glUniform2fv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "value",
+                "payload": "count * 2 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glUniform2i",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLint",
+                "name": "v0"
+            },
+            {
+                "type": "GLint",
+                "name": "v1"
+            }
+        ]
+    },
+    {
+        "name": "glUniform2iv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLint const*",
+                "name": "value",
+                "payload": "count * 2 * sizeof(GLint)"
+            }
+        ]
+    },
+    {
+        "name": "glUniform2ui",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLuint",
+                "name": "v0"
+            },
+            {
+                "type": "GLuint",
+                "name": "v1"
+            }
+        ]
+    },
+    {
+        "name": "glUniform2uiv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "value",
+                "payload": "count * 2 * sizeof(GLuint)"
+            }
+        ]
+    },
+    {
+        "name": "glUniform3f",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLfloat",
+                "name": "v0"
+            },
+            {
+                "type": "GLfloat",
+                "name": "v1"
+            },
+            {
+                "type": "GLfloat",
+                "name": "v2"
+            }
+        ]
+    },
+    {
+        "name": "glUniform3fv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "value",
+                "payload": "count * 3 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glUniform3i",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLint",
+                "name": "v0"
+            },
+            {
+                "type": "GLint",
+                "name": "v1"
+            },
+            {
+                "type": "GLint",
+                "name": "v2"
+            }
+        ]
+    },
+    {
+        "name": "glUniform3iv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLint const*",
+                "name": "value",
+                "payload": "count * 3 * sizeof(GLint)"
+            }
+        ]
+    },
+    {
+        "name": "glUniform3ui",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLuint",
+                "name": "v0"
+            },
+            {
+                "type": "GLuint",
+                "name": "v1"
+            },
+            {
+                "type": "GLuint",
+                "name": "v2"
+            }
+        ]
+    },
+    {
+        "name": "glUniform3uiv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "value",
+                "payload": "count * 3 * sizeof(GLuint)"
+            }
+        ]
+    },
+    {
+        "name": "glUniform4f",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLfloat",
+                "name": "v0"
+            },
+            {
+                "type": "GLfloat",
+                "name": "v1"
+            },
+            {
+                "type": "GLfloat",
+                "name": "v2"
+            },
+            {
+                "type": "GLfloat",
+                "name": "v3"
+            }
+        ]
+    },
+    {
+        "name": "glUniform4fv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "value",
+                "payload": "count * 4 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glUniform4i",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLint",
+                "name": "v0"
+            },
+            {
+                "type": "GLint",
+                "name": "v1"
+            },
+            {
+                "type": "GLint",
+                "name": "v2"
+            },
+            {
+                "type": "GLint",
+                "name": "v3"
+            }
+        ]
+    },
+    {
+        "name": "glUniform4iv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLint const*",
+                "name": "value",
+                "payload": "count * 4 * sizeof(GLint)"
+            }
+        ]
+    },
+    {
+        "name": "glUniform4ui",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLuint",
+                "name": "v0"
+            },
+            {
+                "type": "GLuint",
+                "name": "v1"
+            },
+            {
+                "type": "GLuint",
+                "name": "v2"
+            },
+            {
+                "type": "GLuint",
+                "name": "v3"
+            }
+        ]
+    },
+    {
+        "name": "glUniform4uiv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "value",
+                "payload": "count * 4 * sizeof(GLuint)"
+            }
+        ]
+    },
+    {
+        "name": "glUniformBlockBinding",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            },
+            {
+                "type": "GLuint",
+                "name": "uniformBlockIndex"
+            },
+            {
+                "type": "GLuint",
+                "name": "uniformBlockBinding"
+            }
+        ]
+    },
+    {
+        "name": "glUniformMatrix2fv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLboolean",
+                "name": "transpose"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "value",
+                "payload": "count * 4 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glUniformMatrix2x3fv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLboolean",
+                "name": "transpose"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "value",
+                "payload": "count * 6 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glUniformMatrix2x4fv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLboolean",
+                "name": "transpose"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "value",
+                "payload": "count * 8 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glUniformMatrix3fv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLboolean",
+                "name": "transpose"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "value",
+                "payload": "count * 9 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glUniformMatrix3x2fv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLboolean",
+                "name": "transpose"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "value",
+                "payload": "count * 6 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glUniformMatrix3x4fv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLboolean",
+                "name": "transpose"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "value",
+                "payload": "count * 12 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glUniformMatrix4fv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLboolean",
+                "name": "transpose"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "value",
+                "payload": "count * 16 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glUniformMatrix4x2fv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLboolean",
+                "name": "transpose"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "value",
+                "payload": "count * 8 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glUniformMatrix4x3fv",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "location"
+            },
+            {
+                "type": "GLsizei",
+                "name": "count"
+            },
+            {
+                "type": "GLboolean",
+                "name": "transpose"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "value",
+                "payload": "count * 12 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glUnmapBuffer",
+        "return": "GLboolean",
+        "args": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            }
+        ],
+        "category": "custom"
+    },
+    {
+        "name": "glUseProgram",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            }
+        ]
+    },
+    {
+        "name": "glValidateProgram",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "program",
+                "object": true
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttrib1f",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLfloat",
+                "name": "x"
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttrib1fv",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "v",
+                "payload": "1 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttrib2f",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLfloat",
+                "name": "x"
+            },
+            {
+                "type": "GLfloat",
+                "name": "y"
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttrib2fv",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "v",
+                "payload": "2 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttrib3f",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLfloat",
+                "name": "x"
+            },
+            {
+                "type": "GLfloat",
+                "name": "y"
+            },
+            {
+                "type": "GLfloat",
+                "name": "z"
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttrib3fv",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "v",
+                "payload": "3 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttrib4f",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLfloat",
+                "name": "x"
+            },
+            {
+                "type": "GLfloat",
+                "name": "y"
+            },
+            {
+                "type": "GLfloat",
+                "name": "z"
+            },
+            {
+                "type": "GLfloat",
+                "name": "w"
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttrib4fv",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLfloat const*",
+                "name": "v",
+                "payload": "4 * sizeof(GLfloat)"
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttribDivisor",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLuint",
+                "name": "divisor"
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttribDivisorANGLE",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLuint",
+                "name": "divisor"
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttribI4i",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLint",
+                "name": "x"
+            },
+            {
+                "type": "GLint",
+                "name": "y"
+            },
+            {
+                "type": "GLint",
+                "name": "z"
+            },
+            {
+                "type": "GLint",
+                "name": "w"
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttribI4iv",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLint const*",
+                "name": "v",
+                "payload": "4 * sizeof(GLint)"
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttribI4ui",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLuint",
+                "name": "x"
+            },
+            {
+                "type": "GLuint",
+                "name": "y"
+            },
+            {
+                "type": "GLuint",
+                "name": "z"
+            },
+            {
+                "type": "GLuint",
+                "name": "w"
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttribI4uiv",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLuint const*",
+                "name": "v",
+                "payload": "4 * sizeof(GLuint)"
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttribIPointer",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLint",
+                "name": "size"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLsizei",
+                "name": "stride"
+            },
+            {
+                "type": "void const*",
+                "name": "pointer",
+                "offset": true
+            }
+        ]
+    },
+    {
+        "name": "glVertexAttribPointer",
+        "args": [
+            {
+                "type": "GLuint",
+                "name": "index"
+            },
+            {
+                "type": "GLint",
+                "name": "size"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLboolean",
+                "name": "normalized"
+            },
+            {
+                "type": "GLsizei",
+                "name": "stride"
+            },
+            {
+                "type": "void const*",
+                "name": "pointer",
+                "offset": true
+            }
+        ]
+    },
+    {
+        "name": "glViewport",
+        "args": [
+            {
+                "type": "GLint",
+                "name": "x"
+            },
+            {
+                "type": "GLint",
+                "name": "y"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            }
+        ]
+    },
+    {
+        "name": "glWaitSync",
+        "args": [
+            {
+                "type": "GLsync",
+                "name": "sync",
+                "object": true
+            },
+            {
+                "type": "GLbitfield",
+                "name": "flags"
+            },
+            {
+                "type": "GLuint64",
+                "name": "timeout"
+            }
+        ]
+    },
+    {
+        "name": "SetDrawingBufferSize",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "int",
+                "name": "width"
+            },
+            {
+                "type": "int",
+                "name": "height"
+            }
+        ]
+    },
+    {
+        "name": "ReadPixelsIntoPixelPackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLint",
+                "name": "x"
+            },
+            {
+                "type": "GLint",
+                "name": "y"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "TexImage2DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLint",
+                "name": "border"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "TexSubImage2DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "TexImage3DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLsizei",
+                "name": "depth"
+            },
+            {
+                "type": "GLint",
+                "name": "border"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "TexSubImage3DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "zoffset"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLsizei",
+                "name": "depth"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "CompressedTexImage2DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLenum",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLint",
+                "name": "border"
+            },
+            {
+                "type": "GLsizei",
+                "name": "image_size"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "CompressedTexSubImage2DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLsizei",
+                "name": "image_size"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "CompressedTexImage3DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLenum",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLsizei",
+                "name": "depth"
+            },
+            {
+                "type": "GLint",
+                "name": "border"
+            },
+            {
+                "type": "GLsizei",
+                "name": "image_size"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "CompressedTexSubImage3DFromPixelUnpackBuffer",
+        "category": "builtin-command",
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "zoffset"
+            },
+            {
+                "type": "GLsizei",
+                "name": "width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "height"
+            },
+            {
+                "type": "GLsizei",
+                "name": "depth"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLsizei",
+                "name": "image_size"
+            },
+            {
+                "type": "GLintptr",
+                "name": "offset"
+            }
+        ]
+    },
+    {
+        "name": "TexImage2DFromBitmap",
+        "category": "builtin-command",
+        "carries_frame": true,
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "u32",
+                "name": "bitmap_index"
+            },
+            {
+                "type": "bool",
+                "name": "has_explicit_destination_size"
+            },
+            {
+                "type": "GLsizei",
+                "name": "destination_width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "destination_height"
+            },
+            {
+                "type": "bool",
+                "name": "flip_y"
+            },
+            {
+                "type": "bool",
+                "name": "premultiply_alpha"
+            }
+        ]
+    },
+    {
+        "name": "TexSubImage2DFromBitmap",
+        "category": "builtin-command",
+        "carries_frame": true,
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "u32",
+                "name": "bitmap_index"
+            },
+            {
+                "type": "bool",
+                "name": "has_explicit_destination_size"
+            },
+            {
+                "type": "GLsizei",
+                "name": "destination_width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "destination_height"
+            },
+            {
+                "type": "bool",
+                "name": "flip_y"
+            },
+            {
+                "type": "bool",
+                "name": "premultiply_alpha"
+            }
+        ]
+    },
+    {
+        "name": "TexImage3DFromBitmap",
+        "category": "builtin-command",
+        "carries_frame": true,
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "internalformat"
+            },
+            {
+                "type": "GLsizei",
+                "name": "depth"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "u32",
+                "name": "bitmap_index"
+            },
+            {
+                "type": "bool",
+                "name": "has_explicit_destination_size"
+            },
+            {
+                "type": "GLsizei",
+                "name": "destination_width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "destination_height"
+            },
+            {
+                "type": "bool",
+                "name": "flip_y"
+            },
+            {
+                "type": "bool",
+                "name": "premultiply_alpha"
+            }
+        ]
+    },
+    {
+        "name": "TexSubImage3DFromBitmap",
+        "category": "builtin-command",
+        "carries_frame": true,
+        "wire_command": [
+            {
+                "type": "GLenum",
+                "name": "target"
+            },
+            {
+                "type": "GLint",
+                "name": "level"
+            },
+            {
+                "type": "GLint",
+                "name": "xoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "yoffset"
+            },
+            {
+                "type": "GLint",
+                "name": "zoffset"
+            },
+            {
+                "type": "GLsizei",
+                "name": "depth"
+            },
+            {
+                "type": "GLenum",
+                "name": "format"
+            },
+            {
+                "type": "GLenum",
+                "name": "type"
+            },
+            {
+                "type": "u32",
+                "name": "bitmap_index"
+            },
+            {
+                "type": "bool",
+                "name": "has_explicit_destination_size"
+            },
+            {
+                "type": "GLsizei",
+                "name": "destination_width"
+            },
+            {
+                "type": "GLsizei",
+                "name": "destination_height"
+            },
+            {
+                "type": "bool",
+                "name": "flip_y"
+            },
+            {
+                "type": "bool",
+                "name": "premultiply_alpha"
+            }
+        ]
+    }
+]

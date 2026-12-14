@@ -6,148 +6,189 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Utf16StringBuilder.h>
-#include <LibWeb/Bindings/CSSRule.h>
-#include <LibWeb/CSS/CSSImportRule.h>
-#include <LibWeb/CSS/CSSLayerBlockRule.h>
+#include <LibWeb/Bindings/Wrappable.h>
+#include <LibWeb/Bindings/WrapperWorld.h>
+#include <LibWeb/CSS/CSSDescriptors.h>
+#include <LibWeb/CSS/CSSFontFeatureValuesRule.h>
+#include <LibWeb/CSS/CSSPositionTryDescriptors.h>
 #include <LibWeb/CSS/CSSRule.h>
+#include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/CSSStyleSheet.h>
-#include <LibWeb/Dump.h>
+#include <LibWeb/CSS/Parser/Parser.h>
+#include <LibWeb/CSS/Selector.h>
+#include <LibWeb/CSS/Serialize.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
+#include <LibWeb/CSS/StyleScope.h>
+#include <LibWeb/CSS/StyleSheetImport.h>
+#include <LibWeb/CSS/StyleSheetState.h>
 
 namespace Web::CSS {
 
-CSSRule::CSSRule(Type type)
-    : m_type(type)
-{
+using Parser::ValueParserFFI::NativeRule;
+using Parser::ValueParserFFI::NativeRuleList;
+
+// NB: Implemented in Libraries/LibWeb/Bindings/Rust/src/css/exports.rs.
+extern "C" {
+NativeRule const* web_css_rule_native(void* rule);
+void* web_css_rule_parent_rule(void* rule);
+void* web_css_rule_parent_style_sheet(void* rule);
+FlatPtr web_css_rule_serialized(void* rule);
+void* web_css_rule_declarations(void* rule);
+void web_css_font_face_descriptors_create(void* descriptors);
+void web_css_page_descriptors_create(void* descriptors);
+void web_css_function_descriptors_create(void* descriptors);
 }
 
-void CSSRule::visit_edges(GC::Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_parent_style_sheet);
-    visitor.visit(m_parent_rule);
+// NB: What the implementation of the rules in Rust asks of the C++ code of LibWeb.
+extern "C" {
+void* web_css_rule_create_declarations(void* rule);
+FlatPtr web_css_declarations_serialized(void* declarations);
+NativeRuleList const* web_css_style_sheet_native_rules(void* sheet);
+FlatPtr web_css_selector_list_text(void const* selectors, void* sheet);
+void* web_css_style_sheet_import_rule(void* sheet, u64 identity);
+void web_css_style_sheet_disconnect_font_faces(void* sheet, NativeRule const* rule);
+void web_css_style_sheet_rules_changed(void* sheet);
+void web_css_counter_style_rule_changed(void* rule);
+void web_css_font_feature_values_rule_clear_caches(void* rule);
 }
 
-// https://www.w3.org/TR/cssom/#dom-cssrule-type
-WebIDL::UnsignedShort CSSRule::type_for_bindings() const
+static StyleSheetState& state_of_sheet(void* sheet)
 {
-    // NOTE: Types that aren't defined in the spec must return 0.
-    // To do this, we arbitrarily make non-spec ones start at 100.
-    auto type = to_underlying(m_type);
-    if (type >= 100)
-        return 0;
-    return type;
+    return static_cast<CSSStyleSheet*>(sheet)->state();
 }
 
-// https://www.w3.org/TR/cssom/#dom-cssrule-csstext
-Utf16String CSSRule::css_text() const
+CSSRule::Type CSSRule::type() const
 {
-    // The cssText attribute must return a serialization of the CSS rule.
-    return serialized();
+    return Parser::ValueParserFFI::rust_rule_type(native_handle());
 }
 
-// https://www.w3.org/TR/cssom/#dom-cssrule-csstext
-void CSSRule::set_css_text(Utf16View)
+NativeRule const* CSSRule::native_handle() const
 {
-    // On setting the cssText attribute must do nothing.
+    return web_css_rule_native(const_cast<CSSRule*>(this));
 }
 
-void CSSRule::set_parent_rule(CSSRule* parent_rule)
+CSSRule* CSSRule::parent_rule() const
 {
-    clear_caches();
-    m_parent_rule = parent_rule;
-
-    if (parent_rule == nullptr)
-        set_parent_style_sheet(nullptr);
-    else
-        set_parent_style_sheet(parent_rule->parent_style_sheet());
-    clear_caches();
+    return static_cast<CSSRule*>(web_css_rule_parent_rule(const_cast<CSSRule*>(this)));
 }
 
-void CSSRule::set_parent_style_sheet(CSSStyleSheet* parent_style_sheet)
+StyleSheetState* CSSRule::parent_style_sheet() const
 {
-    clear_caches();
-    m_parent_style_sheet = parent_style_sheet;
-    clear_caches();
+    auto* sheet = web_css_rule_parent_style_sheet(const_cast<CSSRule*>(this));
+    return sheet ? &state_of_sheet(sheet) : nullptr;
 }
 
-void CSSRule::dump(StringBuilder& builder, int indent_levels) const
+// NB: Read from the native rule when asked, as only DevTools asks.
+Optional<SourcePosition> CSSRule::source_location() const
 {
-    dump_indent(builder, indent_levels);
-    builder.appendff("{}:\n", class_name());
+    auto payload = native_rule().payload();
+    if (!payload.has_source_position)
+        return {};
+    VERIFY(payload.start_line <= NumericLimits<u32>::max());
+    VERIFY(payload.start_column <= NumericLimits<u32>::max());
+    return SourcePosition { static_cast<u32>(payload.start_line), static_cast<u32>(payload.start_column) };
 }
 
-void CSSRule::clear_caches()
+Utf16String CSSRule::serialized() const
 {
-    m_cached_layer_name.clear();
+    return Utf16String::adopt_raw(web_css_rule_serialized(const_cast<CSSRule*>(this)));
 }
 
-Utf16FlyString CSSRule::parent_layer_internal_qualified_name_slow_case() const
+GC::Ref<CSSStyleDeclaration> CSSRule::declarations() const
 {
-    Vector<Utf16FlyString> layer_names;
-    for (auto* rule = parent_rule(); rule; rule = rule->parent_rule()) {
-        switch (rule->type()) {
-        case Type::Import:
-            // @import is only a parent to style sheets, not to rules directly. It's handled below this loop.
+    auto* declarations = web_css_rule_declarations(const_cast<CSSRule*>(this));
+    return *static_cast<CSSStyleDeclaration*>(static_cast<GC::Cell*>(declarations));
+}
+
+static GC::Ref<CSSStyleDeclaration> create_rust_descriptors(AtRuleID at_rule, Parser::ValueParserFFI::FfiDescriptorBlock const* block, void (*create_owner)(void* descriptors))
+{
+    auto descriptors = CSSDescriptors::create(at_rule, RustDescriptorBlock { Parser::ValueParserFFI::rust_descriptor_block_retain(block) });
+    create_owner(static_cast<GC::Cell*>(descriptors.ptr()));
+    return descriptors;
+}
+
+void* web_css_rule_create_declarations(void* cell)
+{
+    using namespace Parser::ValueParserFFI;
+
+    auto& rule = *static_cast<CSSRule*>(cell);
+    auto native_rule = rule.native_rule();
+    auto payload = native_rule.payload();
+
+    auto declarations = [&]() -> GC::Ref<CSSStyleDeclaration> {
+        switch (native_rule.type()) {
+        case CSSRule::Type::Style:
+            return CSSStyleProperties::create(RustDeclarationBlock { rust_rule_declarations(native_rule.handle()) });
+        case CSSRule::Type::NestedDeclarations:
+        case CSSRule::Type::Margin:
+            return CSSStyleProperties::create(RustDeclarationBlock { rust_declaration_block_retain(payload.declarations) });
+        case CSSRule::Type::Keyframe:
+            return CSSStyleProperties::create(RustDeclarationBlock { rust_keyframe_declarations(payload.keyframe) });
+        case CSSRule::Type::PositionTry:
+            return CSSPositionTryDescriptors::create(RustDeclarationBlock { rust_declaration_block_retain(payload.declarations) });
+        case CSSRule::Type::FontFace:
+            return create_rust_descriptors(AtRuleID::FontFace, payload.descriptors, web_css_font_face_descriptors_create);
+        case CSSRule::Type::Page:
+            return create_rust_descriptors(AtRuleID::Page, payload.descriptors, web_css_page_descriptors_create);
+        case CSSRule::Type::FunctionDeclarations:
+            return create_rust_descriptors(AtRuleID::Function, payload.descriptors, web_css_function_descriptors_create);
+        default:
             VERIFY_NOT_REACHED();
-            break;
-
-        case Type::LayerBlock: {
-            auto& layer_block = as<CSSLayerBlockRule>(*rule);
-            layer_names.append(layer_block.internal_name());
-            break;
         }
+    }();
+    declarations->set_parent_rule(rule);
+    return static_cast<GC::Cell*>(declarations.ptr());
+}
 
-            // Ignore everything else
-            // Note that LayerStatement cannot have child rules so we still ignore it here.
-        case Type::Container:
-        case Type::CounterStyle:
-        case Type::LayerStatement:
-        case Type::Style:
-        case Type::Media:
-        case Type::FontFace:
-        case Type::FontFeatureValues:
-        case Type::Function:
-        case Type::FunctionDeclarations:
-        case Type::Keyframes:
-        case Type::Keyframe:
-        case Type::Namespace:
-        case Type::Supports:
-        case Type::NestedDeclarations:
-        case Type::Property:
-        case Type::Page:
-        case Type::Margin:
-        case Type::Scope:
-            break;
-        }
-    }
+FlatPtr web_css_declarations_serialized(void* declarations)
+{
+    return static_cast<CSSStyleDeclaration*>(static_cast<GC::Cell*>(declarations))->serialized().into_raw();
+}
 
-    // If this style sheet is owned by a rule, include its qualified layer name.
-    if (m_parent_style_sheet && m_parent_style_sheet->owner_rule()) {
-        if (auto* import = as_if<CSSImportRule>(*m_parent_style_sheet->owner_rule())) {
-            // https://drafts.csswg.org/css-cascade-5/#at-import
-            // The layer is added to the layer order even if the import fails to load the stylesheet, but is subject to
-            // any import conditions (just as if declared by an @layer rule wrapped in the appropriate conditional
-            // group rules).
-            if (auto layer_name = import->internal_layer_name(); layer_name.has_value() && import->matches()) {
-                layer_names.append(layer_name.release_value());
-                auto parent_qualified_layer_name = m_parent_style_sheet->owner_rule()->parent_layer_internal_qualified_name();
-                if (!parent_qualified_layer_name.is_empty())
-                    layer_names.append(move(parent_qualified_layer_name));
-            }
-        }
-    }
+NativeRuleList const* web_css_style_sheet_native_rules(void* sheet)
+{
+    return state_of_sheet(sheet).native_rules().handle();
+}
 
-    Utf16StringBuilder builder;
-    bool first = true;
-    for (auto const& layer_name : layer_names.in_reverse()) {
-        if (!first)
-            builder.append_ascii('.');
-        first = false;
-        builder.append(layer_name);
-    }
-    auto qualified_name = builder.to_string();
-    return Utf16FlyString::from_utf16(qualified_name.utf16_view());
+FlatPtr web_css_selector_list_text(void const* selectors, void* sheet)
+{
+    auto list = selector_list_from_rust(static_cast<SelectorFFI::RustParsedSelectorList const*>(selectors));
+    return serialize_a_group_of_selectors(list, sheet ? &state_of_sheet(sheet) : nullptr).into_raw();
+}
+
+void* web_css_style_sheet_import_rule(void* sheet, u64 identity)
+{
+    auto* import = state_of_sheet(sheet).import_for_rule(identity);
+    return import ? &import->cssom_rule() : nullptr;
+}
+
+void web_css_style_sheet_disconnect_font_faces(void* sheet, NativeRule const* rule)
+{
+    state_of_sheet(sheet).disconnect_font_faces_in_rule(RustRule { rule });
+}
+
+void web_css_style_sheet_rules_changed(void* sheet)
+{
+    state_of_sheet(sheet).recalculate_rule_caches();
+}
+
+void web_css_counter_style_rule_changed(void* cell)
+{
+    auto& rule = *static_cast<CSSRule*>(cell);
+    auto* parent_style_sheet = rule.parent_style_sheet();
+
+    if (!parent_style_sheet)
+        return;
+
+    parent_style_sheet->for_each_owning_style_scope([&](StyleScope& style_scope) {
+        style_scope.invalidate_counter_style_cache();
+    });
+    record_style_rule_declarations_changed(rule);
+}
+
+void web_css_font_feature_values_rule_clear_caches(void* rule)
+{
+    static_cast<CSSFontFeatureValuesRule*>(rule)->clear_caches();
 }
 
 }

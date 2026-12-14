@@ -18,8 +18,8 @@
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
 #include <LibCore/AnonymousBuffer.h>
-#include <LibCore/Proxy.h>
 #include <LibIPC/Attachment.h>
+#include <LibIPC/BufferCopiedOnReceipt.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/File.h>
 #include <LibURL/Origin.h>
@@ -74,11 +74,11 @@ ErrorOr<void> encode(Encoder& encoder, Utf16FlyString const& value)
 template<>
 ErrorOr<void> encode(Encoder& encoder, Utf16View const& value)
 {
-    TRY(encoder.encode(value.has_ascii_storage()));
+    TRY(encoder.encode(value.has_latin1_storage()));
     TRY(encoder.encode_size(value.length_in_code_units()));
 
-    if (value.has_ascii_storage()) {
-        TRY(encoder.append(value.bytes().data(), value.length_in_code_units()));
+    if (value.has_latin1_storage()) {
+        TRY(encoder.append(value.latin1_span().data(), value.length_in_code_units()));
     } else {
         VERIFY(!Checked<size_t>::multiplication_would_overflow(value.length_in_code_units(), sizeof(char16_t)));
         TRY(encoder.append(reinterpret_cast<u8 const*>(value.utf16_span().data()), value.length_in_code_units() * sizeof(char16_t)));
@@ -110,13 +110,23 @@ ErrorOr<void> encode(Encoder& encoder, JsonValue const& value)
 template<>
 ErrorOr<void> encode(Encoder& encoder, AK::Duration const& value)
 {
-    return encoder.encode(value.to_nanoseconds());
+    auto seconds = value.to_floored_seconds();
+    auto nanoseconds = (value - AK::Duration::from_seconds(seconds)).to_nanoseconds();
+    TRY(encoder.encode(seconds));
+    TRY(encoder.encode(static_cast<u32>(nanoseconds)));
+    return {};
 }
 
 template<>
 ErrorOr<void> encode(Encoder& encoder, UnixDateTime const& value)
 {
     return encoder.encode(value.nanoseconds_since_epoch());
+}
+
+template<>
+ErrorOr<void> encode(Encoder& encoder, MonotonicTime const& value)
+{
+    return encoder.encode(value.nanoseconds());
 }
 
 template<>
@@ -136,17 +146,20 @@ template<>
 ErrorOr<void> encode(Encoder& encoder, URL::URL const& value)
 {
     TRY(encoder.encode(value.serialize()));
+    TRY(encoder.encode(value.blob_url_entry()));
+    return {};
+}
 
-    if (!value.blob_url_entry().has_value())
-        return encoder.encode(false);
-
-    TRY(encoder.encode(true));
-
-    auto const& entry = value.blob_url_entry().value();
-
-    TRY(encoder.encode(entry.object));
+template<>
+ErrorOr<void> encode(Encoder& encoder, URL::BlobURLEntry const& entry)
+{
+    // NB: The entry's object stays in this process. Only the origin and the token are sent, and the receiver asks the
+    //     user agent's blob URL store for the object by token.
+    auto const* blob = entry.object.get_pointer<URL::BlobURLEntry::Blob>();
+    TRY(encoder.encode(blob != nullptr));
+    if (blob)
+        TRY(encoder.encode(blob->token));
     TRY(encoder.encode(entry.environment.origin));
-
     return {};
 }
 
@@ -176,12 +189,24 @@ ErrorOr<void> encode(Encoder& encoder, URL::Host const& host)
 }
 
 template<>
+ErrorOr<void> encode(Encoder& encoder, URL::OpaqueHost const& opaque_host)
+{
+    return encoder.encode(opaque_host.value);
+}
+
+template<>
 ErrorOr<void> encode(Encoder& encoder, File const& file)
 {
+#if defined(AK_OS_WINDOWS)
+    auto attachment = file.take_attachment();
+    VERIFY(attachment.is_valid());
+    TRY(encoder.append_attachment(move(attachment)));
+#else
     int fd = file.take_fd();
     VERIFY(fd >= 0);
 
     TRY(encoder.append_attachment(Attachment::from_fd(fd)));
+#endif
     return {};
 }
 
@@ -197,34 +222,17 @@ ErrorOr<void> encode(Encoder& encoder, Core::AnonymousBuffer const& buffer)
     TRY(encoder.encode(buffer.is_valid()));
 
     if (buffer.is_valid()) {
-        TRY(encoder.encode_size(buffer.size()));
-        TRY(encoder.encode(TRY(IPC::File::clone_fd(buffer.fd()))));
+        TRY(encoder.encode(static_cast<u64>(buffer.size())));
+        TRY(encoder.encode(IPC::File::adopt_handle(TRY(buffer.handle().duplicate()))));
     }
 
     return {};
 }
 
 template<>
-ErrorOr<void> encode(Encoder& encoder, Core::ProxyData const& proxy)
+ErrorOr<void> encode(Encoder& encoder, BufferCopiedOnReceipt const& buffer)
 {
-    TRY(encoder.encode(proxy.type));
-    TRY(encoder.encode(proxy.host_ipv4));
-    TRY(encoder.encode(proxy.port));
-    return {};
-}
-
-template<>
-ErrorOr<void> encode(Encoder& encoder, URL::BlobURLEntry::Blob const& blob)
-{
-    TRY(encoder.encode(blob.type));
-    TRY(encoder.encode(blob.data));
-    return {};
-}
-
-template<>
-ErrorOr<void> encode(Encoder&, URL::BlobURLEntry::MediaSource const&)
-{
-    return {};
+    return encoder.encode(buffer.buffer());
 }
 
 }

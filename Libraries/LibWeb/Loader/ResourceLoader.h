@@ -7,74 +7,90 @@
 
 #pragma once
 
+#include <AK/Atomic.h>
 #include <AK/ByteString.h>
-#include <AK/Function.h>
+#include <AK/HashMap.h>
 #include <AK/HashTable.h>
+#include <AK/Utf16String.h>
 #include <LibCore/EventReceiver.h>
 #include <LibCore/ImmutableBytes.h>
+#include <LibFetch/Fetch/Engine/NetworkLoadRequest.h>
+#include <LibFetch/Fetch/Engine/NetworkLoader.h>
 #include <LibGC/Function.h>
+#include <LibGC/Root.h>
 #include <LibHTTP/HeaderList.h>
-#include <LibRequests/CameFromCache.h>
+#include <LibRequests/CacheState.h>
 #include <LibRequests/Forward.h>
+#include <LibRequests/NetworkError.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
 #include <LibRequests/RequestTimingInfo.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/Loader/NavigatorCompatibilityMode.h>
+#include <LibWebCommon/Fetch/Engine/Ids.h>
+#include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
 
 namespace Web {
 
+WEB_API String network_error_description(Requests::NetworkError);
+
+// Each agent has a loader of its own, which holds its connections to the RequestServer and its requests, and only its
+// thread can use it. The static settings are the process's.
 class WEB_API ResourceLoader : public Core::EventReceiver {
     C_OBJECT_ABSTRACT(ResourceLoader)
 
 public:
-    static void initialize(GC::Heap&, NonnullRefPtr<Requests::RequestClient>);
+    static void initialize(GC::Heap&);
     static bool is_initialized();
+
+    // Forgets the loader of this agent, once its requests are stopped.
+    static void shut_down();
     static ResourceLoader& the();
 
-    void set_client(NonnullRefPtr<Requests::RequestClient>);
+    static void set_proxy_autoconfig_url(URL::URL);
+    static Optional<URL::URL> const& proxy_autoconfig_url();
 
-    using OnHeadersReceived = GC::Function<void(Requests::Request*, HTTP::HeaderList const& response_headers, Optional<u32> status_code, Optional<String> const& reason_phrase, Optional<Core::ImmutableBytes> javascript_bytecode, Optional<u64> javascript_bytecode_cache_vary_key, Requests::CameFromCache came_from_cache)>;
-    using OnDataReceived = GC::Function<void(Requests::ResponseData data)>;
-    using OnCachedBodyAvailable = GC::Function<void(Core::ImmutableBytes data)>;
-    using OnComplete = GC::Function<void(bool success, Requests::RequestTimingInfo const& timing_info, Optional<StringView> error_message)>;
+    // Route requests through their top-level site's client, falling back to the server with no site
+    // for requests without a site or without a client for that site.
+    void set_client(Optional<Utf16String> const& top_level_site, NonnullRefPtr<Requests::RequestClient>);
 
-    RefPtr<Requests::Request> load(LoadRequest&, GC::Root<OnHeadersReceived>, GC::Root<OnDataReceived>, GC::Root<OnCachedBodyAvailable>, GC::Root<OnComplete>, Requests::RequestClient::KeepAliveForTransfer = Requests::RequestClient::KeepAliveForTransfer::No);
+    using OnHeadersReceived = Fetch::Engine::NetworkLoader::OnHeadersReceived;
+    using OnDataReceived = Fetch::Engine::NetworkLoader::OnDataReceived;
+    using OnCachedBodyAvailable = Fetch::Engine::NetworkLoader::OnCachedBodyAvailable;
+    using NetworkRequestEnd = Fetch::Engine::NetworkLoader::NetworkRequestEnd;
+    using OnComplete = Fetch::Engine::NetworkLoader::OnComplete;
 
-    RefPtr<Requests::RequestClient>& request_client() { return m_request_client; }
+    // A request keeps roots into the heap of the agent that made it.
+    void stop_all_requests();
 
-    void prefetch_dns(URL::URL const&, URL::URL const& source_url);
-    void preconnect(URL::URL const&, URL::URL const& source_url);
+    // The callbacks hold the cells they use in roots.
+    // The page, if any, decides whether content blocking applies and reads local files.
+    RefPtr<Fetch::Engine::NetworkTransportHandle> load(Fetch::Engine::NetworkLoadRequest&, GC::Ptr<Page>, OnHeadersReceived, OnDataReceived, OnCachedBodyAvailable, OnComplete, Requests::RequestClient::TransferLease = Requests::RequestClient::TransferLease::No);
 
-    Function<void()> on_load_counter_change;
+    RefPtr<Requests::RequestClient> request_client_for(Optional<HTTP::NetworkIsolationKey> const&) const;
+    RefPtr<Requests::RequestClient> request_client_for_top_level_site(Optional<Utf16String> const&) const;
 
-    int pending_loads() const { return m_pending_loads; }
+    // Sites with clients, excluding the server with no site.
+    Vector<Utf16String> top_level_sites() const;
+    RefPtr<Requests::RequestClient> take_client_for_testing(Optional<Utf16String> const& top_level_site);
 
-    static void try_store_hsts_policy_for_url(Page&, URL::URL const&, StringView header_value);
-    static bool is_known_hsts_host(Page&, String const& host);
+    void prefetch_dns(GC::Ptr<DOM::Document>, URL::URL const&, URL::URL const& source_url);
+    void preconnect(GC::Ptr<DOM::Document>, URL::URL const&, URL::URL const& source_url);
 
-    String const& user_agent() const { return m_user_agent; }
-    void set_user_agent(String user_agent) { m_user_agent = move(user_agent); }
+    static bool is_preloaded_hsts_host(String const& host);
 
-    String const& platform() const { return m_platform; }
-    void set_platform(String platform) { m_platform = move(platform); }
+    // Calls back with true when no RequestServer serves the key's requests.
+    void look_up_known_hsts_host(Optional<HTTP::NetworkIsolationKey> const&, String const& host, Function<void(bool is_known)> on_answer);
 
-    Vector<String> const& preferred_languages() const { return m_preferred_languages; }
-    void set_preferred_languages(Vector<String> preferred_languages)
-    {
-        m_preferred_languages = move(preferred_languages);
-        VERIFY(!m_preferred_languages.is_empty());
-    }
-
-    NavigatorCompatibilityMode navigator_compatibility_mode() { return m_navigator_compatibility_mode; }
-    void set_navigator_compatibility_mode(NavigatorCompatibilityMode mode) { m_navigator_compatibility_mode = mode; }
-
-    bool enable_global_privacy_control() const { return m_enable_global_privacy_control; }
-    void set_enable_global_privacy_control(bool enable) { m_enable_global_privacy_control = enable; }
+    // The engine the navigator claims to be. A process-wide setting, readable before the loader exists: the bindings
+    // consult it while they build a realm's global object.
+    static NavigatorCompatibilityMode navigator_compatibility_mode() { return s_navigator_compatibility_mode; }
+    static void set_navigator_compatibility_mode(NavigatorCompatibilityMode);
 
 private:
-    explicit ResourceLoader(GC::Heap&, NonnullRefPtr<Requests::RequestClient>);
+    explicit ResourceLoader(GC::Heap&);
+
+    RefPtr<Requests::RequestClient>& ensure_client_for(Optional<Utf16String> const& top_level_site);
 
     struct FileLoadResult {
         ReadonlyBytes data;
@@ -82,27 +98,35 @@ private:
         Requests::RequestTimingInfo timing_info {};
     };
     template<typename FileHandler, typename ErrorHandler>
-    void handle_file_load_request(LoadRequest& request, FileHandler on_file, ErrorHandler on_error);
+    void handle_file_load_request(Fetch::Engine::NetworkLoadRequest& request, GC::Ptr<Page>, FileHandler on_file, ErrorHandler on_error);
     template<typename ResourceHandler, typename ErrorHandler>
-    void handle_about_load_request(LoadRequest const& request, ResourceHandler on_resource, ErrorHandler on_error);
+    void handle_about_load_request(Fetch::Engine::NetworkLoadRequest const& request, ResourceHandler on_resource, ErrorHandler on_error);
     template<typename ResourceHandler, typename ErrorHandler>
-    void handle_resource_load_request(LoadRequest const& request, ResourceHandler on_resource, ErrorHandler on_error);
+    void handle_resource_load_request(Fetch::Engine::NetworkLoadRequest const& request, ResourceHandler on_resource, ErrorHandler on_error);
 
-    RefPtr<Requests::Request> start_network_request(LoadRequest const&, Requests::RequestClient::KeepAliveForTransfer);
-    void handle_network_response_headers(LoadRequest const&, HTTP::HeaderList const&);
+    RefPtr<Requests::Request> start_network_request(Fetch::Engine::NetworkLoadRequest const&, Requests::RequestClient::TransferLease);
     void finish_network_request(NonnullRefPtr<Requests::Request>);
-
-    int m_pending_loads { 0 };
 
     GC::Heap& m_heap;
     RefPtr<Requests::RequestClient> m_request_client;
+    HashMap<Utf16String, RefPtr<Requests::RequestClient>> m_site_request_clients;
     HashTable<NonnullRefPtr<Requests::Request>> m_active_requests;
 
-    String m_user_agent;
-    String m_platform;
-    Vector<String> m_preferred_languages = { "en"_string };
-    NavigatorCompatibilityMode m_navigator_compatibility_mode;
-    bool m_enable_global_privacy_control { false };
+    static Atomic<NavigatorCompatibilityMode, AK::MemoryOrder::memory_order_relaxed> s_navigator_compatibility_mode;
+};
+
+// Loads a fetch's network requests through its agent's resource loader, for the fetch's page.
+class PageNetworkLoader final : public Fetch::Engine::NetworkLoader {
+public:
+    [[nodiscard]] static NonnullRefPtr<PageNetworkLoader> create(Page&);
+
+    virtual bool can_load() const override;
+    virtual RefPtr<Fetch::Engine::NetworkTransportHandle> load(Fetch::Engine::NetworkLoadRequest&, OnHeadersReceived, OnDataReceived, OnCachedBodyAvailable, OnComplete, Requests::RequestClient::TransferLease) override;
+
+private:
+    explicit PageNetworkLoader(Page&);
+
+    GC::Root<Page> m_page;
 };
 
 }

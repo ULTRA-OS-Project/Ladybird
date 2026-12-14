@@ -161,13 +161,6 @@ Optional<Node> AccessibilityWalkerActor::parent_of_accessibility_node(Node const
     return Node { .node = parent_node, .identifier = move(identifier), .tab = tab.release_nonnull() };
 }
 
-Optional<Node> AccessibilityWalkerActor::root_accessibility_node_for(WeakPtr<AccessibilityWalkerActor> const& weak_walker)
-{
-    if (auto walker = weak_walker.strong_ref())
-        return walker->root_accessibility_node();
-    return {};
-}
-
 Optional<Node> AccessibilityWalkerActor::root_accessibility_node()
 {
     auto tab = m_tab.strong_ref();
@@ -219,6 +212,7 @@ AccessibilityNodeActor const& AccessibilityWalkerActor::actor_for_node(JsonObjec
     }
 
     auto& node_actor = devtools().register_actor<AccessibilityNodeActor>(identifier, *this);
+    add_child_actor(node_actor);
     m_node_actors.set(identifier, node_actor);
 
     return node_actor;

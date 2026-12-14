@@ -17,6 +17,9 @@ namespace Web::UIEvents::EventNames {
     __ENUMERATE_UI_EVENT(auxclick)           \
     __ENUMERATE_UI_EVENT(beforeinput)        \
     __ENUMERATE_UI_EVENT(click)              \
+    __ENUMERATE_UI_EVENT(compositionend)     \
+    __ENUMERATE_UI_EVENT(compositionstart)   \
+    __ENUMERATE_UI_EVENT(compositionupdate)  \
     __ENUMERATE_UI_EVENT(contextmenu)        \
     __ENUMERATE_UI_EVENT(dblclick)           \
     __ENUMERATE_UI_EVENT(gotpointercapture)  \
@@ -43,6 +46,10 @@ namespace Web::UIEvents::EventNames {
     __ENUMERATE_UI_EVENT(pointerup)          \
     __ENUMERATE_UI_EVENT(resize)             \
     __ENUMERATE_UI_EVENT(textInput)          \
+    __ENUMERATE_UI_EVENT(touchcancel)        \
+    __ENUMERATE_UI_EVENT(touchend)           \
+    __ENUMERATE_UI_EVENT(touchmove)          \
+    __ENUMERATE_UI_EVENT(touchstart)         \
     __ENUMERATE_UI_EVENT(wheel)
 
 #define __ENUMERATE_UI_EVENT(name) extern WEB_API Utf16FlyString const& name;

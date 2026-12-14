@@ -208,7 +208,13 @@ impl<'a> Lexer<'a> {
                         .trim_start_matches("0x")
                         .trim_start_matches("0X")
                         .replace('_', "");
-                    let value = i64::from_str_radix(&digits, radix).map_err(|_| {
+                    // Hexadecimal literals spell bit patterns, so they may set the sign bit.
+                    let value = if radix == 16 {
+                        u64::from_str_radix(&digits, radix).map(|value| value as i64)
+                    } else {
+                        i64::from_str_radix(&digits, radix)
+                    };
+                    let value = value.map_err(|_| {
                         Diagnostic::new(
                             self.filename,
                             SourceSpan {
@@ -376,6 +382,26 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let mut profiling = false;
+        while self.current().kind == TokenKind::At {
+            self.advance();
+            let (annotation, span) = self.consume_identifier("inline function annotation")?;
+            if annotation != "profiling" {
+                return Err(Diagnostic::new(
+                    self.filename,
+                    span,
+                    format!("unknown inline function annotation '@{annotation}'"),
+                ));
+            }
+            if return_type.is_some() {
+                return Err(Diagnostic::new(
+                    self.filename,
+                    span,
+                    "a @profiling inline function cannot return a value",
+                ));
+            }
+            profiling = true;
+        }
         let body = if return_type.is_some() {
             self.parse_value_block()?
         } else {
@@ -385,6 +411,7 @@ impl<'a> Parser<'a> {
             name,
             parameters,
             return_type,
+            profiling,
             span: SourceSpan {
                 start,
                 end: body.span.end,
@@ -406,7 +433,16 @@ impl<'a> Parser<'a> {
             let (annotation, span) = self.consume_identifier("handler annotation")?;
             match annotation.as_str() {
                 "cold" => temperature = BlockTemperature::Cold,
-                "terminator" => {}
+                "terminator" | "fallthrough" | "fallback" => {}
+                // The bytecode metadata reads the opcode a raw-bytes handler
+                // dispatches on; the handler body does not depend on it.
+                "opcode" => {
+                    self.consume(TokenKind::LeftParen, "'('")?;
+                    while self.current().kind != TokenKind::RightParen {
+                        self.advance();
+                    }
+                    self.consume(TokenKind::RightParen, "')'")?;
+                }
                 _ => {
                     return Err(Diagnostic::new(
                         self.filename,
@@ -539,23 +575,22 @@ impl<'a> Parser<'a> {
             self.consume(TokenKind::Colon, "':'")?;
             self.consume(TokenKind::Colon, "':'")?;
             self.consume_keyword("Type")?;
-            Type::U32
+            Type::U8
         } else if matches!(
             name.as_str(),
-            "ArgumentsKind"
-                | "EnvironmentMode"
-                | "FunctionNamePrefix"
+            "EnvironmentShapeCacheIndex"
                 | "IdentifierTableIndex"
-                | "IteratorHint"
                 | "ObjectPropertyIteratorCacheIndex"
                 | "ObjectShapeCacheIndex"
                 | "PropertyKeyTableIndex"
-                | "RegexTableIndex"
                 | "StringTableIndex"
                 | "TemplateObjectCacheIndex"
         ) {
             Type::U32
-        } else if name == "PutKind" {
+        } else if matches!(
+            name.as_str(),
+            "ArgumentsKind" | "EnvironmentMode" | "FunctionNamePrefix" | "IteratorHint" | "PutKind"
+        ) {
             Type::U8
         } else {
             let constructor = match name.as_str() {
@@ -583,7 +618,7 @@ impl<'a> Parser<'a> {
             self.advance();
             self.consume(TokenKind::RightBracket, "']'")?;
             if ty == Type::Operand {
-                ty = Type::U32;
+                ty = Type::U8;
             }
             ty = Type::Sequence(Box::new(ty));
         }
@@ -632,13 +667,19 @@ impl<'a> Parser<'a> {
             self.advance();
             if self.at_keyword("let") {
                 self.advance();
+                let mutable = if self.at_keyword("mut") {
+                    self.advance();
+                    true
+                } else {
+                    false
+                };
                 if self.current().kind == TokenKind::LeftParen {
                     return self.error("tuple return bindings use '[...]'");
                 }
                 if self.at_keyword("Value") {
-                    return self.parse_value_refinement(start);
+                    return self.parse_value_refinement(start, mutable);
                 }
-                return self.parse_fallible_binding(start);
+                return self.parse_fallible_binding(start, mutable);
             }
             let condition = self.parse_expression()?;
             self.consume_keyword("else")?;
@@ -665,6 +706,12 @@ impl<'a> Parser<'a> {
         }
         if self.at_keyword("let") {
             self.advance();
+            let mutable = if self.at_keyword("mut") {
+                self.advance();
+                true
+            } else {
+                false
+            };
             if self.at_keyword("Value") {
                 return self.error("refutable bindings use 'guard let'");
             }
@@ -672,7 +719,7 @@ impl<'a> Parser<'a> {
                 return self.error("tuple return bindings use '[...]'");
             }
             if self.current().kind == TokenKind::LeftBracket {
-                let pattern = self.parse_tuple_pattern()?;
+                let pattern = self.parse_tuple_pattern(mutable)?;
                 self.consume(TokenKind::Equals, "'='")?;
                 let initializer = self.parse_expression()?;
                 let end = self.consume(TokenKind::Semicolon, "';'")?.span.end;
@@ -691,6 +738,9 @@ impl<'a> Parser<'a> {
                     .get(self.index + 1)
                     .is_some_and(|token| matches!(token.kind, TokenKind::DoublePipe | TokenKind::Pipe))
             {
+                if mutable {
+                    return self.error("a continuation binding cannot be mutable");
+                }
                 self.advance();
                 let parameters = if self.current().kind == TokenKind::DoublePipe {
                     self.advance();
@@ -751,7 +801,7 @@ impl<'a> Parser<'a> {
             let end = self.consume(TokenKind::Semicolon, "';'")?.span.end;
             return Ok(Statement::new(
                 StatementKind::Let {
-                    pattern: Pattern::Binding { name, ty },
+                    pattern: Pattern::Binding { name, ty, mutable },
                     initializer,
                 },
                 SourceSpan { start, end },
@@ -891,7 +941,7 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    fn parse_tuple_pattern(&mut self) -> Result<Pattern, Diagnostic> {
+    fn parse_tuple_pattern(&mut self, mutable: bool) -> Result<Pattern, Diagnostic> {
         self.consume(TokenKind::LeftBracket, "'['")?;
         let mut patterns = Vec::new();
         loop {
@@ -899,7 +949,11 @@ impl<'a> Parser<'a> {
             patterns.push(if name == "_" {
                 Pattern::Wildcard
             } else {
-                Pattern::Binding { name, ty: None }
+                Pattern::Binding {
+                    name,
+                    ty: None,
+                    mutable,
+                }
             });
             if self.current().kind != TokenKind::Comma {
                 break;
@@ -913,9 +967,9 @@ impl<'a> Parser<'a> {
         Ok(Pattern::Tuple(patterns))
     }
 
-    fn parse_fallible_binding(&mut self, start: SourceLocation) -> Result<Statement, Diagnostic> {
+    fn parse_fallible_binding(&mut self, start: SourceLocation, mutable: bool) -> Result<Statement, Diagnostic> {
         let pattern = if self.current().kind == TokenKind::LeftBracket {
-            self.parse_tuple_pattern()?
+            self.parse_tuple_pattern(mutable)?
         } else {
             let (name, _) = self.consume_identifier("binding name")?;
             let ty = if self.current().kind == TokenKind::Colon {
@@ -924,7 +978,7 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            Pattern::Binding { name, ty }
+            Pattern::Binding { name, ty, mutable }
         };
         self.consume(TokenKind::Equals, "'='")?;
         let initializer = self.parse_expression()?;
@@ -967,7 +1021,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_value_refinement(&mut self, start: SourceLocation) -> Result<Statement, Diagnostic> {
+    fn parse_value_refinement(&mut self, start: SourceLocation, mutable: bool) -> Result<Statement, Diagnostic> {
         self.consume_keyword("Value")?;
         self.consume(TokenKind::LeftAngle, "'<'")?;
         let (refined_type, _) = self.consume_identifier("refined Value type")?;
@@ -990,6 +1044,7 @@ impl<'a> Parser<'a> {
                     binding: Some(Box::new(Pattern::Binding {
                         name: binding,
                         ty: None,
+                        mutable,
                     })),
                 },
                 initializer: value,
@@ -1234,18 +1289,24 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_value_match_pattern(&mut self) -> Result<(String, Option<String>), Diagnostic> {
+    fn parse_value_match_pattern(&mut self) -> Result<(String, Option<String>, bool), Diagnostic> {
         self.consume_keyword("Value")?;
         self.consume(TokenKind::LeftAngle, "'<'")?;
         let (representation, _) = self.consume_identifier("Value representation")?;
         self.consume(TokenKind::RightAngle, "'>'")?;
         if self.current().kind != TokenKind::LeftParen {
-            return Ok((representation, None));
+            return Ok((representation, None, false));
         }
         self.consume(TokenKind::LeftParen, "'('")?;
+        let mutable = if self.at_keyword("mut") {
+            self.advance();
+            true
+        } else {
+            false
+        };
         let (binding, _) = self.consume_identifier("pattern binding")?;
         self.consume(TokenKind::RightParen, "')'")?;
-        Ok((representation, Some(binding)))
+        Ok((representation, Some(binding), mutable))
     }
 
     fn parse_value_match_arms(
@@ -1254,7 +1315,7 @@ impl<'a> Parser<'a> {
     ) -> Result<(Vec<ValueMatchArm>, ValueMatchFallback), Diagnostic> {
         let mut arms = Vec::new();
         while !self.at_keyword("_") {
-            let (representation, binding) = self.parse_value_match_pattern()?;
+            let (representation, binding, binding_mutable) = self.parse_value_match_pattern()?;
             self.consume(TokenKind::FatArrow, "'=>'")?;
             let temperature = self.parse_block_temperature()?;
             let body = if value_producing {
@@ -1265,6 +1326,7 @@ impl<'a> Parser<'a> {
             arms.push(ValueMatchArm {
                 representation,
                 binding,
+                binding_mutable,
                 temperature,
                 body,
             });
@@ -1675,6 +1737,27 @@ handler Mod(lhs: Value, rhs: Value) {
     }
 
     #[test]
+    fn parses_mutable_bindings() {
+        let handler = parse_handler(
+            "handler Mutate(value: i32) { let mut scalar = value; let mut [lhs, rhs] = pair(value); dispatch_next; }",
+        );
+        assert!(matches!(
+            handler.body.statements[0].kind,
+            StatementKind::Let {
+                pattern: Pattern::Binding { mutable: true, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            handler.body.statements[1].kind,
+            StatementKind::Let {
+                pattern: Pattern::Tuple(ref patterns),
+                ..
+            } if patterns.iter().all(|pattern| matches!(pattern, Pattern::Binding { mutable: true, .. }))
+        ));
+    }
+
+    #[test]
     fn rejects_legacy_declaration_and_binding_syntax() {
         let cases = [
             ("macro check() {}", "expected 'specialize', 'inline fn', or 'handler'"),
@@ -1719,7 +1802,7 @@ handler Mod(lhs: Value, rhs: Value) {
         let program = parse(
             "test.flap",
             "
-specialize Increment() + JumpLessThan(rhs: Int32);
+specialize JumpLessThan(rhs: Int32);
 handler Increment(dst: inout Operand) { dispatch_next; }
 ",
         )
@@ -2078,9 +2161,9 @@ handler Sub(lhs: i32, rhs: i32) {
 
     #[test]
     fn parses_single_byte_mutations_without_panicking() {
-        let seed = b"handler Add(lhs: i32, rhs: i32) { let value = lhs + rhs; assert_nonzero(value); dispatch_next; }";
+        let seed = b"handler Add(lhs: i32, rhs: i32) { let value = lhs + rhs; assert(value != 0); dispatch_next; }";
         for index in 0..seed.len() {
-            for replacement in [b' ', b'\n', b'{', b'}', b'(', b')', b';', b'0', b'a'] {
+            for replacement in *b" \n{}();0a" {
                 let mut mutated = seed.to_vec();
                 mutated[index] = replacement;
                 let source = std::str::from_utf8(&mutated).unwrap();

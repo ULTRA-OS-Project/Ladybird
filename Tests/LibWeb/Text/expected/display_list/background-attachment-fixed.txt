@@ -1,16 +1,15 @@
 AccumulatedVisualContext Tree:
-  [0] transform=[1,0,0,1,0,0] origin=(0,0) (ViewportPaintable(Viewport<#document>))
-    [1] scroll (PaintableWithLines(BlockContainer<PRE>#out))
-      [2] scroll_compensation(node_index=1)
+  spatial:
+    [s0] transform=[1,0,0,1,0,0] origin=(0,0) (Viewport<#document>)
+  effects:
+    [e0 in s0] effects=[]
+
+ScrollNodes:
+ScrollNode scroll_node_index=s1 parent_scroll_node_index=s0 scrollport_rect=[0,0 800x600] min_scroll_offset=[0,0] max_scroll_offset=[0,613] is_viewport=true
+
+Layers (for a window server that shows tiles and filters what is below layers):
+  [L0] base space=viewport
 
 DisplayList:
-SaveLayer@0
-  CompositorWheelHitTestTarget@0 target_scroll_node_index=1 rect=[0,0 800x600]
-  CompositorScrollNode@0 scroll_node_index=1 parent_scroll_node_index=0 scrollport_rect=[0,0 800x600] max_scroll_offset=[0,613] is_viewport=true
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=1 rect=[0,0 800x1213]
-  Save@1
-    PaintLinearGradient@2 rect=[0,0 800x600]
-  Restore@1
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=1 rect=[0,13 800x1200]
-Restore@0
+L0 PaintLinearGradient@s0/e0 gradient_rect=[0,0 800x600] gradient_angle=180 color_stops=[rgb(0, 128, 0) 0, rgb(0, 0, 255) 1] repeat_length=1 interpolation_method={rectangular_color_space=Srgb} inline_clips=[clip=[0,0 800x1213] in s1] owner=BlockContainer<HTML> phase=background
 

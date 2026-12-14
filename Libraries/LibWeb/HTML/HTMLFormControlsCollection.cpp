@@ -27,18 +27,30 @@ static bool radio_node_list_element_matches_name(DOM::Element const& element, Ut
 
 GC_DEFINE_ALLOCATOR(HTMLFormControlsCollection);
 
-GC::Ref<HTMLFormControlsCollection> HTMLFormControlsCollection::create(DOM::ParentNode& root, Scope scope, HTMLFormElement& form, Function<bool(DOM::Element const&)> filter)
+GC::Ref<HTMLFormControlsCollection> HTMLFormControlsCollection::create(DOM::ParentNode& root, Scope scope, HTMLFormElement& form, Filter filter)
 {
-    return GC::Heap::the().allocate<HTMLFormControlsCollection>(root, scope, form, move(filter));
+    return GC::Heap::the().allocate<HTMLFormControlsCollection>(root, scope, form, filter);
 }
 
-HTMLFormControlsCollection::HTMLFormControlsCollection(DOM::ParentNode& root, Scope scope, HTMLFormElement& form, Function<bool(DOM::Element const&)> filter)
-    : DOM::HTMLCollection(root, scope, move(filter))
+HTMLFormControlsCollection::HTMLFormControlsCollection(DOM::ParentNode& root, Scope scope, HTMLFormElement& form, Filter filter)
+    : DOM::HTMLCollection(root, scope, filter, AttributeInvalidationType::FormControls, Kind::FormControls)
     , m_form(form)
 {
+    keep_elements_in_own_order();
 }
 
 HTMLFormControlsCollection::~HTMLFormControlsCollection() = default;
+
+void HTMLFormControlsCollection::collect_elements_into(GC::RootVector<GC::Ref<DOM::Node>>& elements) const
+{
+    // OPTIMIZATION: A form keeps its associated elements in tree order, so the collection is filtered from those
+    //               rather than from a walk of the whole tree the form is in.
+    for (auto const& node : form_associated_elements_in_tree_order(*m_form)) {
+        auto& element = as<DOM::Element>(*node);
+        if (element_matches_filter(element))
+            elements.append(element);
+    }
+}
 
 void HTMLFormControlsCollection::visit_edges(GC::Cell::Visitor& visitor)
 {
@@ -66,7 +78,7 @@ Variant<Empty, GC::Ref<DOM::Element>, GC::Ref<RadioNodeList>> HTMLFormControlsCo
             multiple_matching = true;
             break;
         }
-        matching_element = element;
+        matching_element = element.ptr();
     }
 
     if (!matching_element)
@@ -79,13 +91,15 @@ Variant<Empty, GC::Ref<DOM::Element>, GC::Ref<RadioNodeList>> HTMLFormControlsCo
     //    RadioNodeList object are those that have either an id attribute or a name attribute equal to name. The nodes in the RadioNodeList object must be sorted in tree
     //    order. Return that RadioNodeList object.
     auto name_copy = Utf16String::from_utf16(name);
-    return RadioNodeList::create(root(), DOM::LiveNodeList::Scope::Descendants, [name = move(name_copy)](auto const& node) {
+    auto filter = GC::create_function(heap(), GC::captures(*this, move(name_copy)), [](HTMLFormControlsCollection const& collection, Utf16String const& name, DOM::Node const& node) {
         if (!is<DOM::Element>(node))
             return false;
 
         auto const& element = as<DOM::Element>(node);
-        return radio_node_list_element_matches_name(element, radio_node_list_name_view(name));
+        return collection.element_matches_filter(element)
+            && radio_node_list_element_matches_name(element, radio_node_list_name_view(name));
     });
+    return RadioNodeList::create(root(), DOM::LiveNodeList::Scope::Descendants, filter, DOM::LiveNodeList::Kind::FormControls);
 }
 
 }

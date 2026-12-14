@@ -1,0 +1,323 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <LibTest/TestCase.h>
+#include <UI/Qt/SelectDropdown.h>
+
+#include <QApplication>
+#include <QKeyEvent>
+#include <QListWidget>
+#include <QPointer>
+#include <QTimer>
+#include <QWidget>
+
+namespace {
+
+struct Report {
+    int calls { 0 };
+    Optional<u32> selected_item_id;
+};
+
+void record_reports(Ladybird::SelectDropdown& dropdown, Report& report)
+{
+    dropdown.on_closed = [&report](Optional<u32> const& selected_item_id) {
+        ++report.calls;
+        report.selected_item_id = selected_item_id;
+    };
+}
+
+Vector<Web::HTML::SelectItem> three_options()
+{
+    Vector<Web::HTML::SelectItem> items;
+    items.append(Web::HTML::SelectItemOption { .id = 1, .selected = true, .label = "Alpha"_utf16 });
+    items.append(Web::HTML::SelectItemOption { .id = 2, .label = "Bravo"_utf16 });
+    items.append(Web::HTML::SelectItemOption { .id = 3, .label = "Charlie"_utf16 });
+    return items;
+}
+
+void send_key(QWidget& widget, int key)
+{
+    QKeyEvent press { QEvent::KeyPress, key, Qt::NoModifier };
+    QApplication::sendEvent(&widget, &press);
+    QKeyEvent release { QEvent::KeyRelease, key, Qt::NoModifier };
+    QApplication::sendEvent(&widget, &release);
+}
+
+// open() runs the menu's own event loop until the menu closes, so the interaction is queued before the call and runs
+// from inside that loop.
+template<typename Interaction>
+void open_and_interact(Ladybird::SelectDropdown& dropdown, Vector<Web::HTML::SelectItem> const& items, Interaction interaction)
+{
+    bool interacted = false;
+    QTimer::singleShot(0, &dropdown, [&] {
+        interacted = true;
+        EXPECT(dropdown.isVisible());
+        interaction();
+    });
+    dropdown.open(QPoint { 10, 10 }, 100, items);
+    EXPECT(interacted);
+    EXPECT(!dropdown.isVisible());
+}
+
+}
+
+TEST_CASE(escape_with_an_item_highlighted_reports_no_choice)
+{
+    QWidget web_view;
+    web_view.resize(800, 600);
+    web_view.show();
+
+    Ladybird::SelectDropdown dropdown(&web_view);
+    Report report;
+    record_reports(dropdown, report);
+
+    open_and_interact(dropdown, three_options(), [&] {
+        send_key(dropdown, Qt::Key_Down);
+        EXPECT(dropdown.activeAction());
+        send_key(dropdown, Qt::Key_Escape);
+    });
+
+    EXPECT_EQ(report.calls, 1);
+    EXPECT(!report.selected_item_id.has_value());
+}
+
+TEST_CASE(escape_with_nothing_highlighted_reports_no_choice)
+{
+    QWidget web_view;
+    web_view.resize(800, 600);
+    web_view.show();
+
+    Ladybird::SelectDropdown dropdown(&web_view);
+    Report report;
+    record_reports(dropdown, report);
+
+    open_and_interact(dropdown, three_options(), [&] {
+        EXPECT(!dropdown.activeAction());
+        send_key(dropdown, Qt::Key_Escape);
+    });
+
+    EXPECT_EQ(report.calls, 1);
+    EXPECT(!report.selected_item_id.has_value());
+}
+
+TEST_CASE(hiding_the_menu_with_an_item_highlighted_reports_no_choice)
+{
+    QWidget web_view;
+    web_view.resize(800, 600);
+    web_view.show();
+
+    Ladybird::SelectDropdown dropdown(&web_view);
+    Report report;
+    record_reports(dropdown, report);
+
+    // The window deactivating is one of the ways a menu goes away from the outside; hide() stands in for all of them.
+    open_and_interact(dropdown, three_options(), [&] {
+        dropdown.setActiveAction(dropdown.actions()[1]);
+        dropdown.hide();
+    });
+
+    EXPECT_EQ(report.calls, 1);
+    EXPECT(!report.selected_item_id.has_value());
+}
+
+TEST_CASE(choosing_an_item_reports_its_id)
+{
+    QWidget web_view;
+    web_view.resize(800, 600);
+    web_view.show();
+
+    Ladybird::SelectDropdown dropdown(&web_view);
+    Report report;
+    record_reports(dropdown, report);
+
+    open_and_interact(dropdown, three_options(), [&] {
+        dropdown.setActiveAction(dropdown.actions()[2]);
+        send_key(dropdown, Qt::Key_Return);
+    });
+
+    EXPECT_EQ(report.calls, 1);
+    EXPECT(report.selected_item_id.has_value());
+    EXPECT_EQ(report.selected_item_id.value(), 3u);
+}
+
+TEST_CASE(choosing_an_item_inside_a_group_reports_its_id)
+{
+    QWidget web_view;
+    web_view.resize(800, 600);
+    web_view.show();
+
+    Ladybird::SelectDropdown dropdown(&web_view);
+    Report report;
+    record_reports(dropdown, report);
+
+    Vector<Web::HTML::SelectItem> items;
+    items.append(Web::HTML::SelectItemOption { .id = 1, .selected = true, .label = "Top"_utf16 });
+    items.append(Web::HTML::SelectItemSeparator {});
+    Vector<Web::HTML::SelectItemOption> grouped_options;
+    grouped_options.append(Web::HTML::SelectItemOption { .id = 2, .label = "First"_utf16 });
+    grouped_options.append(Web::HTML::SelectItemOption { .id = 3, .label = "Second"_utf16 });
+    items.append(Web::HTML::SelectItemOptionGroup { .label = "Group"_utf16, .items = move(grouped_options) });
+
+    open_and_interact(dropdown, items, [&] {
+        // The menu holds: Top, a separator, the group's disabled title, First, Second.
+        auto actions = dropdown.actions();
+        EXPECT(actions.size() == 5);
+        dropdown.setActiveAction(actions[4]);
+        send_key(dropdown, Qt::Key_Return);
+    });
+
+    EXPECT_EQ(report.calls, 1);
+    EXPECT(report.selected_item_id.has_value());
+    EXPECT_EQ(report.selected_item_id.value(), 3u);
+}
+
+TEST_CASE(closing_without_reporting_reports_nothing)
+{
+    QWidget web_view;
+    web_view.resize(800, 600);
+    web_view.show();
+
+    Ladybird::SelectDropdown dropdown(&web_view);
+    Report report;
+    record_reports(dropdown, report);
+
+    open_and_interact(dropdown, three_options(), [&] {
+        dropdown.setActiveAction(dropdown.actions()[0]);
+        dropdown.close_without_reporting();
+    });
+    EXPECT_EQ(report.calls, 0);
+
+    // The next menu reports again as normal.
+    open_and_interact(dropdown, three_options(), [&] {
+        send_key(dropdown, Qt::Key_Escape);
+    });
+    EXPECT_EQ(report.calls, 1);
+    EXPECT(!report.selected_item_id.has_value());
+}
+
+TEST_CASE(deleting_the_dropdown_while_it_is_open_reports_nothing)
+{
+    QWidget web_view;
+    web_view.resize(800, 600);
+    web_view.show();
+
+    auto* dropdown = new Ladybird::SelectDropdown(&web_view);
+    QPointer guard { dropdown };
+    Report report;
+    record_reports(*dropdown, report);
+
+    // A deferred deletion requested from inside the menu's event loop runs in that loop, as when a tab closes.
+    QTimer::singleShot(0, dropdown, [&] {
+        dropdown->setActiveAction(dropdown->actions()[1]);
+        dropdown->deleteLater();
+    });
+    dropdown->open(QPoint { 10, 10 }, 100, three_options());
+
+    EXPECT(guard.isNull());
+    EXPECT_EQ(report.calls, 0);
+}
+
+TEST_CASE(long_dropdown_limits_its_height_and_keeps_the_last_option_reachable)
+{
+    QWidget web_view;
+    web_view.resize(800, 600);
+    web_view.show();
+    Ladybird::SelectDropdown dropdown(&web_view);
+    Report report;
+    record_reports(dropdown, report);
+
+    int maximum_height = 0;
+    open_and_interact(dropdown, three_options(), [&] {
+        int row_height = dropdown.actionGeometry(dropdown.actions().first()).height();
+        maximum_height = dropdown.height() + 17 * row_height;
+        dropdown.close();
+    });
+    report = {};
+    for (auto count : { 25u, 250u }) {
+        Vector<Web::HTML::SelectItem> items;
+        for (u32 id = 1; id <= count; ++id)
+            items.append(Web::HTML::SelectItemOption { .id = id, .label = Utf16String::formatted("Option {}", id) });
+
+        open_and_interact(dropdown, items, [&] {
+            EXPECT(dropdown.height() <= maximum_height);
+            auto* target = QApplication::focusWidget();
+            if (!target || !dropdown.isAncestorOf(target))
+                target = &dropdown;
+            send_key(*target, Qt::Key_End);
+            if (auto* view = dropdown.findChild<QListWidget*>())
+                EXPECT(view->viewport()->rect().contains(view->visualItemRect(view->currentItem()).center()));
+            send_key(*target, Qt::Key_Return);
+            if (dropdown.isVisible())
+                dropdown.close();
+        });
+        EXPECT(report.selected_item_id == count);
+    }
+    EXPECT_EQ(report.calls, 2);
+}
+
+TEST_CASE(canceling_a_long_dropdown_preserves_the_selected_option_and_reports_no_choice)
+{
+    QWidget web_view;
+    web_view.show();
+    Ladybird::SelectDropdown dropdown(&web_view);
+    Report report;
+    record_reports(dropdown, report);
+
+    Vector<Web::HTML::SelectItem> items;
+    for (u32 id = 0; id < 40; ++id)
+        items.append(Web::HTML::SelectItemOption { .id = id, .selected = id == 39, .label = Utf16String::formatted("Option {}", id) });
+
+    open_and_interact(dropdown, items, [&] {
+        auto* list = dropdown.findChild<QListWidget*>();
+        if (!list) {
+            FAIL("Expected a scrollable option list");
+            dropdown.close();
+            return;
+        }
+        EXPECT_EQ(list->currentRow(), 39);
+        EXPECT(list->viewport()->rect().contains(list->visualItemRect(list->currentItem()).center()));
+        send_key(*list, Qt::Key_Escape);
+        EXPECT(!dropdown.isVisible());
+        if (dropdown.isVisible())
+            dropdown.close();
+    });
+    EXPECT_EQ(report.calls, 1);
+    EXPECT(!report.selected_item_id.has_value());
+}
+
+TEST_CASE(labels_show_their_ampersands)
+{
+    QWidget web_view;
+    web_view.resize(800, 600);
+    web_view.show();
+    Ladybird::SelectDropdown dropdown(&web_view);
+
+    Vector<Web::HTML::SelectItemOption> grouped_options;
+    grouped_options.append(Web::HTML::SelectItemOption { .id = 2, .label = "A&B"_utf16 });
+    Vector<Web::HTML::SelectItem> items;
+    items.append(Web::HTML::SelectItemOption { .id = 1, .label = "Tom & Jerry"_utf16 });
+    items.append(Web::HTML::SelectItemOptionGroup { .label = "Q&A"_utf16, .items = move(grouped_options) });
+
+    open_and_interact(dropdown, items, [&] {
+        // A menu shows a doubled ampersand as one.
+        auto actions = dropdown.actions();
+        EXPECT_EQ(actions[0]->text(), "Tom && Jerry");
+        EXPECT_EQ(actions[1]->text(), "Q&&A");
+        EXPECT_EQ(actions[2]->text(), "    A&&B");
+        dropdown.close();
+    });
+
+    for (u32 id = 3; id <= 25; ++id)
+        items.append(Web::HTML::SelectItemOption { .id = id, .label = Utf16String::formatted("Option {}", id) });
+    open_and_interact(dropdown, items, [&] {
+        auto* list = dropdown.findChild<QListWidget*>();
+        VERIFY(list);
+        EXPECT_EQ(list->item(0)->text(), "Tom & Jerry");
+        EXPECT_EQ(list->item(1)->text(), "Q&A");
+        EXPECT_EQ(list->item(2)->text(), "    A&B");
+        dropdown.close();
+    });
+}

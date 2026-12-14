@@ -1,44 +1,38 @@
 set(SOURCES
     AffineTransform.cpp
     Bitmap.cpp
-    BitmapExport.cpp
     BitmapSequence.cpp
     CMYKBitmap.cpp
-    CanvasCommandList.cpp
-    CanvasCommandPlayer.cpp
     Color.cpp
     ColorConversion.cpp
     ColorSpace.cpp
-    CornerRadii.cpp
     Cursor.cpp
-    Filter.cpp
+    Font/FaceDescription.cpp
     Font/Font.cpp
+    Font/FontCatalog.cpp
     Font/FontDatabase.cpp
     Font/FontSupport.cpp
+    Font/FontTable.cpp
     Font/FontVariationSettings.cpp
     Font/PathFontProvider.cpp
+    Font/SharedFontProvider.cpp
+    Font/SystemFallbackFonts.cpp
+    Font/SystemFontMatcher.cpp
     Font/Typeface.cpp
-    Font/TypefaceSkia.cpp
     Font/WOFF/Loader.cpp
     Font/WOFF2/Loader.cpp
     FontCascadeList.cpp
-    GradientPainting.cpp
-    Gradients.cpp
-    Matrix4x4.cpp
+    GainMap.cpp
+    GlyphOutlines.cpp
+    DrmRenderNode.cpp
+    GpuDeviceIdentity.cpp
+    LinuxDmaBufHandle.cpp
     DecodedImageFrame.cpp
-    ImageFormats/BMPWriter.cpp
+    RustProcessState.cpp
     ImageFormats/JPEGWriter.cpp
     ImageFormats/PNGWriter.cpp
-    ImageFormats/WebPSharedLossless.cpp
-    ImageFormats/WebPWriter.cpp
-    ImageFormats/WebPWriterLossless.cpp
-    PaintStyle.cpp
-    Painter.cpp
-    PainterSkia.cpp
-    PaintingSurface.cpp
     Palette.cpp
-    Path.cpp
-    PathSkia.cpp
+    PathData.cpp
     Point.cpp
     Rect.cpp
     SharedImage.cpp
@@ -46,17 +40,13 @@ set(SOURCES
     ShareableBitmap.cpp
     ShapeFeature.cpp
     Size.cpp
-    SkiaBackendContext.cpp
-    SkiaUtils.cpp
     SystemTheme.cpp
     TextLayout.cpp
-    Triangle.cpp
-    VectorGraphic.cpp
     YUVData.cpp
 )
 
 if (APPLE)
-    list(APPEND SOURCES MetalContext.mm)
+    list(APPEND SOURCES Font/TypefaceCoreText.cpp MetalContext.mm VideoSurfaceImage.mm)
 endif()
 
 if (HAS_DIRECTX)
@@ -64,51 +54,71 @@ if (HAS_DIRECTX)
 endif()
 
 if (HAS_VULKAN)
-    list(APPEND SOURCES SkiaVulkanMemoryAllocator.cpp VulkanContext.cpp VulkanImage.cpp)
+    list(APPEND SOURCES ImportedYCbCrVulkanImage.cpp VulkanContext.cpp VulkanImage.cpp)
+    if (USE_VULKAN_DMABUF_IMAGES)
+        list(APPEND SOURCES GBMAllocation.cpp)
+    endif()
 endif()
 
 if (HAS_FONTCONFIG)
-    list(APPEND SOURCES Font/GlobalFontConfig.cpp)
+    list(APPEND SOURCES Font/GlobalFontConfig.cpp Font/SystemFontMatcherFontconfig.cpp)
+elseif (APPLE)
+    list(APPEND SOURCES Font/SystemFontMatcherCoreText.cpp)
+elseif (WIN32)
+    list(APPEND SOURCES Font/SystemFontMatcherDirectWrite.cpp)
+else()
+    list(APPEND SOURCES Font/SystemFontMatcherNone.cpp)
 endif()
+
+compile_ipc(Point.ipc PointCodecs.h)
+compile_ipc(Rect.ipc RectCodecs.h)
+compile_ipc(Size.ipc SizeCodecs.h)
 
 ladybird_lib(LibGfx gfx)
 
-target_link_libraries(LibGfx PRIVATE LibCompress LibCore LibCrypto LibFileSystem LibTextCodec LibIPC LibSync LibUnicode)
+target_link_libraries(LibGfx PRIVATE LibCore LibCrypto LibFileSystem LibTextCodec LibIPC LibUnicode)
 
-target_link_libraries(LibGfx PRIVATE PkgConfig::WOFF2 JPEG::JPEG PNG::PNG skia harfbuzz)
+target_link_libraries(LibGfx PRIVATE JPEG::JPEG harfbuzz)
 
-import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libgfx_rust FEATURES allocator FFI_HEADER RustFFI.h)
+import_rust_crate(
+    MANIFEST_PATH Rust/Cargo.toml
+    CRATE_NAME libgfx_rust
+    FEATURES allocator
+    FFI_HEADER RustFFI.h
+    KEEP_SYMBOLS ladybird_gfx_register_rust_crate_copy
+)
+# The crate calls HarfBuzz and leaves linking it to whatever links the crate, so that a process has one HarfBuzz. The
+# imports of the crates that bundle a copy of this one link it too. They take the library alone, not the include
+# directories of HarfBuzz, which only C++ that includes its headers needs.
+target_link_libraries(libgfx_rust INTERFACE $<LINK_ONLY:harfbuzz>)
 target_link_libraries(LibGfx PRIVATE libgfx_rust)
 
 if (HAS_FONTCONFIG)
     target_link_libraries(LibGfx PRIVATE Fontconfig::Fontconfig)
 endif()
 
-if (NOT ANDROID)
-    # FIXME: Build vcpkg libraries with clang-cl so they can also build in sanitize.
-    # https://github.com/LadybirdBrowser/ladybird/issues/5224
-    if (WIN32 AND ENABLE_ADDRESS_SANITIZER)
-        # We have to disable ASAN for the full target as fixing the issue in the initial SkiaBackendContext.cpp TU
-        #  alone causes transitive issues in other TUs that depend on it
-        target_compile_options(LibGfx PRIVATE -fno-sanitize=address)
-    endif()
-endif()
-
 if (APPLE)
-    target_link_libraries(LibCore PUBLIC "-framework Metal")
-    target_link_libraries(LibCore PUBLIC "-framework Accelerate")
+    target_link_libraries(LibGfx PRIVATE "-framework Metal" "-framework Accelerate" "-framework CoreFoundation" "-framework CoreGraphics" "-framework CoreText")
 endif()
 
 if (HAS_DIRECTX)
     target_link_libraries(LibGfx PRIVATE d3d12 dxgi d3dcompiler)
+    ladybird_delay_load(LibGfx d3d12.dll dxgi.dll)
+endif()
+
+if (WIN32)
+    target_link_libraries(LibGfx PRIVATE dwrite)
+    ladybird_delay_load(LibGfx dwrite.dll)
 endif()
 
 if (HAS_VULKAN)
-    target_link_libraries(LibCore PUBLIC Vulkan::Vulkan Vulkan::Headers)
-    target_link_libraries(LibGfx PRIVATE GPUOpen::VulkanMemoryAllocator)
+    # Public LibGfx headers include <vulkan/vulkan.h>.
+    target_link_libraries(LibGfx PUBLIC Vulkan::Headers)
+    target_link_libraries(LibGfx PRIVATE Vulkan::Vulkan)
 
     if (USE_VULKAN_DMABUF_IMAGES)
         pkg_check_modules(LibDRM REQUIRED libdrm)
         target_include_directories(LibGfx PUBLIC ${LibDRM_INCLUDE_DIRS})
+        target_link_libraries(LibGfx PRIVATE ${CMAKE_DL_LIBS})
     endif()
 endif()

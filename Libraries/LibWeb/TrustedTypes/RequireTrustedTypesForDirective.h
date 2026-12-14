@@ -6,9 +6,9 @@
 
 #pragma once
 
-#include <LibJS/Runtime/Object.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/Directive.h>
+#include <LibWeb/Forward.h>
 #include <LibWeb/TrustedTypes/InjectionSink.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Directive.h>
 
 namespace Web::TrustedTypes {
 
@@ -25,22 +25,14 @@ enum class IncludeReportOnlyPolicies {
     No
 };
 
-// https://www.w3.org/TR/trusted-types/#require-trusted-types-for-csp-directive
-class RequireTrustedTypesForDirective final : public ContentSecurityPolicy::Directives::Directive {
-    GC_CELL(RequireTrustedTypesForDirective, ContentSecurityPolicy::Directives::Directive)
-    GC_DECLARE_ALLOCATOR(RequireTrustedTypesForDirective);
+// https://www.w3.org/TR/trusted-types/#require-trusted-types-for-pre-navigation-check
+ContentSecurityPolicy::Directives::Directive::Result require_trusted_types_for_pre_navigation_check(Fetch::Infrastructure::Request&);
 
-public:
-    ~RequireTrustedTypesForDirective() override = default;
+// NB: These take the relevant settings object of the global object.
+bool does_sink_require_trusted_types(HTML::EnvironmentSettingsObject&, Utf16View, IncludeReportOnlyPolicies);
 
-    Result pre_navigation_check(GC::Ref<Fetch::Infrastructure::Request>, NavigationType, GC::Ref<ContentSecurityPolicy::Policy const>) const override;
+ContentSecurityPolicy::Directives::Directive::Result should_sink_type_mismatch_violation_be_blocked_by_content_security_policy(HTML::EnvironmentSettingsObject& global_settings_object, Utf16View sink, Utf16View sink_group, Utf16String source);
 
-private:
-    RequireTrustedTypesForDirective(Utf16FlyString name, Vector<Utf16String> value);
-};
-
-bool does_sink_require_trusted_types(JS::Object&, Utf16View, IncludeReportOnlyPolicies);
-
-ContentSecurityPolicy::Directives::Directive::Result should_sink_type_mismatch_violation_be_blocked_by_content_security_policy(JS::Object& global, TrustedTypes::InjectionSink sink, Utf16View sink_group, Utf16String source);
+ContentSecurityPolicy::Directives::Directive::Result should_trusted_type_policy_creation_be_blocked_by_content_security_policy(HTML::EnvironmentSettingsObject& reporting_settings_object, HTML::EnvironmentSettingsObject& global_settings_object, Utf16String const& policy_name, ReadonlySpan<Utf16String> created_policy_names);
 
 }

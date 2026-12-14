@@ -7,10 +7,7 @@
 #include <AK/Math.h>
 #include <AK/Optional.h>
 #include <LibGfx/AffineTransform.h>
-#include <LibGfx/Quad.h>
 #include <LibGfx/Rect.h>
-#include <LibIPC/Decoder.h>
-#include <LibIPC/Encoder.h>
 
 namespace Gfx {
 
@@ -37,11 +34,6 @@ float AffineTransform::x_translation() const
 float AffineTransform::y_translation() const
 {
     return f();
-}
-
-FloatPoint AffineTransform::translation() const
-{
-    return { x_translation(), y_translation() };
 }
 
 AffineTransform& AffineTransform::scale(float sx, float sy)
@@ -133,26 +125,6 @@ AffineTransform& AffineTransform::rotate_radians(float radians)
     return *this;
 }
 
-float AffineTransform::determinant() const
-{
-    return a() * d() - b() * c();
-}
-
-Optional<AffineTransform> AffineTransform::inverse() const
-{
-    auto det = determinant();
-    if (det == 0)
-        return {};
-    return AffineTransform {
-        d() / det,
-        -b() / det,
-        -c() / det,
-        a() / det,
-        (c() * f() - d() * e()) / det,
-        (b() * e() - a() * f()) / det,
-    };
-}
-
 void AffineTransform::map(float unmapped_x, float unmapped_y, float& mapped_x, float& mapped_y) const
 {
     mapped_x = a() * unmapped_x + c() * unmapped_y + e();
@@ -230,16 +202,6 @@ IntRect AffineTransform::map(IntRect const& rect) const
     return enclosing_int_rect(map(FloatRect(rect)));
 }
 
-Quad<float> AffineTransform::map_to_quad(Rect<float> const& rect) const
-{
-    return {
-        map(rect.top_left()),
-        map(rect.top_right()),
-        map(rect.bottom_right()),
-        map(rect.bottom_left()),
-    };
-}
-
 float AffineTransform::rotation() const
 {
     auto rotation = AK::atan2(b(), a());
@@ -258,34 +220,6 @@ Matrix<4, float> AffineTransform::to_matrix() const
         0.f, 0.f, 1.f, 0.f,
         0.f, 0.f, 0.f, 1.f
     };
-}
-
-}
-
-namespace IPC {
-
-template<>
-ErrorOr<void> encode(Encoder& encoder, Gfx::AffineTransform const& transform)
-{
-    TRY(encoder.encode(transform.a()));
-    TRY(encoder.encode(transform.b()));
-    TRY(encoder.encode(transform.c()));
-    TRY(encoder.encode(transform.d()));
-    TRY(encoder.encode(transform.e()));
-    TRY(encoder.encode(transform.f()));
-    return {};
-}
-
-template<>
-ErrorOr<Gfx::AffineTransform> decode(Decoder& decoder)
-{
-    auto a = TRY(decoder.decode<float>());
-    auto b = TRY(decoder.decode<float>());
-    auto c = TRY(decoder.decode<float>());
-    auto d = TRY(decoder.decode<float>());
-    auto e = TRY(decoder.decode<float>());
-    auto f = TRY(decoder.decode<float>());
-    return Gfx::AffineTransform { a, b, c, d, e, f };
 }
 
 }

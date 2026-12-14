@@ -34,11 +34,16 @@ public:
     void write_test_output(TestWebView const&);
     bool write_helper_process_output();
 
+    // A worker's thread goes away when no test is looking at it any more, so the run as a whole fails if one crashes.
+    size_t crashed_worker_count() const { return m_crashed_worker_count; }
+
     TestRunCapture(TestRunCapture const&) = delete;
     TestRunCapture& operator=(TestRunCapture const&) = delete;
 
 private:
     struct ViewOutputCapture {
+        AK_ALLOC_WITH_KMALLOC;
+
         CaptureFile output;
         pid_t web_content_pid { -1 };
         RefPtr<Core::Notifier> stdout_notifier;
@@ -51,10 +56,10 @@ private:
     };
 
     struct HelperOutputCapture {
+        AK_ALLOC_WITH_KMALLOC;
+
         WebView::ProcessType type;
         pid_t pid { 0 };
-        OwnPtr<Core::File> stdout_reader;
-        OwnPtr<Core::File> stderr_reader;
         RefPtr<Core::Notifier> stdout_notifier;
         RefPtr<Core::Notifier> stderr_notifier;
     };
@@ -65,19 +70,26 @@ private:
         Optional<int> original_fd;
     };
 
+    enum class TeeStream : u8 {
+        StandardOutput,
+        StandardError,
+    };
+
     ViewOutputCapture* output_capture_for_view(TestWebView const&);
-    void log_helper_message(HelperOutputSource, int tee_fd, StringView);
+    void tee(TeeStream, StringView);
+    void log_helper_message(HelperOutputSource, TeeStream, StringView);
     void restore_stderr();
     void setup_output_capture_for_helper_process(WebView::Process&);
     void setup_output_capture_for_view(TestWebView&, ViewOutputCapture&);
-    void consume_helper_capture(pid_t pid);
-    void close_view_capture_notifiers(pid_t pid);
+    void consume_helper_capture(WebView::Process&);
+    void consume_view_capture(WebView::Process&);
     void destroy_view_capture_of(TestWebView const& view);
 
     Function<void(WebView::Process&&, Optional<int> exit_status)> m_previous_on_process_exited;
     HashMap<TestWebView const*, NonnullOwnPtr<ViewOutputCapture>> m_test_output_captures;
     HashMap<pid_t, NonnullOwnPtr<HelperOutputCapture>> m_helper_output_captures;
     CaptureFile m_helper_output;
+    size_t m_crashed_worker_count { 0 };
     Optional<HelperOutputSource> m_last_helper_source;
     UnixDateTime m_run_started_at;
     BrowserStderrCapture m_stderr_capture;

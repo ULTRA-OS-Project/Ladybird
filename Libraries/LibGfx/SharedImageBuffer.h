@@ -10,6 +10,7 @@
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
 #include <LibGfx/Bitmap.h>
+#include <LibGfx/PixelRange.h>
 #include <LibGfx/SharedImage.h>
 
 #ifdef AK_OS_MACOS
@@ -22,14 +23,20 @@ class SharedImageBuffer {
     AK_MAKE_NONCOPYABLE(SharedImageBuffer);
 
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     static SharedImageBuffer create(IntSize);
-    static SharedImageBuffer import_from_shared_image(SharedImage);
+    static ErrorOr<SharedImageBuffer> try_create(IntSize, PixelRange = PixelRange::Standard);
+    static ErrorOr<SharedImageBuffer> import_from_shared_image(SharedImage);
+    // Fails where import_from_shared_image() would, without importing anything.
+    static ErrorOr<void> check_can_import(SharedImage const&);
 
     SharedImageBuffer(SharedImageBuffer&&);
     SharedImageBuffer& operator=(SharedImageBuffer&&);
     ~SharedImageBuffer();
 
     SharedImage export_shared_image() const;
+    PixelRange pixel_range() const { return m_pixel_range; }
 
     NonnullRefPtr<Bitmap> bitmap() const
     {
@@ -48,12 +55,12 @@ public:
 
 private:
 #ifdef AK_OS_MACOS
-    SharedImageBuffer(Core::IOSurfaceHandle&&, NonnullRefPtr<Bitmap>);
+    SharedImageBuffer(Core::IOSurfaceHandle&&, RefPtr<Bitmap>, PixelRange = PixelRange::Standard);
     Core::IOSurfaceHandle m_iosurface_handle;
 #else
     explicit SharedImageBuffer(NonnullRefPtr<Bitmap>);
 #    ifdef USE_VULKAN_DMABUF_IMAGES
-    SharedImageBuffer(NonnullRefPtr<Bitmap>, LinuxDmaBufHandle&&);
+    SharedImageBuffer(RefPtr<Bitmap>, LinuxDmaBufHandle&&);
     Optional<LinuxDmaBufHandle> m_linux_dmabuf_handle;
 #    endif
 #    ifdef USE_DIRECTX
@@ -62,6 +69,7 @@ private:
 #    endif
 #endif
     RefPtr<Bitmap> m_bitmap;
+    PixelRange m_pixel_range { PixelRange::Standard };
 };
 
 }

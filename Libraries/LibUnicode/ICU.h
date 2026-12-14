@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Array.h>
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/SourceLocation.h>
@@ -21,6 +22,7 @@
 #include <unicode/stringpiece.h>
 #include <unicode/uiter.h>
 #include <unicode/uloc.h>
+#include <unicode/ulocdata.h>
 #include <unicode/unistr.h>
 #include <unicode/utypes.h>
 #include <unicode/uversion.h>
@@ -33,12 +35,23 @@ class TimeZone;
 class TimeZoneNames;
 U_NAMESPACE_END
 
+template<DerivedFrom<icu::UMemory> T>
+constexpr bool AllocatedWithSystemAllocator<T> = true;
+
 namespace Unicode {
 
+// Cache entries, returned references, and lazy ICU objects are confined to the calling thread.
 class LocaleData {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     static Optional<LocaleData&> for_locale(StringView locale);
-    static Utf16String canonicalize(StringView locale);
+    static Optional<LocaleData&> for_locale(Utf16View const& locale);
+
+    // The data of the locale, or of the default locale where the locale isn't one ICU can parse, such as the raw value
+    // of an element's lang attribute can be.
+    static LocaleData& for_locale_or_default(Utf16View const& locale);
+    static Optional<Utf16String> canonicalize(StringView locale);
 
     ALWAYS_INLINE icu::Locale& locale() { return m_locale; }
 
@@ -47,9 +60,10 @@ public:
 
     icu::NumberingSystem& numbering_system();
 
-    icu::DateTimePatternGenerator& date_time_pattern_generator();
+    Optional<icu::DateTimePatternGenerator&> date_time_pattern_generator();
 
     icu::TimeZoneNames& time_zone_names();
+    icu::UnicodeString const& quotation_mark(ULocaleDataDelimiterType);
 
     Optional<DigitalFormat> const& digital_format() { return m_digital_format; }
     void set_digital_format(DigitalFormat digital_format) { m_digital_format = move(digital_format); }
@@ -66,10 +80,14 @@ private:
     OwnPtr<icu::DateTimePatternGenerator> m_date_time_pattern_generator;
     OwnPtr<icu::TimeZoneNames> m_time_zone_names;
     Optional<DigitalFormat> m_digital_format;
+    Optional<Array<icu::UnicodeString, 4>> m_quotation_marks;
 };
 
+// Cache entries and their ICU objects are confined to the calling thread.
 class TimeZoneData {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     static Optional<TimeZoneData&> for_time_zone(Utf16View time_zone);
 
     ALWAYS_INLINE icu::TimeZone& time_zone() { return *m_time_zone; }
@@ -98,9 +116,18 @@ inline void verify_icu_success(UErrorCode code, SourceLocation location = Source
     }
 }
 
+// The longest text that ICU takes. It adds to the lengths it is given, and refuses text close to the largest i32.
+static constexpr size_t MAX_ICU_LENGTH = NumericLimits<i32>::max() - 16;
+
+ALWAYS_INLINE i32 icu_length(size_t length)
+{
+    VERIFY(length <= MAX_ICU_LENGTH);
+    return static_cast<i32>(length);
+}
+
 ALWAYS_INLINE icu::StringPiece icu_string_piece(StringView string)
 {
-    return { string.characters_without_null_termination(), static_cast<i32>(string.length()) };
+    return { string.characters_without_null_termination(), icu_length(string.length()) };
 }
 
 ALWAYS_INLINE icu::UnicodeString icu_string(StringView string)
@@ -108,13 +135,31 @@ ALWAYS_INLINE icu::UnicodeString icu_string(StringView string)
     return icu::UnicodeString::fromUTF8(icu_string_piece(string));
 }
 
-// If the Utf16View has ASCII storage, this creates an owned icu::UnicodeString. Otherwise, the icu::UnicodeString is
+// If the Utf16View has Latin-1 storage, this creates an owned icu::UnicodeString. Otherwise, the icu::UnicodeString is
 // unowned (i.e. it is effectively a view).
 ALWAYS_INLINE icu::UnicodeString icu_string(Utf16View const& string)
 {
     if (string.has_ascii_storage())
-        return icu::UnicodeString::fromUTF8(icu_string_piece(string.bytes()));
-    return { false, string.utf16_span().data(), static_cast<i32>(string.length_in_code_units()) };
+        return icu::UnicodeString::fromUTF8(icu_string_piece(string.ascii_bytes()));
+    if (string.has_latin1_storage()) {
+        auto latin1 = string.latin1_span();
+        auto length = icu_length(latin1.size());
+        icu::UnicodeString result;
+        auto* buffer = result.getBuffer(length);
+        VERIFY(buffer);
+        for (size_t i = 0; i < latin1.size(); ++i)
+            buffer[i] = latin1[i];
+        result.releaseBuffer(length);
+        return result;
+    }
+    return { false, string.utf16_span().data(), icu_length(string.length_in_code_units()) };
+}
+
+ALWAYS_INLINE icu::UnicodeString icu_string_copy(Utf16View const& string)
+{
+    if (string.has_latin1_storage())
+        return icu_string(string);
+    return { string.utf16_span().data(), icu_length(string.length_in_code_units()) };
 }
 
 Vector<icu::UnicodeString> icu_string_list(ReadonlySpan<Utf16String> strings);

@@ -9,12 +9,13 @@
 use super::Opcode;
 use crate::frontend::layout::KnownLayoutConstant;
 use crate::low_ir::Label;
+use crate::profile::ProgramCounterAddressing;
+use crate::runtime_interface::{RawNativeReturnConvention, raw_native_return_convention};
 use crate::target::backend::{Backend, X86_64Backend};
 use crate::target::description::ArchitectureOpcode;
 use crate::target::description::{
-    AssertionOperation, BinaryOperation, BranchOperation, EqualityCondition, FloatCondition, IntegerWidth, MemoryWidth,
-    Operation, OverflowOperation, PairWidth, ScalarBranchCondition, ShiftOperation, SignCondition, TestCondition,
-    ZeroCondition,
+    BinaryOperation, BranchOperation, EqualityCondition, FloatCondition, IntegerWidth, MemoryWidth, Operation,
+    OverflowOperation, PairWidth, ScalarBranchCondition, ShiftOperation, SignCondition, TestCondition, ZeroCondition,
 };
 use crate::target::description::{FloatConversion, FloatingPointOperation};
 use crate::target::finalize_support::{
@@ -25,8 +26,11 @@ use crate::target::finalize_support::{
 use crate::target::finalize_support::{memory_branch, push_plain_move};
 use crate::target::ir::{AllocatedOperand, MachineInstruction, MachineMemoryAddress, MachineOpcode, MachineOperand};
 use crate::target::machine_verify::emit_machine_instructions as emit;
-use crate::target::registers::{PhysicalRegister, x86_64::R15};
-use crate::{CompileError, ObjectFormat};
+use crate::target::registers::{
+    PhysicalRegister,
+    x86_64::{R11, R15},
+};
+use crate::{Architecture, CompileError, ObjectFormat, Target};
 
 fn machine_instruction(opcode: Opcode, operands: Vec<MachineOperand>) -> MachineInstruction {
     MachineInstruction {
@@ -380,7 +384,7 @@ pub(crate) fn store(
             MemoryWidth::HalfWord => (value as u16).into(),
             MemoryWidth::Word => (value as u32).into(),
             MemoryWidth::DoubleWord => value,
-            MemoryWidth::Float => {
+            MemoryWidth::Float | MemoryWidth::Double | MemoryWidth::Vector => {
                 unreachable!("floating immediate store was validated")
             }
         }),
@@ -441,15 +445,6 @@ pub(crate) fn js_to_int32(
     );
 }
 
-fn assertion_compare(
-    emit: &mut Emit<'_>,
-    lhs: &AllocatedOperand,
-    rhs: &AllocatedOperand,
-    width: IntegerWidth,
-) -> Result<(), CompileError> {
-    scalar_compare(emit, verified_register(lhs), rhs, width)
-}
-
 fn push_overflow_multiply(emit: &mut Emit<'_>, destination: PhysicalRegister, source: PhysicalRegister) {
     emit!(emit.output, X86_64; Opcode::Multiply32 => [register destination, register source];);
 }
@@ -458,14 +453,14 @@ fn vm_load(emit: &mut Emit<'_>, destination: PhysicalRegister) {
     use crate::target::registers::x86_64::RBP;
 
     let displacement = match emit.object_format {
-        ObjectFormat::Coff => -64,
-        ObjectFormat::Elf | ObjectFormat::MachO => -48,
+        ObjectFormat::Coff => super::WIN64_VM_SLOT_OFFSET,
+        ObjectFormat::Elf | ObjectFormat::MachO => super::SYSV_VM_SLOT_OFFSET,
     };
     emit!(emit.output, X86_64;
         Opcode::Load {
         width: MemoryWidth::DoubleWord,
         signed: false,
-    } => [register destination, address MachineMemoryAddress::offset(RBP, displacement)];
+    } => [register destination, address MachineMemoryAddress::offset(RBP, i64::from(displacement))];
     );
 }
 
@@ -506,7 +501,7 @@ fn operand_store(emit: &mut Emit<'_>, offset: i64, source: &AllocatedOperand, sc
 
     emit!(emit.output, X86_64;
         Opcode::Load {
-        width: MemoryWidth::Word,
+        width: MemoryWidth::Byte,
         signed: false,
     } => [register index, address MachineMemoryAddress::indexed_offset(R14, R13, offset)];
     );
@@ -639,18 +634,399 @@ fn store_slow_path_program_counter(emit: &mut Emit<'_>) -> Result<(), CompileErr
     Ok(())
 }
 
+fn call_with_scalar_values(
+    emit: &mut Emit<'_>,
+    function: crate::low_ir::Relocation,
+    layout: &crate::metadata::SlowPathLayout,
+) -> Result<(), CompileError> {
+    use crate::metadata::{NO_OPERAND, ParameterMode};
+    use crate::target::registers::x86_64::{R8, R9, R10, R11, R13, R14, RAX, RBX, RCX, RDX, RSP};
+    let registers = [RCX, R8, R9];
+    let inputs: Vec<_> = layout
+        .fields
+        .iter()
+        .filter(|field| field.mode == ParameterMode::In)
+        .collect();
+    let stack_size = (inputs.len().saturating_sub(registers.len()) as i64 * 8 + 15) & !15;
+    if stack_size != 0 {
+        push_stack_adjustment(emit, super::AluOperation::Subtract, stack_size);
+    }
+    emit!(emit.output, X86_64; Opcode::LoadEffectiveAddress => [register R11, address MachineMemoryAddress::indexed(R14, R13)];);
+    for (index, field) in inputs.iter().enumerate() {
+        let ready = emit.unique_label("scalar_value_ready");
+        emit!(emit.output, X86_64;
+            Opcode::Load { width: MemoryWidth::Byte, signed: false } => [register R10, address MachineMemoryAddress::offset(R11, field.instruction_offset as i64)];
+        );
+        if field.optional {
+            let empty = emit.constant(KnownLayoutConstant::EmptyValue)?;
+            emit!(emit.output, X86_64;
+                Opcode::MoveAbsolute64Immediate => [register RAX, immediate empty];
+                Opcode::CompareImmediate(IntegerWidth::U32) => [register R10, immediate NO_OPERAND];
+                Opcode::JumpCondition(super::Condition::Equal) => [label ready.clone()];
+            );
+        }
+        push_load(
+            emit,
+            RAX,
+            MachineMemoryAddress {
+                scale: Some(8),
+                ..MachineMemoryAddress::indexed(RBX, R10)
+            },
+        );
+        emit!(emit.output, X86_64; Opcode::Label => [label ready];);
+        if let Some(register) = registers.get(index) {
+            emit!(emit.output, X86_64; Opcode::Move64Register => [register *register, register RAX];);
+        } else {
+            emit!(emit.output, X86_64; Opcode::Store(MemoryWidth::DoubleWord) => [address MachineMemoryAddress::offset(RSP, (index - registers.len()) as i64 * 8), register RAX];);
+        }
+    }
+    interpreter_call_arguments(emit);
+    direct_call(emit, function);
+    if stack_size != 0 {
+        push_stack_adjustment(emit, super::AluOperation::Add, stack_size);
+    }
+    let done = emit.unique_label("scalar_result_done");
+    let continuation_bit = emit.constant(KnownLayoutConstant::SlowPathContinuationBit)?;
+    emit!(emit.output, X86_64;
+        Opcode::TestRegister(IntegerWidth::U64) => [register RAX];
+        Opcode::JumpSign(SignCondition::Negative) => [label done.clone()];
+        Opcode::BitTest64Immediate => [register RAX, immediate continuation_bit];
+        Opcode::JumpCondition(super::Condition::NotCarry) => [label done.clone()];
+    );
+    if let Some(output) = layout.fields.iter().find(|field| field.mode == ParameterMode::Out) {
+        emit!(emit.output, X86_64;
+            Opcode::LoadEffectiveAddress => [register RCX, address MachineMemoryAddress::indexed(R14, R13)];
+            Opcode::Load { width: MemoryWidth::Byte, signed: false } => [register R10, address MachineMemoryAddress::offset(RCX, output.instruction_offset as i64)];
+            Opcode::Store(MemoryWidth::DoubleWord) => [address MachineMemoryAddress { scale: Some(8), ..MachineMemoryAddress::indexed(RBX, R10) }, register RDX];
+        );
+    }
+    emit!(emit.output, X86_64; Opcode::Move32Register => [register R13, register RAX];);
+    dispatch_from_instruction_pointer(emit, RAX);
+    emit!(emit.output, X86_64; Opcode::Label => [label done];);
+    Ok(())
+}
+
+fn call_with_values(
+    emit: &mut Emit<'_>,
+    function: crate::low_ir::Relocation,
+    kind: crate::target::backend::HelperCallKind,
+) -> Result<(), CompileError> {
+    use super::{AluOperation, Condition};
+    use crate::metadata::{NO_OPERAND, ParameterMode, SlowPathAbi, SlowPathArray};
+    use crate::target::registers::x86_64::{R8, R9, R10, R11, R13, R14, RAX, RBX, RCX, RDX, RSP};
+
+    let Some(layout) = emit.runtime.slow_paths.get(emit.handler).cloned() else {
+        interpreter_call_arguments(emit);
+        direct_call(emit, function);
+        return Ok(());
+    };
+    let abi = match kind {
+        crate::target::backend::HelperCallKind::SlowPath => layout.abi(emit.object_format == ObjectFormat::Coff),
+        crate::target::backend::HelperCallKind::Try => SlowPathAbi::Record,
+    };
+    if abi == SlowPathAbi::Scalar {
+        return call_with_scalar_values(emit, function, &layout);
+    }
+    let shadow = if emit.object_format == ObjectFormat::Coff {
+        32
+    } else {
+        0
+    };
+    let scalar_inputs = abi == SlowPathAbi::Mixed;
+    let input_registers = [R8, R9];
+    let input_count = layout
+        .fields
+        .iter()
+        .filter(|field| field.mode != ParameterMode::Out)
+        .count();
+    let stack_arguments_size = if scalar_inputs {
+        (input_count.saturating_sub(input_registers.len()) as i64 * 8 + 15) & !15
+    } else {
+        0
+    };
+    let values_offset = shadow + if layout.array.is_some() { 16 } else { 0 } + stack_arguments_size;
+    let fixed_size = values_offset + layout.fields.len() as i64 * 8;
+    let empty = emit.constant(KnownLayoutConstant::EmptyValue)?;
+    let done = emit.unique_label("values_call_done");
+    emit!(emit.output, X86_64;
+        Opcode::LoadEffectiveAddress => [register RCX, address MachineMemoryAddress::indexed(R14, R13)];
+    );
+    if let Some(SlowPathArray { count_offset, .. }) = layout.array {
+        emit!(emit.output, X86_64; Opcode::Move64Register => [register R11, register RSP];);
+        let allocate = emit.unique_label("values_allocate");
+        let probe = emit.unique_label("values_probe");
+        let allocated = emit.unique_label("values_allocated");
+        let base_offset = emit.constant(KnownLayoutConstant::VmStackInfoBase)?;
+        let stack_space_limit = emit.constant(KnownLayoutConstant::VmStackSpaceLimit)?;
+        emit!(emit.output, X86_64;
+            Opcode::Load { width: MemoryWidth::Byte, signed: false } => [register R10, address MachineMemoryAddress::offset(RCX, count_offset as i64)];
+            Opcode::ShiftImmediate { operation: ShiftOperation::Left, width: IntegerWidth::U64 } => [register R10, immediate 3];
+            Opcode::AluImmediate { operation: AluOperation::Add, width: IntegerWidth::U64 } => [register R10, immediate fixed_size + 15];
+            Opcode::AluImmediate { operation: AluOperation::And, width: IntegerWidth::U64 } => [register R10, immediate -16];
+            Opcode::Move64Register => [register RAX, register RSP];
+            Opcode::AluRegister { operation: AluOperation::Subtract, width: IntegerWidth::U64 } => [register RAX, register R10];
+        );
+        vm_load(emit, RDX);
+        push_load(emit, RDX, MachineMemoryAddress::offset(RDX, base_offset));
+        emit!(emit.output, X86_64;
+            Opcode::AluImmediate { operation: AluOperation::Add, width: IntegerWidth::U64 } => [register RDX, immediate stack_space_limit];
+            Opcode::CompareRegister(IntegerWidth::U64) => [register RAX, register RDX];
+            Opcode::JumpCondition(Condition::UnsignedGreaterOrEqual) => [label allocate.clone()];
+        );
+        if kind == crate::target::backend::HelperCallKind::SlowPath {
+            interpreter_call_arguments(emit);
+            direct_call(
+                emit,
+                crate::low_ir::Relocation::function_call(crate::identity::ExternalSymbol::new(
+                    crate::runtime_interface::STACK_OVERFLOW_SLOW_PATH,
+                )),
+            );
+        } else {
+            emit!(emit.output, X86_64; Opcode::Move32Immediate => [register RAX, immediate 1];);
+        }
+        emit!(emit.output, X86_64;
+            Opcode::Jump => [label done.clone()];
+            Opcode::Label => [label allocate];
+            Opcode::Label => [label probe.clone()];
+            Opcode::LoadEffectiveAddress => [register R10, address MachineMemoryAddress::offset(RSP, -4096)];
+            Opcode::CompareRegister(IntegerWidth::U64) => [register R10, register RAX];
+            Opcode::JumpCondition(Condition::UnsignedLessOrEqual) => [label allocated.clone()];
+            Opcode::Move64Register => [register RSP, register R10];
+            Opcode::Store(MemoryWidth::DoubleWord) => [address MachineMemoryAddress::offset(RSP, 0), immediate 0];
+            Opcode::Jump => [label probe];
+            Opcode::Label => [label allocated];
+            Opcode::Move64Register => [register RSP, register RAX];
+        );
+    } else {
+        push_stack_adjustment(emit, AluOperation::Subtract, (fixed_size + 15) & !15);
+    }
+    if layout.array.is_some() {
+        emit!(emit.output, X86_64;
+            Opcode::Store(MemoryWidth::DoubleWord) => [address MachineMemoryAddress::offset(RSP, shadow), register R11];
+        );
+    }
+    let mut input_index = 0;
+    for field in &layout.fields {
+        if field.mode == ParameterMode::Out {
+            continue;
+        }
+        let ready = emit.unique_label("value_ready");
+        if field.optional {
+            emit!(emit.output, X86_64; Opcode::MoveAbsolute64Immediate => [register RAX, immediate empty];);
+        }
+        emit!(emit.output, X86_64;
+            Opcode::Load { width: MemoryWidth::Byte, signed: false } => [register R10, address MachineMemoryAddress::offset(RCX, field.instruction_offset as i64)];
+        );
+        if field.optional {
+            emit!(emit.output, X86_64;
+                Opcode::CompareImmediate(IntegerWidth::U32) => [register R10, immediate NO_OPERAND];
+                Opcode::JumpCondition(Condition::Equal) => [label ready.clone()];
+            );
+        }
+        push_load(
+            emit,
+            RAX,
+            MachineMemoryAddress {
+                scale: Some(8),
+                ..MachineMemoryAddress::indexed(RBX, R10)
+            },
+        );
+        emit!(emit.output, X86_64;
+            Opcode::Label => [label ready];
+        );
+        if scalar_inputs {
+            if let Some(register) = input_registers.get(input_index) {
+                emit!(emit.output, X86_64; Opcode::Move64Register => [register *register, register RAX];);
+            } else {
+                emit!(emit.output, X86_64; Opcode::Store(MemoryWidth::DoubleWord) => [address MachineMemoryAddress::offset(RSP, (input_index - input_registers.len()) as i64 * 8), register RAX];);
+            }
+        } else {
+            emit!(emit.output, X86_64; Opcode::Store(MemoryWidth::DoubleWord) => [address MachineMemoryAddress::offset(RSP, values_offset + field.value_offset as i64), register RAX];);
+        }
+        input_index += 1;
+    }
+    if let Some(SlowPathArray {
+        instruction_offset: array_offset,
+        count_offset,
+        optional,
+        ..
+    }) = layout.array
+    {
+        let next = emit.unique_label("array_value_next");
+        let ready = emit.unique_label("array_value_ready");
+        let end = emit.unique_label("array_values_end");
+        emit!(emit.output, X86_64;
+            Opcode::Move32Immediate => [register R11, immediate 0];
+            Opcode::Load { width: MemoryWidth::Byte, signed: false } => [register R10, address MachineMemoryAddress::offset(RCX, count_offset as i64)];
+            Opcode::Label => [label next.clone()];
+            Opcode::CompareRegister(IntegerWidth::U64) => [register R11, register R10];
+            Opcode::JumpCondition(Condition::UnsignedGreaterOrEqual) => [label end.clone()];
+            Opcode::Load { width: MemoryWidth::Byte, signed: false } => [register RDX, address MachineMemoryAddress::indexed_offset(RCX, R11, array_offset as i64)];
+        );
+        if optional {
+            emit!(emit.output, X86_64;
+                Opcode::MoveAbsolute64Immediate => [register RAX, immediate empty];
+                Opcode::CompareImmediate(IntegerWidth::U32) => [register RDX, immediate NO_OPERAND];
+                Opcode::JumpCondition(Condition::Equal) => [label ready.clone()];
+            );
+        }
+        push_load(
+            emit,
+            RAX,
+            MachineMemoryAddress {
+                scale: Some(8),
+                ..MachineMemoryAddress::indexed(RBX, RDX)
+            },
+        );
+        emit!(emit.output, X86_64;
+            Opcode::Label => [label ready];
+            Opcode::Store(MemoryWidth::DoubleWord) => [address MachineMemoryAddress { scale: Some(8), ..MachineMemoryAddress::indexed_offset(RSP, R11, fixed_size) }, register RAX];
+            Opcode::AluImmediate { operation: AluOperation::Add, width: IntegerWidth::U64 } => [register R11, immediate 1];
+            Opcode::Jump => [label next];
+            Opcode::Label => [label end];
+        );
+    }
+    interpreter_call_arguments(emit);
+    let argument = if emit.object_format == ObjectFormat::Coff {
+        R9
+    } else {
+        RCX
+    };
+    emit!(emit.output, X86_64;
+        Opcode::LoadEffectiveAddress => [register argument, address MachineMemoryAddress::offset(RSP, values_offset)];
+    );
+    direct_call(emit, function);
+    let restore = emit.unique_label("values_restore_stack");
+    if layout.fields.iter().any(|field| field.mode != ParameterMode::In) {
+        // Normal continuation guarantees the original frame. On exceptions,
+        // only input/output operands are valid, and only while that frame lives.
+        let exceptional = emit.unique_label("values_exceptional_outputs");
+        if kind == crate::target::backend::HelperCallKind::SlowPath {
+            let continuation_bit = emit.constant(KnownLayoutConstant::SlowPathContinuationBit)?;
+            emit!(emit.output, X86_64;
+                Opcode::TestRegister(IntegerWidth::U64) => [register RAX];
+                Opcode::JumpSign(SignCondition::Negative) => [label exceptional.clone()];
+                Opcode::BitTest64Immediate => [register RAX, immediate continuation_bit];
+                Opcode::JumpCondition(Condition::NotCarry) => [label exceptional.clone()];
+            );
+        } else {
+            let [execution_context, _, _, _, frame_values_offset] = interpreter_layout(emit.runtime, emit.handler)?;
+            vm_load(emit, R10);
+            push_load(emit, R10, MachineMemoryAddress::offset(R10, execution_context));
+            emit!(emit.output, X86_64;
+                Opcode::AluImmediate { operation: AluOperation::Add, width: IntegerWidth::U64 } => [register R10, immediate frame_values_offset];
+                Opcode::CompareRegister(IntegerWidth::U64) => [register R10, register RBX];
+                Opcode::JumpCondition(Condition::NotEqual) => [label restore.clone()];
+            );
+            emit!(emit.output, X86_64;
+                Opcode::TestRegister(IntegerWidth::U64) => [register RAX];
+                Opcode::JumpCondition(Condition::NotEqual) => [label exceptional.clone()];
+            );
+        }
+        emit!(emit.output, X86_64; Opcode::LoadEffectiveAddress => [register RCX, address MachineMemoryAddress::indexed(R14, R13)];);
+        for field in &layout.fields {
+            if field.mode == ParameterMode::In {
+                continue;
+            }
+            let skip = emit.unique_label("skip_output_value");
+            emit!(emit.output, X86_64;
+                Opcode::Load { width: MemoryWidth::Byte, signed: false } => [register R10, address MachineMemoryAddress::offset(RCX, field.instruction_offset as i64)];
+            );
+            if field.optional {
+                emit!(emit.output, X86_64;
+                    Opcode::CompareImmediate(IntegerWidth::U32) => [register R10, immediate NO_OPERAND];
+                    Opcode::JumpCondition(Condition::Equal) => [label skip.clone()];
+                );
+            }
+            push_load(
+                emit,
+                R11,
+                MachineMemoryAddress::offset(RSP, values_offset + field.value_offset as i64),
+            );
+            emit!(emit.output, X86_64;
+                Opcode::Store(MemoryWidth::DoubleWord) => [address MachineMemoryAddress { scale: Some(8), ..MachineMemoryAddress::indexed(RBX, R10) }, register R11];
+                Opcode::Label => [label skip];
+            );
+        }
+        if kind == crate::target::backend::HelperCallKind::SlowPath {
+            if layout.array.is_some() {
+                push_load(emit, RSP, MachineMemoryAddress::offset(RSP, shadow));
+            } else {
+                push_stack_adjustment(emit, AluOperation::Add, (fixed_size + 15) & !15);
+            }
+            emit!(emit.output, X86_64; Opcode::Move32Register => [register R13, register RAX];);
+            dispatch_from_instruction_pointer(emit, RAX);
+        } else {
+            emit!(emit.output, X86_64; Opcode::Jump => [label restore.clone()];);
+        }
+        emit!(emit.output, X86_64; Opcode::Label => [label exceptional];);
+        if kind == crate::target::backend::HelperCallKind::SlowPath
+            && layout.fields.iter().any(|field| field.mode == ParameterMode::InOut)
+        {
+            let [execution_context, _, _, _, frame_values_offset] = interpreter_layout(emit.runtime, emit.handler)?;
+            vm_load(emit, R10);
+            push_load(emit, R10, MachineMemoryAddress::offset(R10, execution_context));
+            emit!(emit.output, X86_64;
+                Opcode::AluImmediate { operation: AluOperation::Add, width: IntegerWidth::U64 } => [register R10, immediate frame_values_offset];
+                Opcode::CompareRegister(IntegerWidth::U64) => [register R10, register RBX];
+                Opcode::JumpCondition(Condition::NotEqual) => [label restore.clone()];
+            );
+        }
+        for field in layout.fields.iter().filter(|field| field.mode == ParameterMode::InOut) {
+            let skip = emit.unique_label("skip_exceptional_output");
+            emit!(emit.output, X86_64;
+                Opcode::LoadEffectiveAddress => [register RCX, address MachineMemoryAddress::indexed(R14, R13)];
+                Opcode::Load { width: MemoryWidth::Byte, signed: false } => [register R10, address MachineMemoryAddress::offset(RCX, field.instruction_offset as i64)];
+            );
+            if field.optional {
+                emit!(emit.output, X86_64;
+                    Opcode::CompareImmediate(IntegerWidth::U32) => [register R10, immediate NO_OPERAND];
+                    Opcode::JumpCondition(Condition::Equal) => [label skip.clone()];
+                );
+            }
+            push_load(
+                emit,
+                R11,
+                MachineMemoryAddress::offset(RSP, values_offset + field.value_offset as i64),
+            );
+            emit!(emit.output, X86_64;
+                Opcode::Store(MemoryWidth::DoubleWord) => [address MachineMemoryAddress { scale: Some(8), ..MachineMemoryAddress::indexed(RBX, R10) }, register R11];
+                Opcode::Label => [label skip];
+            );
+        }
+    }
+    emit!(emit.output, X86_64; Opcode::Label => [label restore];);
+    if layout.array.is_some() {
+        push_load(emit, RSP, MachineMemoryAddress::offset(RSP, shadow));
+    } else {
+        push_stack_adjustment(emit, AluOperation::Add, (fixed_size + 15) & !15);
+    }
+    emit!(emit.output, X86_64; Opcode::Label => [label done];);
+    Ok(())
+}
+
 fn finish_slow_path_call(
     emit: &mut Emit<'_>,
     result_scratch: PhysicalRegister,
     state_scratch: PhysicalRegister,
 ) -> Result<(), CompileError> {
-    use crate::target::registers::x86_64::{R13, R14, RBX};
+    use crate::target::registers::x86_64::{R12, R13, R14, RBX};
 
     let [execution_context, executable, _, bytecode, values_offset] = interpreter_layout(emit.runtime, emit.handler)?;
     emit!(emit.output, X86_64;
         Opcode::TestRegister(IntegerWidth::U64) => [register result_scratch];
         Opcode::JumpNegativeToExit => [];
     );
+
+    let transfer = emit.unique_label("slow_path_transfer");
+    let continuation_bit = emit.constant(crate::frontend::layout::KnownLayoutConstant::SlowPathContinuationBit)?;
+    emit!(emit.output, X86_64;
+        Opcode::BitTest64Immediate => [register result_scratch, immediate continuation_bit];
+        Opcode::JumpCondition(super::Condition::NotCarry) => [label transfer.clone()];
+    );
+    emit!(emit.output, X86_64; Opcode::Move32Register => [register R13, register result_scratch];);
+    dispatch_from_instruction_pointer(emit, result_scratch);
+    emit!(emit.output, X86_64; Opcode::Label => [label transfer];);
 
     vm_load(emit, state_scratch);
     push_load(
@@ -674,6 +1050,28 @@ fn finish_slow_path_call(
     } => [register state_scratch, address MachineMemoryAddress::offset(RBX, executable_from_values)];
     );
     push_load(emit, R14, MachineMemoryAddress::offset(state_scratch, bytecode));
+    if emit.profiling {
+        use crate::frontend::layout::KnownLayoutConstant;
+        let dispatch_table_index = emit.constant(KnownLayoutConstant::ExecutableDispatchTableIndex)?;
+        let vm_dispatch_tables = emit.constant(KnownLayoutConstant::VmDispatchTables)?;
+        let dispatch_table_index_mask = emit.constant(KnownLayoutConstant::DispatchTableIndexMask)?;
+        emit!(emit.output, X86_64;
+            Opcode::Load {
+            width: MemoryWidth::Byte,
+            signed: false,
+        } => [register state_scratch, address MachineMemoryAddress::offset(state_scratch, dispatch_table_index)];
+            Opcode::AluImmediate {
+            operation: super::AluOperation::And,
+            width: IntegerWidth::U32,
+        } => [register state_scratch, immediate dispatch_table_index_mask];
+        );
+        vm_load(emit, R12);
+        push_load(
+            emit,
+            R12,
+            MachineMemoryAddress::scaled(R12, state_scratch, 8, vm_dispatch_tables),
+        );
+    }
     emit!(emit.output, X86_64; Opcode::Move32Register => [register R13, register result_scratch];);
     dispatch_from_instruction_pointer(emit, result_scratch);
     Ok(())
@@ -716,6 +1114,16 @@ fn push_stack_adjustment(emit: &mut Emit<'_>, operation: super::AluOperation, va
 fn dispatch_from_instruction_pointer(emit: &mut Emit<'_>, opcode_scratch: PhysicalRegister) {
     use crate::target::registers::x86_64::{R12, R13, R14};
 
+    if emit.profile.program_counter_addressing() == ProgramCounterAddressing::Absolute {
+        emit!(emit.output, X86_64;
+            Opcode::Load {
+                width: MemoryWidth::Byte,
+                signed: false,
+            } => [register opcode_scratch, address MachineMemoryAddress::offset(R13, 0)];
+            Opcode::JumpMemory => [address MachineMemoryAddress::scaled(R12, opcode_scratch, 8, 0)];
+        );
+        return;
+    }
     emit!(emit.output, X86_64;
         Opcode::Load {
             width: MemoryWidth::Byte,
@@ -723,6 +1131,15 @@ fn dispatch_from_instruction_pointer(emit: &mut Emit<'_>, opcode_scratch: Physic
         } => [register opcode_scratch, address MachineMemoryAddress::indexed(R14, R13)];
         Opcode::JumpMemory => [address MachineMemoryAddress::scaled(R12, opcode_scratch, 8, 0)];
     );
+}
+
+/// The width of the pinned program counter: a 32-bit offset from the program
+/// base, or a pointer.
+fn program_counter_width(emit: &Emit<'_>) -> IntegerWidth {
+    match emit.profile.program_counter_addressing() {
+        ProgramCounterAddressing::BaseRelative => IntegerWidth::U32,
+        ProgramCounterAddressing::Absolute => IntegerWidth::U64,
+    }
 }
 
 impl Backend for X86_64Backend {
@@ -782,10 +1199,14 @@ impl Backend for X86_64Backend {
         source: PhysicalRegister,
         clean: bool,
     ) -> Result<(), CompileError> {
+        let int32_tag_shifted = emit.constant(KnownLayoutConstant::Int32TagShifted)?;
         if !clean || destination != source {
             emit!(emit.output, X86_64; if clean { Opcode::Move64Register } else { Opcode::Move32Register } => [register destination, register source];);
         }
-        emit!(emit.output, X86_64; Opcode::Or64Register => [register destination, register R15];);
+        emit!(emit.output, X86_64;
+            Opcode::MoveAbsolute64Immediate => [register R11, immediate int32_tag_shifted];
+            Opcode::Or64Register => [register destination, register R11];
+        );
         Ok(())
     }
 
@@ -800,13 +1221,49 @@ impl Backend for X86_64Backend {
         emit!(emit.output, X86_64; Opcode::ShiftImmediate { operation: ShiftOperation::RightLogical, width: IntegerWidth::U64 } => [register destination, immediate 48];);
     }
 
-    fn unbox_object(&self, emit: &mut Emit<'_>, destination: PhysicalRegister, source: PhysicalRegister) {
+    fn unbox_object(
+        &self,
+        emit: &mut Emit<'_>,
+        destination: PhysicalRegister,
+        source: PhysicalRegister,
+    ) -> Result<(), CompileError> {
         if destination != source {
             emit!(emit.output, X86_64; Opcode::Move64Register => [register destination, register source];);
         }
-        for operation in [ShiftOperation::Left, ShiftOperation::RightLogical] {
-            emit!(emit.output, X86_64; Opcode::ShiftImmediate { operation, width: IntegerWidth::U64 } => [register destination, immediate 16];);
+        let heap_region_offset_mask = emit.constant(KnownLayoutConstant::HeapRegionOffsetMask)?;
+        emit!(emit.output, X86_64;
+            Opcode::MoveAbsolute64Immediate => [register R11, immediate heap_region_offset_mask];
+            Opcode::AluRegister { operation: super::AluOperation::And, width: IntegerWidth::U64 } => [register destination, register R11];
+        );
+        emit!(emit.output, X86_64;
+            Opcode::AluRegister { operation: super::AluOperation::Add, width: IntegerWidth::U64 } => [register destination, register R15];
+        );
+        Ok(())
+    }
+
+    fn decompress_cell_pointer(
+        &self,
+        emit: &mut Emit<'_>,
+        destination: PhysicalRegister,
+        source: PhysicalRegister,
+        nullable: bool,
+    ) {
+        let address = MachineMemoryAddress {
+            scale: Some(8),
+            ..MachineMemoryAddress::indexed(R15, source)
+        };
+        if !nullable {
+            emit!(emit.output, X86_64; Opcode::LoadEffectiveAddress => [register destination, address address];);
+            return;
         }
+        emit!(emit.output, X86_64;
+            Opcode::LoadEffectiveAddress => [register R11, address address];
+            Opcode::TestRegister(IntegerWidth::U32) => [register source];
+        );
+        if destination != source {
+            emit!(emit.output, X86_64; Opcode::Move64Register => [register destination, register source];);
+        }
+        emit!(emit.output, X86_64; Opcode::ConditionalMoveNonZero64 => [register destination, register R11];);
     }
 
     fn float_operation(
@@ -832,6 +1289,16 @@ impl Backend for X86_64Backend {
         failure: &Label,
     ) {
         match (operation, scratches) {
+            (FloatingPointOperation::Convert(FloatConversion::Float64ToInt64), [fpr_scratch]) => {
+                use super::{Condition, FloatConversion};
+                emit!(emit.output, X86_64;
+                    Opcode::FloatConversion(FloatConversion::DoubleToSigned64Truncate) => [register destination, register source];
+                    Opcode::FloatConversion(FloatConversion::Signed64ToDouble) => [register verified_register(fpr_scratch), register destination];
+                    Opcode::CompareDouble => [register source, register verified_register(fpr_scratch)];
+                    Opcode::JumpParity => [label failure.clone()];
+                    Opcode::JumpCondition(Condition::NotEqual) => [label failure.clone()];
+                );
+            }
             (FloatingPointOperation::Convert(FloatConversion::Float64ToInt32), [gpr_scratch, fpr_scratch]) => {
                 double_to_int32(
                     emit,
@@ -855,18 +1322,21 @@ impl Backend for X86_64Backend {
         }
     }
 
-    fn helper_call(&self, emit: &mut Emit<'_>, function: crate::low_ir::Relocation) {
-        use crate::target::registers::x86_64::{RCX, RDI};
+    fn helper_call(&self, emit: &mut Emit<'_>, function: crate::low_ir::Relocation, argument_count: usize) {
+        use crate::target::registers::x86_64::{RCX, RDI, RDX, RSI};
 
-        if emit.object_format != ObjectFormat::Coff {
+        // The WebAssembly runtime's functions use the System V calling convention on Windows too.
+        if emit.object_format != ObjectFormat::Coff || emit.profile == crate::Profile::WebAssembly {
             emit!(emit.output, X86_64; Opcode::Move64Register => [register RDI, register RCX];);
+            if argument_count == 2 {
+                emit!(emit.output, X86_64; Opcode::Move64Register => [register RSI, register RDX];);
+            }
         }
         direct_call(emit, function);
     }
 
-    fn interpreter_call(&self, emit: &mut Emit<'_>, function: crate::low_ir::Relocation) {
-        interpreter_call_arguments(emit);
-        direct_call(emit, function);
+    fn interpreter_call(&self, emit: &mut Emit<'_>, function: crate::low_ir::Relocation) -> Result<(), CompileError> {
+        call_with_values(emit, function, crate::target::backend::HelperCallKind::Try)
     }
 
     fn raw_native_call(&self, emit: &mut Emit<'_>, operands: &[AllocatedOperand]) {
@@ -875,8 +1345,12 @@ impl Backend for X86_64Backend {
 
         push_register_move(emit, scratch, function);
 
-        match emit.object_format {
-            ObjectFormat::Coff => {
+        let target = Target {
+            architecture: Architecture::X86_64,
+            object_format: emit.object_format,
+        };
+        match raw_native_return_convention(target) {
+            RawNativeReturnConvention::OutPointer if emit.object_format == ObjectFormat::Coff => {
                 emit!(emit.output, X86_64; Opcode::LoadEffectiveAddress => [register RCX, address MachineMemoryAddress::offset(RBP, super::WIN64_RAW_NATIVE_RETURN_SLOT)];);
                 vm_load(emit, RDX);
                 indirect_call(emit, scratch);
@@ -891,7 +1365,7 @@ impl Backend for X86_64Backend {
                     MachineMemoryAddress::offset(RBP, super::WIN64_RAW_NATIVE_VARIANT_SLOT),
                 );
             }
-            ObjectFormat::MachO => {
+            RawNativeReturnConvention::OutPointer => {
                 push_stack_adjustment(emit, super::AluOperation::Subtract, 16);
                 push_register_move(emit, RDI, RSP);
                 vm_load(emit, RSI);
@@ -900,7 +1374,7 @@ impl Backend for X86_64Backend {
                 push_load(emit, RDX, MachineMemoryAddress::offset(RSP, 8));
                 push_stack_adjustment(emit, super::AluOperation::Add, 16);
             }
-            ObjectFormat::Elf => {
+            RawNativeReturnConvention::Registers => {
                 vm_load(emit, RDI);
                 indirect_call(emit, scratch);
             }
@@ -913,8 +1387,7 @@ impl Backend for X86_64Backend {
         let [result_scratch, state_scratch] = [operands.physical_register(1), operands.physical_register(2)];
 
         store_slow_path_program_counter(emit)?;
-        interpreter_call_arguments(emit);
-        direct_call(emit, function);
+        call_with_values(emit, function, crate::target::backend::HelperCallKind::SlowPath)?;
         finish_slow_path_call(emit, result_scratch, state_scratch)
     }
 
@@ -926,26 +1399,69 @@ impl Backend for X86_64Backend {
             operands.physical_register(3),
         ];
         let [result_scratch, state_scratch] = [operands.physical_register(4), operands.physical_register(5)];
-        use crate::target::registers::x86_64::{R8, R9, R13, RBP, RCX, RDI, RDX, RSI};
+        use crate::target::registers::x86_64::{R8, R9, R10, R11, R13, RAX, RBX, RCX, RDI, RDX, RSI, RSP};
+        let length = emit.binary_slow_path_instruction_length()?;
 
         store_slow_path_program_counter(emit)?;
+        let result_offset = if emit.object_format == ObjectFormat::Coff {
+            48
+        } else {
+            0
+        };
+        let stack_size = result_offset + 16;
+        push_stack_adjustment(emit, super::AluOperation::Subtract, stack_size);
+        store(
+            emit,
+            MemoryWidth::Word,
+            MachineMemoryAddress::offset(RSP, result_offset + 8),
+            StoreSource::Register(destination),
+            None,
+        );
         if emit.object_format == ObjectFormat::Coff {
             store(
                 emit,
                 MemoryWidth::DoubleWord,
-                MachineMemoryAddress::offset(RBP, super::WIN64_RAW_NATIVE_RETURN_SLOT),
+                MachineMemoryAddress::offset(RSP, 32),
                 StoreSource::Register(rhs),
                 None,
             );
-            push_parallel_register_moves(emit, &[(R8, destination), (R9, lhs)], state_scratch);
+            store(
+                emit,
+                MemoryWidth::Word,
+                MachineMemoryAddress::offset(RSP, 40),
+                StoreSource::Immediate(length),
+                None,
+            );
+            push_parallel_register_moves(emit, &[(R9, lhs)], state_scratch);
+            emit!(emit.output, X86_64; Opcode::LoadEffectiveAddress => [register R8, address MachineMemoryAddress::offset(RSP, result_offset)];);
             vm_load(emit, RCX);
             emit!(emit.output, X86_64; Opcode::Move32Register => [register RDX, register R13];);
         } else {
-            push_parallel_register_moves(emit, &[(RDX, destination), (RCX, lhs), (R8, rhs)], state_scratch);
+            push_parallel_register_moves(emit, &[(RCX, lhs), (R8, rhs)], state_scratch);
+            emit!(emit.output, X86_64; Opcode::Move32Immediate => [register R9, immediate length];);
+            emit!(emit.output, X86_64; Opcode::LoadEffectiveAddress => [register RDX, address MachineMemoryAddress::offset(RSP, result_offset)];);
             vm_load(emit, RDI);
             emit!(emit.output, X86_64; Opcode::Move32Register => [register RSI, register R13];);
         }
         direct_call(emit, function);
+        let restore = emit.unique_label("binary_result_restore");
+        let continuation_bit = emit.constant(KnownLayoutConstant::SlowPathContinuationBit)?;
+        emit!(emit.output, X86_64;
+            Opcode::TestRegister(IntegerWidth::U64) => [register RAX];
+            Opcode::JumpSign(SignCondition::Negative) => [label restore.clone()];
+            Opcode::BitTest64Immediate => [register RAX, immediate continuation_bit];
+            Opcode::JumpCondition(super::Condition::NotCarry) => [label restore.clone()];
+            Opcode::Load { width: MemoryWidth::Word, signed: false } => [register R10, address MachineMemoryAddress::offset(RSP, result_offset + 8)];
+        );
+        push_load(emit, R11, MachineMemoryAddress::offset(RSP, result_offset));
+        emit!(emit.output, X86_64;
+            Opcode::Store(MemoryWidth::DoubleWord) => [address MachineMemoryAddress { scale: Some(8), ..MachineMemoryAddress::indexed(RBX, R10) }, register R11];
+        );
+        push_stack_adjustment(emit, super::AluOperation::Add, stack_size);
+        emit!(emit.output, X86_64; Opcode::Move32Register => [register R13, register RAX];);
+        dispatch_from_instruction_pointer(emit, RAX);
+        emit!(emit.output, X86_64; Opcode::Label => [label restore];);
+        push_stack_adjustment(emit, super::AluOperation::Add, stack_size);
         finish_slow_path_call(emit, result_scratch, state_scratch)
     }
 
@@ -1009,7 +1525,7 @@ impl Backend for X86_64Backend {
         emit!(emit.output, X86_64;
             Opcode::AluRegister {
             operation: super::AluOperation::Add,
-            width: IntegerWidth::U32,
+            width: program_counter_width(emit),
         } => [register R13, register size];
         );
         dispatch_from_instruction_pointer(emit, opcode_scratch);
@@ -1028,50 +1544,29 @@ impl Backend for X86_64Backend {
         emit!(emit.output, X86_64;
             Opcode::AluImmediate {
             operation: super::AluOperation::Add,
-            width: IntegerWidth::U32,
+            width: program_counter_width(emit),
         } => [register R13, immediate size.into()];
         );
         dispatch_from_instruction_pointer(emit, opcode_scratch);
         Ok(())
     }
 
-    fn finalize_assertion(
+    fn finalize_nonzero_assertion(
         &self,
         emit: &mut Emit<'_>,
-        operation: AssertionOperation,
         operands: &[AllocatedOperand],
-        ok_label: Option<Label>,
+        failure_label: Option<Label>,
     ) -> Result<(), CompileError> {
-        let Some(ok_label) = ok_label else {
+        let Some(failure_label) = failure_label else {
             return Ok(());
         };
-        use super::Condition;
-
-        let condition = match operation {
-            AssertionOperation::UnsignedLess | AssertionOperation::UnsignedGreaterOrEqual => {
-                assertion_compare(emit, operands.operand(0), operands.operand(1), IntegerWidth::U64)?;
-                Condition::from_assertion(operation)
-            }
-            AssertionOperation::NonZero => {
-                emit!(emit.output, X86_64; Opcode::TestRegister(IntegerWidth::U64) => [register operands.physical_register(0)];);
-                Condition::NonZero
-            }
-            AssertionOperation::TagEqual | AssertionOperation::TagNotEqual => {
-                let value = operands.physical_register(0);
-                let tag = operands.operand(1);
-                let scratch = operands.physical_register(2);
-                emit!(emit.output, X86_64;
-                    Opcode::Move64Register => [register scratch, register value];
-                    Opcode::ShiftImmediate { operation: ShiftOperation::RightLogical, width: IntegerWidth::U64 } => [register scratch, immediate 48];
-                );
-                scalar_compare(emit, scratch, tag, IntegerWidth::U64)?;
-                Condition::from_assertion(operation)
-            }
-        };
         emit!(emit.output, X86_64;
-            Opcode::JumpCondition(condition) => [label ok_label.clone()];
+            Opcode::TestRegister(IntegerWidth::U64) => [register operands.physical_register(0)];
+            Opcode::JumpCondition(super::Condition::Zero) => [label failure_label.clone()];
+        );
+        emit!(emit.assertion_traps, X86_64;
+            Opcode::Label => [label failure_label];
             Opcode::UndefinedInstruction => [];
-            Opcode::Label => [label ok_label];
         );
         Ok(())
     }
@@ -1297,12 +1792,30 @@ impl Backend for X86_64Backend {
         Ok(())
     }
 
+    fn dispatch_secondary(&self, emit: &mut Emit<'_>, operands: &[AllocatedOperand]) -> Result<(), CompileError> {
+        let prefix = operands.immediate(0);
+        let index = operands.physical_register(1);
+        let scratch = operands.physical_register(2);
+        let Ok(prefix) = u8::try_from(prefix) else {
+            return finalize_error(emit.handler, "a secondary dispatch table prefix must be a byte");
+        };
+        emit!(emit.output, X86_64;
+            Opcode::LoadSecondaryDispatchTable(prefix) => [register scratch];
+            Opcode::JumpMemory => [address MachineMemoryAddress::scaled(scratch, index, 8, 0)];
+        );
+        Ok(())
+    }
+
     fn goto_handler(&self, emit: &mut Emit<'_>, operands: &[AllocatedOperand]) -> Result<(), CompileError> {
         let [target, opcode_scratch] = [operands.physical_register(0), operands.physical_register(1)];
         use crate::target::registers::x86_64::R13;
 
         if target != R13 {
-            emit!(emit.output, X86_64; Opcode::Move32Register => [register R13, register target];);
+            if program_counter_width(emit) == IntegerWidth::U64 {
+                emit!(emit.output, X86_64; Opcode::Move64Register => [register R13, register target];);
+            } else {
+                emit!(emit.output, X86_64; Opcode::Move32Register => [register R13, register target];);
+            }
         }
         dispatch_from_instruction_pointer(emit, opcode_scratch);
         Ok(())
@@ -1373,6 +1886,23 @@ impl Backend for X86_64Backend {
     ) -> Result<(), CompileError> {
         let address = machine_address(operands.operand(0));
         emit!(emit.output, X86_64; Opcode::Increment32Memory => [address address];);
+        Ok(())
+    }
+
+    fn finalize_memory_update(
+        &self,
+        emit: &mut Emit<'_>,
+        operation: BinaryOperation,
+        width: MemoryWidth,
+        operands: &[AllocatedOperand],
+    ) -> Result<(), CompileError> {
+        let address = machine_address(operands.operand(0));
+        let source = match operands.operand(1) {
+            AllocatedOperand::Immediate(value) => MachineOperand::Immediate(*value),
+            source => MachineOperand::PhysicalRegister(verified_register(source)),
+        };
+        let operation = super::AluOperation::from_binary(operation).expect("memory updates use ALU operations");
+        emit!(emit.output, X86_64; Opcode::MemoryUpdate { operation, width } => [address address, operand source];);
         Ok(())
     }
 
@@ -1510,6 +2040,30 @@ impl Backend for X86_64Backend {
         width: IntegerWidth,
         operands: &[AllocatedOperand],
     ) -> Result<(), CompileError> {
+        if operation == BinaryOperation::Multiply && width == IntegerWidth::U32 {
+            let [destination, lhs, rhs] = operands else {
+                unreachable!("allocated operation and operands were verified");
+            };
+            let destination = verified_register(destination);
+            let lhs = verified_register(lhs);
+            match rhs {
+                AllocatedOperand::Immediate(value) => {
+                    emit!(emit.output, X86_64; Opcode::Multiply32Immediate => [register destination, register lhs, immediate *value];);
+                }
+                rhs => {
+                    let rhs = verified_register(rhs);
+                    if destination == lhs {
+                        emit!(emit.output, X86_64; Opcode::Multiply32 => [register destination, register rhs];);
+                    } else if destination == rhs {
+                        emit!(emit.output, X86_64; Opcode::Multiply32 => [register destination, register lhs];);
+                    } else {
+                        push_move_register(emit, destination, lhs, IntegerWidth::U32);
+                        emit!(emit.output, X86_64; Opcode::Multiply32 => [register destination, register rhs];);
+                    }
+                }
+            }
+            return Ok(());
+        }
         if operation == BinaryOperation::Multiply {
             return multiply(emit, width, operands);
         }
@@ -1517,24 +2071,11 @@ impl Backend for X86_64Backend {
         let alu_operation =
             super::AluOperation::from_binary(operation).expect("allocated x86-64 ALU operation was verified");
         match (operation, width, operands) {
-            (BinaryOperation::And, IntegerWidth::U64, [destination, rhs, scratch, _reserved_scratch]) => {
+            (BinaryOperation::And, IntegerWidth::U64, [destination, AllocatedOperand::Immediate(value)])
+                if *value as u64 == 0xffff_ffff =>
+            {
                 let destination = verified_register(destination);
-                let scratch = verified_register(scratch);
-                match rhs {
-                    AllocatedOperand::Immediate(value) if *value as u64 == 0xffff_ffff => {
-                        push_move_register(emit, destination, destination, IntegerWidth::U32);
-                    }
-                    AllocatedOperand::Immediate(value) if i32::try_from(*value).is_ok() => {
-                        push_alu_immediate(emit, alu_operation, width, destination, *value);
-                    }
-                    AllocatedOperand::Immediate(value) => {
-                        emit!(emit.output, X86_64; Opcode::MoveAbsolute64Immediate => [register scratch, immediate *value];);
-                        push_alu_register(emit, alu_operation, width, destination, scratch);
-                    }
-                    rhs => {
-                        push_alu_register(emit, alu_operation, width, destination, verified_register(rhs));
-                    }
-                }
+                push_move_register(emit, destination, destination, IntegerWidth::U32);
             }
             (
                 BinaryOperation::And | BinaryOperation::Or | BinaryOperation::Xor,
@@ -1556,7 +2097,29 @@ impl Backend for X86_64Backend {
                 }
             }
             (
-                BinaryOperation::And | BinaryOperation::Or | BinaryOperation::Xor,
+                BinaryOperation::Subtract,
+                IntegerWidth::U32,
+                [destination, lhs, AllocatedOperand::PhysicalRegister(rhs)],
+            ) if destination.physical_register() == Some(*rhs)
+                && destination.physical_register() != lhs.physical_register() =>
+            {
+                // destination = lhs - destination
+                let destination = verified_register(destination);
+                emit!(emit.output, X86_64; Opcode::Negate32Register => [register destination];);
+                push_alu_register(
+                    emit,
+                    super::AluOperation::Add,
+                    IntegerWidth::U32,
+                    destination,
+                    verified_register(lhs),
+                );
+            }
+            (
+                BinaryOperation::And
+                | BinaryOperation::Or
+                | BinaryOperation::Xor
+                | BinaryOperation::Add
+                | BinaryOperation::Subtract,
                 IntegerWidth::U32,
                 [destination, lhs, rhs],
             ) => {
@@ -1750,13 +2313,274 @@ impl Backend for X86_64Backend {
         }
     }
 
-    fn finalize_divide(&self, emit: &mut Emit<'_>, operands: &[AllocatedOperand]) {
+    fn branch_ordered_float(
+        &self,
+        emit: &mut Emit<'_>,
+        lhs: PhysicalRegister,
+        rhs: PhysicalRegister,
+        comparison: crate::intrinsic::OrderedFloatComparison,
+        target: &Label,
+    ) -> Result<(), CompileError> {
+        use super::Condition;
+        use crate::intrinsic::OrderedFloatComparison::*;
+        // ucomisd reports an unordered comparison as "equal and below", so the relations are tested through the
+        // "above" conditions, which an unordered comparison never satisfies.
+        let (first, second, condition) = match comparison {
+            Less => (rhs, lhs, Condition::UnsignedGreater),
+            LessOrEqual => (rhs, lhs, Condition::UnsignedGreaterOrEqual),
+            Greater => (lhs, rhs, Condition::UnsignedGreater),
+            GreaterOrEqual => (lhs, rhs, Condition::UnsignedGreaterOrEqual),
+            Equal | NotEqual => (lhs, rhs, Condition::Equal),
+        };
+        emit!(emit.output, X86_64; Opcode::CompareDouble => [register first, register second];);
+        match comparison {
+            Equal => {
+                let unordered = emit.unique_label("unordered");
+                emit!(emit.output, X86_64;
+                    Opcode::JumpCondition(Condition::FloatUnordered) => [label unordered.clone()];
+                    Opcode::JumpCondition(Condition::Equal) => [label target.clone()];
+                    Opcode::Label => [label unordered];
+                );
+            }
+            NotEqual => {
+                emit!(emit.output, X86_64;
+                    Opcode::JumpCondition(Condition::FloatUnordered) => [label target.clone()];
+                    Opcode::JumpCondition(Condition::NotEqual) => [label target.clone()];
+                );
+            }
+            _ => {
+                emit!(emit.output, X86_64; Opcode::JumpCondition(condition) => [label target.clone()];);
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize_atomic(
+        &self,
+        emit: &mut Emit<'_>,
+        operation: crate::intrinsic::AtomicOperation,
+        operands: &[AllocatedOperand],
+    ) -> Result<(), CompileError> {
+        match operation.kind() {
+            crate::intrinsic::AtomicOperationKind::Fence => {
+                emit!(emit.output, X86_64; Opcode::MemoryFence => [];);
+                return Ok(());
+            }
+            // Plain loads are sequentially consistent with the locked read-modify-write instructions.
+            crate::intrinsic::AtomicOperationKind::Load => {
+                let destination = operands.physical_register(0);
+                let address = machine_address(operands.operand(1));
+                let width = match operation.width() {
+                    IntegerWidth::U8 => MemoryWidth::Byte,
+                    IntegerWidth::U16 => MemoryWidth::HalfWord,
+                    IntegerWidth::U32 => MemoryWidth::Word,
+                    IntegerWidth::U64 => MemoryWidth::DoubleWord,
+                };
+                emit!(emit.output, X86_64; Opcode::Load { width, signed: false } => [register destination, address address];);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let destination = operands.physical_register(0);
+        let address = machine_address(operands.operand(1));
+        if operation.kind() == crate::intrinsic::AtomicOperationKind::CompareExchange {
+            let replacement = operands.physical_register(2);
+            emit!(emit.output, X86_64; Opcode::AtomicCompareExchange(operation) => [register destination, address address, register replacement];);
+        } else {
+            emit!(emit.output, X86_64; Opcode::AtomicUpdate(operation) => [register destination, address address];);
+        }
+        // Narrow operations leave the register's upper bits as they were.
+        match operation.width() {
+            IntegerWidth::U8 | IntegerWidth::U16 => {
+                emit!(emit.output, X86_64; Opcode::ZeroExtend(operation.width()) => [register destination];);
+            }
+            IntegerWidth::U32 => push_move_register(emit, destination, destination, IntegerWidth::U32),
+            IntegerWidth::U64 => {}
+        }
+        Ok(())
+    }
+
+    fn finalize_vector(
+        &self,
+        emit: &mut Emit<'_>,
+        operation: crate::intrinsic::VectorOperation,
+        operands: &[AllocatedOperand],
+    ) -> Result<(), CompileError> {
+        use crate::intrinsic::VectorOperationKind;
+        match operation.kind() {
+            VectorOperationKind::FromU64Pair => {
+                let [destination, low, high] = operands.physical_registers();
+                emit!(emit.output, X86_64;
+                    Opcode::MoveGprToFpr64 => [register destination, register low];
+                    Opcode::InsertHigh64 => [register destination, register high];
+                );
+            }
+            VectorOperationKind::Binary => {
+                let [destination, rhs] = operands.physical_registers();
+                emit!(emit.output, X86_64; Opcode::VectorBinary(operation) => [register destination, register rhs];);
+            }
+            VectorOperationKind::Unary => {
+                let [destination, source] = operands.physical_registers();
+                emit!(emit.output, X86_64; Opcode::VectorUnary(operation) => [register destination, register source];);
+            }
+            VectorOperationKind::ToGeneralPurpose | VectorOperationKind::ToGeneralPurpose32 => {
+                let [destination, source] = operands.physical_registers();
+                emit!(emit.output, X86_64; Opcode::VectorToGeneralPurpose(operation) => [register destination, register source];);
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize_numeric(
+        &self,
+        emit: &mut Emit<'_>,
+        operation: crate::intrinsic::NumericOperation,
+        operands: &[AllocatedOperand],
+    ) -> Result<(), CompileError> {
+        use crate::intrinsic::NumericOperation::*;
+        use crate::target::registers::x86_64::{RAX, RDX};
+        let width = match operation {
+            DivideSigned32 | DivideUnsigned32 | RemainderSigned32 | RemainderUnsigned32 | CountLeadingZeros32
+            | CountTrailingZeros32 | PopulationCount32 | RotateLeft32 | RotateRight32 => IntegerWidth::U32,
+            _ => IntegerWidth::U64,
+        };
+        let bits: i64 = if width == IntegerWidth::U32 { 32 } else { 64 };
+        match operation {
+            DivideSigned32 | DivideUnsigned32 | RemainderSigned32 | RemainderUnsigned32 | DivideSigned64
+            | DivideUnsigned64 | RemainderSigned64 | RemainderUnsigned64 => {
+                let [_, dividend, divisor, _] = operands.physical_registers();
+                let signed = matches!(
+                    operation,
+                    DivideSigned32 | RemainderSigned32 | DivideSigned64 | RemainderSigned64
+                );
+                if dividend != RAX {
+                    push_move_register(emit, RAX, dividend, width);
+                }
+                if signed {
+                    if width == IntegerWidth::U32 {
+                        emit!(emit.output, X86_64; Opcode::SignExtendEaxToEdx => []; Opcode::SignedDivide32Register => [register divisor];);
+                    } else {
+                        emit!(emit.output, X86_64; Opcode::SignExtendRaxToRdx => []; Opcode::SignedDivide64Register => [register divisor];);
+                    }
+                } else {
+                    push_alu_register(emit, super::AluOperation::Xor, IntegerWidth::U32, RDX, RDX);
+                    emit!(emit.output, X86_64; Opcode::UnsignedDivide(width) => [register divisor];);
+                }
+            }
+            CountLeadingZeros32 | CountLeadingZeros64 => {
+                let [destination, source] = operands.physical_registers();
+                if emit.has_lzcnt {
+                    emit!(emit.output, X86_64; Opcode::CountLeadingZeros(width) => [register destination, register source];);
+                } else {
+                    // NB: bsr finds the index of the highest set bit, and the xor turns it into bits - 1 - index, the
+                    //     count. For zero, bsr leaves the destination undefined, so it takes 2 * bits - 1 instead,
+                    //     which the xor turns into bits.
+                    let nonzero = emit.unique_label("leading_zeros_nonzero");
+                    emit!(emit.output, X86_64;
+                        Opcode::BitScanReverse(width) => [register destination, register source];
+                        Opcode::JumpCondition(super::Condition::NonZero) => [label nonzero.clone()];
+                        Opcode::Move32Immediate => [register destination, immediate 2 * bits - 1];
+                        Opcode::Label => [label nonzero];
+                    );
+                    push_alu_immediate(emit, super::AluOperation::Xor, width, destination, bits - 1);
+                }
+            }
+            CountTrailingZeros32 | CountTrailingZeros64 => {
+                let [destination, source] = operands.physical_registers();
+                if emit.has_bmi1 {
+                    emit!(emit.output, X86_64; Opcode::CountTrailingZeros(width) => [register destination, register source];);
+                } else {
+                    // NB: bsf finds the index of the lowest set bit, which is the count, but leaves the destination
+                    //     undefined for zero, whose count is the bit width.
+                    let nonzero = emit.unique_label("trailing_zeros_nonzero");
+                    emit!(emit.output, X86_64;
+                        Opcode::BitScanForward(width) => [register destination, register source];
+                        Opcode::JumpCondition(super::Condition::NonZero) => [label nonzero.clone()];
+                        Opcode::Move32Immediate => [register destination, immediate bits];
+                        Opcode::Label => [label nonzero];
+                    );
+                }
+            }
+            PopulationCount32 | PopulationCount64 => {
+                let [destination, source] = operands.physical_registers();
+                emit!(emit.output, X86_64; Opcode::PopulationCount(width) => [register destination, register source];);
+            }
+            RotateLeft32 | RotateLeft64 => {
+                let [destination, _] = operands.physical_registers();
+                emit!(emit.output, X86_64; Opcode::RotateLeft(width) => [register destination];);
+            }
+            RotateRight32 | RotateRight64 => {
+                let [destination, _] = operands.physical_registers();
+                emit!(emit.output, X86_64; Opcode::RotateRight(width) => [register destination];);
+            }
+            Float64FromBits
+            | Float32FromBits
+            | Float64ToBits
+            | Float32ToBits
+            | TruncateFloat64ToSigned64
+            | ConvertSigned64ToFloat32
+            | ConvertSigned64ToFloat64
+            | RoundFloat64ToZero
+            | RoundFloat64ToNearest
+            | RoundFloat64Up
+            | RoundFloat64Down
+            | SquareRootFloat64
+            | SquareRootFloat32
+            | PromoteFloat32
+            | DemoteFloat64
+            | AddFloat32
+            | SubtractFloat32
+            | MultiplyFloat32
+            | DivideFloat32 => {
+                let [destination, source] = operands.physical_registers();
+                let opcode = match operation {
+                    Float64FromBits => Opcode::MoveGprToFpr64,
+                    Float32FromBits => Opcode::MoveGprToFpr32,
+                    Float64ToBits => Opcode::MoveFprToGpr64,
+                    Float32ToBits => Opcode::MoveFprToGpr32,
+                    TruncateFloat64ToSigned64 => Opcode::TruncateDoubleToSigned64,
+                    ConvertSigned64ToFloat32 => Opcode::ConvertSigned64ToSingle,
+                    ConvertSigned64ToFloat64 => Opcode::ConvertSigned64ToDouble,
+                    RoundFloat64ToNearest => Opcode::RoundDouble(0),
+                    RoundFloat64Down => Opcode::RoundDouble(1),
+                    RoundFloat64Up => Opcode::RoundDouble(2),
+                    RoundFloat64ToZero => Opcode::RoundDouble(3),
+                    SquareRootFloat64 => Opcode::SquareRootDouble,
+                    SquareRootFloat32 => Opcode::SquareRootSingle,
+                    PromoteFloat32 => Opcode::SingleToDouble,
+                    DemoteFloat64 => Opcode::DoubleToSingle,
+                    AddFloat32 => Opcode::SingleArithmetic(crate::intrinsic::FloatBinaryOperation::Add),
+                    SubtractFloat32 => Opcode::SingleArithmetic(crate::intrinsic::FloatBinaryOperation::Subtract),
+                    MultiplyFloat32 => Opcode::SingleArithmetic(crate::intrinsic::FloatBinaryOperation::Multiply),
+                    DivideFloat32 => Opcode::SingleArithmetic(crate::intrinsic::FloatBinaryOperation::Divide),
+                    _ => unreachable!(),
+                };
+                emit!(emit.output, X86_64; opcode => [register destination, register source];);
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize_divide(&self, emit: &mut Emit<'_>, width: IntegerWidth, operands: &[AllocatedOperand]) {
         let [_, dividend, divisor, accumulator] = operands.physical_registers();
 
+        let (move_dividend, sign_extend, divide) = match width {
+            IntegerWidth::U32 => (
+                Opcode::Move32Register,
+                Opcode::SignExtendEaxToEdx,
+                Opcode::SignedDivide32Register,
+            ),
+            IntegerWidth::U64 => (
+                Opcode::Move64Register,
+                Opcode::SignExtendRaxToRdx,
+                Opcode::SignedDivide64Register,
+            ),
+            _ => unreachable!("remainder requires a 32-bit or 64-bit width"),
+        };
         emit!(emit.output, X86_64;
-            Opcode::Move32Register => [register accumulator, register dividend];
-            Opcode::SignExtendEaxToEdx => [];
-            Opcode::SignedDivide32Register => [register divisor];
+            move_dividend => [register accumulator, register dividend];
+            sign_extend => [];
+            divide => [register divisor];
         );
     }
 }

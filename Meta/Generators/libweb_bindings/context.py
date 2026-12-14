@@ -117,11 +117,13 @@ class GenerationContext:
                 seen_included_mixins.add(key)
                 included_mixins.setdefault(key[0], []).append(included_mixin)
         self.interfaces = {
-            type_: merge_interface(
-                interface,
-                partial_interfaces.get(type_, []),
-                included_mixins.get(type_, []),
-                self.mixins,
+            type_: with_rust_bindings_members(
+                merge_interface(
+                    interface,
+                    partial_interfaces.get(type_, []),
+                    included_mixins.get(type_, []),
+                    self.mixins,
+                )
             )
             for type_, interface in interfaces.items()
         }
@@ -262,7 +264,9 @@ class GenerationContext:
             seen_types.add(resolved_type_without_nullable)
 
             typedef_type = self.typedefs[resolved_type.name].type
-            resolved_type = typedef_type.clone_with_nullable(resolved_type.nullable or typedef_type.nullable)
+            resolved_type = typedef_type.clone_with_nullable(
+                resolved_type.nullable or typedef_type.nullable
+            ).with_extended_attributes({**typedef_type.extended_attributes, **resolved_type.extended_attributes})
 
             if isinstance(resolved_type, IDLUnionType):
                 return IDLUnionType(
@@ -310,6 +314,27 @@ def merge_interface_members(target: Interface, source: Interface) -> None:
     target.iterable = target.iterable or source.iterable
 
 
+def merge_partial_interface_extended_attributes(target: Interface, partial_interface: Interface) -> Interface:
+    # https://webidl.spec.whatwg.org/#LegacyOverrideBuiltIns
+    # [LegacyOverrideBuiltIns] on a partial interface is considered to appear on the interface itself, and must be on
+    # the partial that defines the named property getter. It is not a member-level attribute, so it is lifted onto
+    # the merged interface rather than propagated onto the partial's members.
+    if "LegacyOverrideBuiltIns" not in partial_interface.extended_attributes:
+        return partial_interface
+
+    if partial_interface.named_property_getter is None:
+        raise RuntimeError(
+            f"[LegacyOverrideBuiltIns] on partial interface '{target.name}' must be on the partial interface that "
+            "defines the named property getter"
+        )
+
+    target.extended_attributes["LegacyOverrideBuiltIns"] = ""
+
+    member_extended_attributes = dict(partial_interface.extended_attributes)
+    del member_extended_attributes["LegacyOverrideBuiltIns"]
+    return replace(partial_interface, extended_attributes=member_extended_attributes)
+
+
 def merge_interface(
     interface: Interface,
     partial_interfaces: list[Interface],
@@ -323,14 +348,81 @@ def merge_interface(
     for partial_interface in partial_interfaces:
         if partial_interface.extended_attributes.get("Exposed") == "Nobody":
             continue
+        partial_interface = merge_partial_interface_extended_attributes(merged_interface, partial_interface)
         merge_interface_members(merged_interface, partial_interface)
 
     for included_mixin in included_mixins:
         mixin = mixins.get(included_mixin.mixin_name)
         if mixin is None:
             raise RuntimeError(f"Included mixin '{included_mixin.mixin_name}' does not exist")
+        if merged_interface.extended_attributes.get("ImplementedIn") == "Rust":
+            mixin = without_implemented_in_rust(mixin)
         merge_interface_members(merged_interface, mixin)
     return merged_interface
+
+
+def with_rust_bindings_members(interface: Interface) -> Interface:
+    """An interface implemented in C++ that is [RustBindings] gives that extended attribute to its regular attributes
+    and operations, its static operations, and its special operations with an identifier, whose bindings the Rust bindings do not have
+    another way to implement: those that are not [ImplementedIn=Rust], [CachedAttribute], [FIXME], [Reflect],
+    [Default] or event handler IDL attributes."""
+    if "RustBindings" not in interface.extended_attributes:
+        return interface
+
+    def mark(members):
+        return [
+            member
+            if any(
+                name in member.extended_attributes
+                for name in ("CachedAttribute", "Default", "FIXME", "ImplementedIn", "Reflect")
+            )
+            or getattr(getattr(member, "type", None), "name", None)
+            in ("EventHandler", "EventHandlerNonNull", "OnBeforeUnloadEventHandler", "OnErrorEventHandler")
+            else replace(member, extended_attributes={**member.extended_attributes, "RustBindings": ""})
+            for member in members
+        ]
+
+    def mark_special(special_operation):
+        # NB: Only a special operation with an identifier has a regular operation, see named_special_operations().
+        if special_operation is None or not special_operation.name:
+            return special_operation
+        return mark([special_operation])[0]
+
+    return replace(
+        interface,
+        regular_attributes=mark(interface.regular_attributes),
+        regular_operations=mark(interface.regular_operations),
+        static_operations=mark(interface.static_operations),
+        indexed_property_getter=mark_special(interface.indexed_property_getter),
+        named_property_getter=mark_special(interface.named_property_getter),
+        named_property_setter=mark_special(interface.named_property_setter),
+        named_property_deleter=mark_special(interface.named_property_deleter),
+    )
+
+
+def without_implemented_in_rust(mixin: Interface) -> Interface:
+    """A mixin whose members say nothing of being implemented in Rust. A member of a mixin that an interface
+    implemented in C++ includes says it is implemented in Rust, which an interface implemented in Rust as a whole
+    says of every member it includes."""
+
+    def strip(members):
+        return [
+            replace(
+                member,
+                extended_attributes={
+                    name: value for name, value in member.extended_attributes.items() if name != "ImplementedIn"
+                },
+            )
+            if member.extended_attributes.get("ImplementedIn") == "Rust"
+            else member
+            for member in members
+        ]
+
+    return replace(
+        mixin,
+        regular_attributes=strip(mixin.regular_attributes),
+        regular_operations=strip(mixin.regular_operations),
+    )
 
 
 def merge_mixin(mixin: Interface, partial_mixins: list[Interface]) -> Interface:
@@ -351,6 +443,7 @@ def copy_interface(interface: Interface) -> Interface:
         constants=list(interface.constants),
         regular_attributes=list(interface.regular_attributes),
         static_attributes=list(interface.static_attributes),
+        extended_attributes=dict(interface.extended_attributes),
         regular_operations=list(interface.regular_operations),
         static_operations=list(interface.static_operations),
         constructors=list(interface.constructors),

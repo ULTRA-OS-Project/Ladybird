@@ -4,22 +4,29 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/Serialize.h>
 #include <LibWeb/CSS/URL.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
 
 namespace Web::CSS {
 
 URL::URL(String url, Type type, Vector<RequestURLModifier> request_url_modifiers)
     : m_type(type)
-    , m_url(move(url))
+    , m_url(Utf16String::from_utf8(url))
     , m_request_url_modifiers(move(request_url_modifiers))
 {
 }
 
 URL::URL(Utf16View url, Type type, Vector<RequestURLModifier> request_url_modifiers)
-    : URL(MUST(url.to_utf8()), type, move(request_url_modifiers))
+    : URL(Utf16String::from_utf16(url), type, move(request_url_modifiers))
+{
+}
+
+URL::URL(Utf16String url, Type type, Vector<RequestURLModifier> request_url_modifiers)
+    : m_type(type)
+    , m_url(move(url))
+    , m_request_url_modifiers(move(request_url_modifiers))
 {
 }
 
@@ -42,8 +49,7 @@ Utf16String URL::to_utf16_string() const
         break;
     }
 
-    auto url = Utf16String::from_utf8_without_validation(m_url);
-    serialize_a_string(builder, url);
+    serialize_a_string(builder, m_url);
 
     for (auto const& modifier : m_request_url_modifiers) {
         builder.append_ascii(' ');
@@ -53,8 +59,6 @@ Utf16String URL::to_utf16_string() const
     builder.append_ascii(')');
     return builder.to_string();
 }
-
-bool URL::operator==(URL const&) const = default;
 
 RequestURLModifier RequestURLModifier::create_cross_origin(CrossOriginModifierValue value)
 {
@@ -77,7 +81,7 @@ RequestURLModifier::RequestURLModifier(Type type, Value value)
 {
 }
 
-void RequestURLModifier::modify_request(GC::Ref<Fetch::Infrastructure::Request> request) const
+void RequestURLModifier::modify_request(NonnullRefPtr<Fetch::Infrastructure::Request> request) const
 {
     switch (m_type) {
     case Type::CrossOrigin: {
@@ -161,7 +165,5 @@ Utf16String RequestURLModifier::to_utf16_string() const
     builder.append_ascii(')');
     return builder.to_string();
 }
-
-bool RequestURLModifier::operator==(RequestURLModifier const&) const = default;
 
 }

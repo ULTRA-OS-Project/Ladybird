@@ -1,0 +1,251 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Handles to the C++ global objects and Documents.
+
+use core::ffi::c_void;
+use core::ptr::NonNull;
+
+use libjs_rust::api::{Gc, MarkedVec, Object, Realm, Trace, Vm, wrappable_of};
+
+use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
+use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::interface::Wrappable;
+use crate::bindings::realm_data::realm_data;
+use crate::dom::document::CppDocument;
+use crate::event_timing::event_timing::{WindowEventTimingState, WindowEventTimingStateRef};
+use crate::html::window_or_worker_global_scope::CppWindowOrWorkerGlobalScope;
+
+unsafe extern "C" {
+    fn web_bindings_wrappable_as_window(wrappable: *mut c_void) -> *mut c_void;
+    fn web_bindings_for_each_active_window(ctx: *mut c_void, on_window: unsafe extern "C" fn(*mut c_void, *mut c_void));
+    fn web_bindings_window_associated_document(window: *mut c_void) -> *mut c_void;
+    fn web_bindings_window_relevant_settings_object(window: *mut c_void) -> *mut c_void;
+    fn web_bindings_window_page_id(window: *mut c_void) -> u64;
+    fn web_bindings_window_pdf_viewer_supported(window: *mut c_void) -> bool;
+    fn web_bindings_window_has_sticky_activation(window: *mut c_void) -> bool;
+    fn web_bindings_window_has_transient_activation(window: *mut c_void) -> bool;
+    fn web_bindings_window_consume_user_activation(window: *mut c_void);
+    fn web_bindings_window_give_transient_activation(window: *mut c_void);
+    fn web_bindings_wrappable_is_dedicated_worker_global_scope(wrappable: *mut c_void) -> bool;
+    fn web_bindings_wrappable_is_service_worker_global_scope(wrappable: *mut c_void) -> bool;
+    fn web_bindings_wrappable_as_worker_global_scope(wrappable: *mut c_void) -> *mut c_void;
+    fn web_bindings_worker_global_scope_is_closing(worker_global_scope: *mut c_void) -> bool;
+    fn web_bindings_worker_global_scope_url(worker_global_scope: *mut c_void) -> liburl_rust::RustUrl;
+}
+
+/// https://html.spec.whatwg.org/multipage/nav-history-apis.html#window
+#[derive(Clone, Trace)]
+pub(crate) struct CppWindow(CppCell);
+
+/// https://html.spec.whatwg.org/multipage/workers.html#workerglobalscope
+#[derive(Clone, Trace)]
+pub(crate) struct CppWorkerGlobalScope(CppCell);
+
+/// The cell of a C++ object that LibWeb returns, or None for a null pointer.
+///
+/// # Safety
+///
+/// `cell` must be null or a live cell of LibWeb's C++ code.
+unsafe fn cell_if_not_null(cell: *mut c_void) -> Option<CppCell> {
+    // SAFETY: The caller passes a live cell.
+    NonNull::new(cell).map(|cell| unsafe { CppCell::from_raw(cell.as_ptr()) })
+}
+
+/// The Bindings::Wrappable that the global object wraps, or null if it wraps none.
+fn wrappable_of_global_object(global_object: Gc<Object>) -> *mut c_void {
+    wrappable_of(&global_object).map_or(core::ptr::null_mut(), NonNull::as_ptr)
+}
+
+/// https://html.spec.whatwg.org/multipage/webappapis.html#concept-relevant-global
+pub(crate) fn relevant_global_object<T: Wrappable>(object: &T) -> Gc<Object> {
+    object
+        .relevant_realm()
+        .expect("the implementation knows the realm of the relevant global object")
+        .global_object()
+}
+
+/// The Window that the global object is, if it is one.
+pub(crate) fn window_from_global_object(global_object: Gc<Object>) -> Option<CppWindow> {
+    // SAFETY: The wrappable is null or live, and LibWeb returns null or the live Window that it is.
+    unsafe {
+        cell_if_not_null(web_bindings_wrappable_as_window(wrappable_of_global_object(
+            global_object,
+        )))
+    }
+    .map(CppWindow)
+}
+
+/// The associated Document of the Window that is the global object of the realm, as the start of its cell.
+pub(crate) fn realm_window_associated_document(realm: Gc<Realm>) -> *mut c_void {
+    // SAFETY: The wrappable is null or live, and LibWeb returns null or the live Window that it is.
+    let window = unsafe { web_bindings_wrappable_as_window(wrappable_of_global_object(realm.global_object())) };
+    assert!(!window.is_null(), "the global object of the realm is a Window");
+    // SAFETY: The Window is live, and LibWeb returns its live associated Document.
+    unsafe { web_bindings_window_associated_document(window) }
+}
+
+/// Whether the global object is a Window.
+pub(crate) fn global_object_is_window(global_object: Gc<Object>) -> bool {
+    // SAFETY: The wrappable is null or live.
+    !unsafe { web_bindings_wrappable_as_window(wrappable_of_global_object(global_object)) }.is_null()
+}
+
+/// The WorkerGlobalScope that the global object is, if it is one.
+pub(crate) fn worker_global_scope_from_global_object(global_object: Gc<Object>) -> Option<CppWorkerGlobalScope> {
+    // SAFETY: The wrappable is null or live, and LibWeb returns null or the live WorkerGlobalScope that it is.
+    unsafe {
+        cell_if_not_null(web_bindings_wrappable_as_worker_global_scope(
+            wrappable_of_global_object(global_object),
+        ))
+    }
+    .map(CppWorkerGlobalScope)
+}
+
+/// Whether the global object is a DedicatedWorkerGlobalScope, which the [Exposed=DedicatedWorker] members of an
+/// interface exposed elsewhere as well are defined for.
+pub(crate) fn is_dedicated_worker_global_scope(global_object: Gc<Object>) -> bool {
+    // SAFETY: The wrappable is null or live.
+    unsafe { web_bindings_wrappable_is_dedicated_worker_global_scope(wrappable_of_global_object(global_object)) }
+}
+
+pub(crate) fn is_service_worker_global_scope(global_object: Gc<Object>) -> bool {
+    // SAFETY: The wrappable is null or live.
+    unsafe { web_bindings_wrappable_is_service_worker_global_scope(wrappable_of_global_object(global_object)) }
+}
+
+pub(crate) fn window_or_worker_global_scope_from_global_object(
+    global_object: Gc<Object>,
+) -> Option<CppWindowOrWorkerGlobalScope> {
+    if window_from_global_object(global_object).is_some()
+        || worker_global_scope_from_global_object(global_object).is_some()
+    {
+        return Some(CppWindowOrWorkerGlobalScope(global_object));
+    }
+    None
+}
+
+unsafe extern "C" fn on_active_window(windows: *mut c_void, window: *mut c_void) {
+    // SAFETY: windows is the list of the caller, and LibWeb passes a live Window.
+    unsafe { &*windows.cast::<MarkedVec<'_, CppWindow>>() }.push(CppWindow(unsafe { CppCell::from_raw(window) }));
+}
+
+/// Every Window of this process whose associated Document is fully active.
+pub(crate) fn active_windows(vm: &Vm) -> MarkedVec<'_, CppWindow> {
+    let windows = MarkedVec::new(vm);
+    // SAFETY: The list outlives the call.
+    unsafe { web_bindings_for_each_active_window((&raw const windows).cast_mut().cast(), on_active_window) };
+    windows
+}
+
+impl CppWindow {
+    pub(crate) fn from_lent(window: &LentCppCell<cpp_class::Window>) -> Self {
+        Self(CppCell::from_lent(window))
+    }
+
+    /// # Safety
+    ///
+    /// `window` must be a live Window.
+    pub(crate) unsafe fn from_raw(window: *mut c_void) -> Self {
+        // SAFETY: The caller passes a live Window.
+        Self(unsafe { CppCell::from_raw(window) })
+    }
+
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+
+    // https://w3c.github.io/event-timing/#sec-modifications-HTML
+    pub(crate) fn event_timing_state(&self, vm: &Vm) -> WindowEventTimingStateRef {
+        let data = realm_data(vm, self.realm());
+        if let Some(state) = data.event_timing_state.get() {
+            return state;
+        }
+        let state = WindowEventTimingState::create(vm);
+        data.event_timing_state.set(Some(state));
+        state
+    }
+
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#concept-relevant-realm
+    pub(crate) fn realm(&self) -> Gc<Realm> {
+        // SAFETY: The Window is live, and LibWeb returns its live relevant settings object.
+        unsafe { CppEnvironmentSettingsObject::from_raw(web_bindings_window_relevant_settings_object(self.0.as_ptr())) }
+            .realm()
+    }
+
+    /// The Window as an EventTarget.
+    pub(crate) fn as_event_target(&self) -> CppEventTarget {
+        // SAFETY: The Window is live, and is an EventTarget whose cell starts where the Window's does, as EventTarget is
+        //         its primary base class.
+        unsafe { CppEventTarget::from_raw(self.0.as_ptr()) }
+    }
+
+    /// The id of the page whose traversable navigable the Window's navigable belongs to.
+    pub(crate) fn page_id(&self) -> u64 {
+        // SAFETY: The Window is live.
+        unsafe { web_bindings_window_page_id(self.0.as_ptr()) }
+    }
+
+    /// https://html.spec.whatwg.org/multipage/system-state.html#pdf-viewer-supported
+    pub(crate) fn pdf_viewer_supported(&self) -> bool {
+        // SAFETY: The Window is live.
+        unsafe { web_bindings_window_pdf_viewer_supported(self.0.as_ptr()) }
+    }
+
+    /// https://html.spec.whatwg.org/multipage/interaction.html#sticky-activation
+    pub(crate) fn has_sticky_activation(&self) -> bool {
+        // SAFETY: The Window is live.
+        unsafe { web_bindings_window_has_sticky_activation(self.0.as_ptr()) }
+    }
+
+    /// https://html.spec.whatwg.org/multipage/interaction.html#transient-activation
+    pub(crate) fn has_transient_activation(&self) -> bool {
+        // SAFETY: The Window is live.
+        unsafe { web_bindings_window_has_transient_activation(self.0.as_ptr()) }
+    }
+
+    /// https://html.spec.whatwg.org/multipage/interaction.html#consume-user-activation
+    pub(crate) fn consume_user_activation(&self) {
+        // SAFETY: The Window is live.
+        unsafe { web_bindings_window_consume_user_activation(self.0.as_ptr()) };
+    }
+
+    /// https://html.spec.whatwg.org/multipage/interaction.html#transient-activation
+    pub(crate) fn give_transient_activation(&self) {
+        // SAFETY: The Window is live.
+        unsafe { web_bindings_window_give_transient_activation(self.0.as_ptr()) };
+    }
+
+    /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-document-window
+    pub(crate) fn associated_document(&self) -> CppDocument {
+        // SAFETY: The Window is live, and LibWeb returns its live associated Document.
+        unsafe { CppDocument::from_raw(web_bindings_window_associated_document(self.0.as_ptr())) }
+    }
+}
+
+impl CppWorkerGlobalScope {
+    /// # Safety
+    ///
+    /// `worker_global_scope` must be a live WorkerGlobalScope.
+    pub(crate) unsafe fn from_raw(worker_global_scope: *mut c_void) -> Self {
+        // SAFETY: The caller passes a live WorkerGlobalScope.
+        Self(unsafe { CppCell::from_raw(worker_global_scope) })
+    }
+
+    /// https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-url
+    pub(crate) fn url(&self) -> liburl_rust::Url {
+        // SAFETY: The WorkerGlobalScope is live, and LibWeb lends its URL, which this copies before the
+        //         WorkerGlobalScope can change it.
+        unsafe { web_bindings_worker_global_scope_url(self.0.as_ptr()).to_url() }
+    }
+
+    /// https://html.spec.whatwg.org/multipage/workers.html#dom-workerglobalscope-closing
+    pub(crate) fn is_closing(&self) -> bool {
+        // SAFETY: The WorkerGlobalScope is live.
+        unsafe { web_bindings_worker_global_scope_is_closing(self.0.as_ptr()) }
+    }
+}

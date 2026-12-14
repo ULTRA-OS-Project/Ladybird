@@ -4,18 +4,16 @@ set(SOURCES
     ByteString.cpp
     ByteStringImpl.cpp
     CircularBuffer.cpp
-    ConstrainedStream.cpp
-    CountingStream.cpp
+    Demangle.cpp
     Error.cpp
     FFIHelpers.cpp
-    FlyString.cpp
     Format.cpp
-    GenericLexer.cpp
     Hex.cpp
     JsonArray.cpp
     JsonObject.cpp
     JsonParser.cpp
     JsonValue.cpp
+    MathFunctions.cpp
     MemoryStream.cpp
     NumberFormat.cpp
     OptionParser.cpp
@@ -43,14 +41,24 @@ if (WIN32)
     list(APPEND SOURCES
         LexicalPathWindows.cpp
         DemangleWindows.cpp
+        ConditionVariableWindows.cpp
+        MutexWindows.cpp
+        RWLockWindows.cpp
     )
 else()
-    list(APPEND SOURCES LexicalPath.cpp)
+    list(APPEND SOURCES
+        LexicalPath.cpp
+        ConditionVariablePOSIX.cpp
+        MutexPOSIX.cpp
+        RWLockPOSIX.cpp
+    )
 endif()
 
 ladybird_lib(AK ak)
 
 configure_file(Debug.h.in Debug.h @ONLY)
+
+target_include_directories(AK SYSTEM PRIVATE "${LLVM_LIBC_INCLUDE_DIR}/llvm-libc")
 
 
 if(cpptrace_FOUND AND LADYBIRD_ENABLE_CPPTRACE)
@@ -68,7 +76,7 @@ else()
 endif()
 configure_file(Backtrace.h.in Backtrace.h @ONLY)
 
-target_link_libraries(AK PRIVATE FastFloat::fast_float fmt::fmt simdutf::simdutf)
+target_link_libraries(AK PRIVATE FastFloat::fast_float simdutf::simdutf zmij::zmij)
 
 set(MIMALLOC_VISIBILITY PRIVATE)
 if (NOT BUILD_SHARED_LIBS)
@@ -92,12 +100,7 @@ if (WIN32)
     # FIXME: Windows on ARM
     target_link_libraries(AK PRIVATE clang_rt.builtins-x86_64.lib)
     target_link_libraries(AK PRIVATE Bcrypt.lib)
-    target_link_libraries(AK PRIVATE delayimp.lib)
-    set(DELAYLOAD_DBGHLP_VISIBILITY PRIVATE)
-    if (NOT BUILD_SHARED_LIBS)
-        set(DELAYLOAD_DBGHLP_VISIBILITY INTERFACE)
-    endif()
-    target_link_options(AK ${DELAYLOAD_DBGHLP_VISIBILITY} /DELAYLOAD:dbghelp.dll)
+    ladybird_delay_load(AK dbghelp.dll)
     # FIXME: Add support for building LibUnicode in sanitize
     #   lld-link: error: /failifmismatch: mismatch detected for 'annotate_string':
     #   >>> lagom-ak.lib(Utf16View.cpp.obj) has value 1
@@ -111,14 +114,6 @@ elseif (APPLE)
         set(ASSERTION_HANDLER_VISIBILITY INTERFACE)
     endif()
     target_link_options(AK ${ASSERTION_HANDLER_VISIBILITY} LINKER:-U,_ak_assertion_handler)
-    if (NOT BUILD_SHARED_LIBS)
-        target_link_options(AK INTERFACE
-            LINKER:-u,_ladybird_rust_alloc
-            LINKER:-u,_ladybird_rust_alloc_zeroed
-            LINKER:-u,_ladybird_rust_dealloc
-            LINKER:-u,_ladybird_rust_realloc
-        )
-    endif()
 endif()
 
 # Manually install AK headers

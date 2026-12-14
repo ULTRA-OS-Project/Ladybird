@@ -1,6 +1,7 @@
 // https://w3c.github.io/uievents/#textevent
-[Exposed=Window]
+[Exposed=Window, ImplementedIn=Rust]
 interface TextEvent : UIEvent {
-    readonly attribute Utf16DOMString data;
-    undefined initTextEvent([Utf16FlyString] Utf16DOMString type, optional boolean bubbles = false, optional boolean cancelable = false, optional WindowProxy? view = null, optional Utf16DOMString data = "undefined");
+    readonly attribute DOMString data;
+    // FIXME: Spec issue: We use a WindowProxy instead of a Window: https://github.com/w3c/uievents/issues/388
+    undefined initTextEvent(DOMString type, optional boolean bubbles = false, optional boolean cancelable = false, optional WindowProxy? view = null, optional DOMString data = "undefined");
 };

@@ -16,14 +16,18 @@
 #include <LibGC/Weak.h>
 #include <LibJS/Forward.h>
 #include <LibJS/Heap/Cell.h>
+#include <LibJS/Runtime/HostObject.h>
 #include <LibJS/Runtime/Object.h>
 #include <LibJS/Runtime/Value.h>
 #include <LibURL/Origin.h>
 #include <LibWeb/Bindings/IntrinsicDefinitions.h>
+#include <LibWeb/DOM/NodeClassId.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 
 namespace Web::Bindings {
+
+class RustInterfaceCell;
 
 template<typename Implementation, typename Call>
 decltype(auto) invoke_first_available(Implementation& implementation, Call&& call)
@@ -55,35 +59,47 @@ decltype(auto) invoke_first_available_static(FirstCall&& first_call, SecondCall&
         return invoke_first_available_static<Implementation>(second_call, remaining_calls...);
 }
 
-// The realm passed to these helpers is the preferred realm for wrapper allocation.
+// The realm passed to this helper is the preferred realm for wrapper allocation.
 // Wrapper identity is keyed by the caller's WrapperWorld.
-WEB_API GC::Ref<PlatformObject> create_global_object_wrapper(JS::Realm& wrapper_realm, GC::Ref<Wrappable>);
-WEB_API GC::Ref<PlatformObject> create_wrapper_for_wrappable(JS::Realm& wrapper_realm, GC::Ref<Wrappable>);
-WEB_API JS::Realm& wrapper_realm_for_wrappable(WrapperWorld const& wrapper_world, JS::Realm& preferred_realm, GC::Ref<Wrappable>);
-WEB_API JS::Realm& wrapper_realm_for_node(WrapperWorld const& wrapper_world, JS::Realm& preferred_realm, DOM::Node&);
-WEB_API GC::Ref<PlatformObject> wrap(WrapperWorld& wrapper_world, JS::Realm& preferred_realm, GC::Ref<Wrappable>);
-WEB_API JS::Realm& this_value_realm(JS::Realm& fallback_realm, JS::Value);
-WEB_API JS::ThrowCompletionOr<void> set_prototype_of_cached_main_world_wrapper(Wrappable&, JS::Object&);
-WEB_API void preserve_wrapper(Wrappable&, PlatformObject&);
-WEB_API bool wrapper_is_preserved(PlatformObject const&);
+WEB_API GC::Ref<JS::HostObject> create_wrapper_for_wrappable(JS::Realm& wrapper_realm, GC::Ref<Wrappable>);
+
+// Preserves the wrapper, as script made its identity outlive the references to it: it lives as long as its wrappable
+// from now on. Defined in Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs.
+extern "C" void web_bindings_preserve_identity_of_platform_object(JSObject* wrapper);
+
+// What C++ asks of the wrapper of a wrappable in the main world, which the Rust bindings own, see
+// Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs.
+extern "C" {
+JS::Realm* web_bindings_main_world_wrapper_realm(Wrappable const*);
+void web_bindings_invalidate_property_lookup_caches_of_main_world_wrapper(Wrappable*);
+void web_bindings_clear_cached_accessor_value_of_main_world_wrapper(Wrappable*, u8 const* name, size_t name_length);
+JSCompletion web_bindings_set_prototype_of_main_world_wrapper(Wrappable*, JSObject* prototype);
+}
 
 #ifndef WEB_WRAPPABLE
-#    define WEB_WRAPPABLE(class_, base_class)                           \
-        GC_CELL(class_, base_class)                                     \
-    public:                                                             \
-        using Base::initialize;                                         \
-        virtual Bindings::InterfaceName interface_name() const override \
-        {                                                               \
-            return Bindings::InterfaceName::class_;                     \
-        }                                                               \
-        virtual bool implements_interface(                              \
-            String const& interface) const override                     \
-        {                                                               \
-            if (interface == #class_)                                   \
-                return true;                                            \
-            return Base::implements_interface(interface);               \
-        }                                                               \
-                                                                        \
+#    define WEB_WRAPPABLE(class_, base_class)                                               \
+        GC_CELL(class_, base_class)                                                         \
+    public:                                                                                 \
+        using Base::initialize;                                                             \
+        static constexpr auto s_interface_name = Bindings::InterfaceName::class_;           \
+        virtual Bindings::InterfaceName interface_name() const override                     \
+        {                                                                                   \
+            return s_interface_name;                                                        \
+        }                                                                                   \
+        virtual bool implements_interface(Bindings::InterfaceName interface) const override \
+        {                                                                                   \
+            if (interface == s_interface_name)                                              \
+                return true;                                                                \
+            return Base::implements_interface(interface);                                   \
+        }                                                                                   \
+        virtual bool implements_interface(                                                  \
+            String const& interface) const override                                         \
+        {                                                                                   \
+            if (interface == #class_)                                                       \
+                return true;                                                                \
+            return Base::implements_interface(interface);                                   \
+        }                                                                                   \
+                                                                                            \
     public:
 #endif
 
@@ -95,7 +111,7 @@ WEB_API bool wrapper_is_preserved(PlatformObject const&);
 #endif
 
 // Base class for internal implementation objects that can be reflected into JS
-// by a PlatformObject wrapper.
+// by a wrapper, a host object that holds the implementation object in its wrappable slot.
 class WEB_API Wrappable : public JS::Cell {
     GC_CELL(Wrappable, JS::Cell);
 
@@ -105,10 +121,48 @@ public:
     virtual ~Wrappable() override = default;
 
     [[nodiscard]] virtual Bindings::InterfaceName interface_name() const { VERIFY_NOT_REACHED(); }
+    [[nodiscard]] virtual bool implements_interface(Bindings::InterfaceName) const { return false; }
     [[nodiscard]] virtual bool implements_interface(String const&) const { return false; }
 
+    // Whether an object of an interface implemented in Rust owns this object, so that its wrappers are the Rust
+    // object's (Libraries/LibWeb/Bindings/Rust/src/bindings/event_target.rs).
+    [[nodiscard]] virtual bool is_owned_by_rust_interface_object() const { return false; }
+
+    // The object of an interface implemented in Rust that owns this object, whose wrappers are this object's, and the
+    // interface it implements, which the Rust bindings wrap in place of this object.
+    [[nodiscard]] virtual RustInterfaceCell* rust_interface_owner(InterfaceName&) { return nullptr; }
+
+    template<typename T>
+    requires(IsBaseOf<Wrappable, T> && requires { T::s_interface_name; })
+    bool fast_is() const
+    {
+        // NB: The class id of a node tells its class without a virtual call. See DOM/NodeClassId.h.
+        if constexpr (DOM::HasNodeClassId<T>)
+            return DOM::node_class_id_is_a<T>(node_class_id());
+        else
+            return implements_interface(T::s_interface_name);
+    }
+
+    template<typename T>
+    requires(IsBaseOf<Wrappable, T> && requires { T::s_interface_name; })
+    T* fast_as()
+    {
+        if (!fast_is<T>())
+            return nullptr;
+        return static_cast<T*>(this);
+    }
+
+    template<typename T>
+    requires(IsBaseOf<Wrappable, T> && requires { T::s_interface_name; })
+    T const* fast_as() const
+    {
+        if (!fast_is<T>())
+            return nullptr;
+        return static_cast<T const*>(this);
+    }
+
     // https://html.spec.whatwg.org/multipage/browsers.html#extract-an-origin
-    // Wrappers forward PlatformObject's extract an origin operation here.
+    // A wrapper's extract an origin operation is its implementation object's.
     virtual Optional<URL::Origin> extract_an_origin() const;
 
     // Wrappers forward legacy platform object enumeration hooks here.
@@ -117,33 +171,30 @@ public:
 
     [[nodiscard]] virtual GC::Ptr<Wrappable> relevant_global_impl() const { return nullptr; }
 
+    static constexpr size_t main_world_wrapper_offset() { return offsetof(Wrappable, m_main_world_wrapper); }
+
+    // The class of the node this is, or DOM::NodeClassId::NotANode if it is no node. See DOM/NodeClassId.h. It is the
+    // embedder type id of the cell, where libweb_rust reads it.
+    DOM::NodeClassId node_class_id() const { return static_cast<DOM::NodeClassId>(embedder_type_id()); }
+
 protected:
     Wrappable();
+    explicit Wrappable(EmbedderTypeIdIsWritten);
 
-    [[nodiscard]] GC::Ptr<PlatformObject> cached_main_world_wrapper() const;
-    [[nodiscard]] GC::Ptr<PlatformObject> cached_main_world_wrapper(WrapperWorld const&) const;
-
-    virtual GC::Ref<PlatformObject> create_wrapper(JS::Realm& wrapper_realm);
     virtual void visit_edges(GC::Cell::Visitor&) override;
 
 private:
     friend class GCAllocatedWrappable;
-    friend class WrapperWorld;
-    friend WEB_API GC::Ref<PlatformObject> create_global_object_wrapper(JS::Realm& wrapper_realm, GC::Ref<Wrappable>);
-    friend WEB_API JS::Realm& wrapper_realm_for_wrappable(WrapperWorld const&, JS::Realm&, GC::Ref<Wrappable>);
-    friend WEB_API GC::Ref<PlatformObject> wrap(WrapperWorld& wrapper_world, JS::Realm& preferred_realm, GC::Ref<Wrappable>);
-    friend WEB_API JS::ThrowCompletionOr<void> set_prototype_of_cached_main_world_wrapper(Wrappable&, JS::Object&);
-    friend WEB_API void preserve_wrapper(Wrappable&, PlatformObject&);
-    friend WEB_API bool wrapper_is_preserved(PlatformObject const&);
+    // NB: libweb_rust writes the id of a node's class before C++ constructs the node, see DOM::RustMadePrefix. Only
+    //     GC::CellConstructionHook in DOM/Node.h writes it, into the probes of element classes.
+    void set_node_class_id(DOM::NodeClassId id) { set_embedder_type_id(to_underlying(id)); }
 
-    void set_cached_main_world_wrapper(PlatformObject&);
-    void clear_cached_main_world_wrapper(PlatformObject const&);
-
-    // Main-world preservation intentionally survives document navigation: an
-    // adopted node may still be observed through its original wrapper realm,
-    // and clearing this edge would make wrapper state depend on bfcache-like
-    // resurrection timing. Non-main-world entries are removed by detach().
-    GC::Weak<PlatformObject> m_main_world_wrapper;
+    // NB: The weak reference to the wrapper of this object in the main world, which the Rust bindings own: they read
+    //     and write it in place (Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs), and C++ only constructs and
+    //     destroys it. Main-world preservation intentionally survives document navigation: an adopted node may still
+    //     be observed through its original wrapper realm, and clearing this edge would make wrapper state depend on
+    //     bfcache-like resurrection timing.
+    GC::Weak<GC::Cell> m_main_world_wrapper;
 };
 
 static_assert(sizeof(Wrappable) == 24);
@@ -155,50 +206,30 @@ class WEB_API GCAllocatedWrappable : public Wrappable {
     WEB_NON_IDL_WRAPPABLE(GCAllocatedWrappable, Wrappable);
 
 public:
-    static constexpr bool OVERRIDES_FINALIZE = true;
-
     virtual ~GCAllocatedWrappable() override = default;
 
 protected:
     GCAllocatedWrappable() = default;
+    explicit GCAllocatedWrappable(EmbedderTypeIdIsWritten tag)
+        : Wrappable(tag)
+    {
+    }
 
     virtual void visit_edges(GC::Cell::Visitor&) override;
-    virtual void finalize() override;
+
+    // Visits the wrappers the object preserves.
+    void visit_preserved_wrapper_edges(GC::Cell::Visitor&);
 
 private:
-    friend class WrapperWorld;
-    friend WEB_API void preserve_wrapper(Wrappable&, PlatformObject&);
-    friend WEB_API bool wrapper_is_preserved(PlatformObject const&);
+    // NB: The flag of the embedder flags of the cell that says that the wrapper in the main world is preserved, which
+    //     the Rust bindings set (Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs), and which this reads to visit
+    //     the wrapper. DOM::EventTarget keeps one more flag there, RustFFI::WRAPPABLE_IS_EVENT_TARGET_THAT_IS_NO_NODE.
+    static constexpr u8 main_world_wrapper_is_preserved_flag = 1 << 0;
 
-    enum PreservationFlag : u8 {
-        MainWorldWrapperIsPreserved = 1 << 0,
-        HasNonMainWorldPreservedWrappers = 1 << 1,
-    };
-
-    bool main_world_wrapper_is_preserved() const { return m_preservation_flags & MainWorldWrapperIsPreserved; }
-    void set_main_world_wrapper_is_preserved(bool value)
-    {
-        if (value)
-            m_preservation_flags |= MainWorldWrapperIsPreserved;
-        else
-            m_preservation_flags &= ~MainWorldWrapperIsPreserved;
-    }
-    bool has_non_main_world_preserved_wrappers() const { return m_preservation_flags & HasNonMainWorldPreservedWrappers; }
-    void set_has_non_main_world_preserved_wrappers(bool value)
-    {
-        if (value)
-            m_preservation_flags |= HasNonMainWorldPreservedWrappers;
-        else
-            m_preservation_flags &= ~HasNonMainWorldPreservedWrappers;
-    }
-    void clear_preserved_wrappers(WrapperWorld const&);
-
-    u8 m_preservation_flags { 0 };
+    bool main_world_wrapper_is_preserved() const { return embedder_flags() & main_world_wrapper_is_preserved_flag; }
 };
 
-static_assert(sizeof(GCAllocatedWrappable) == 32);
-// GCAllocatedWrappable's dsize is 25 bytes, allowing derived classes to reuse
-// the remaining tail padding where supported by the ABI.
+static_assert(sizeof(GCAllocatedWrappable) == sizeof(Wrappable));
 
 static_assert(!IsConstructible<JS::Value, Wrappable*>);
 static_assert(!IsConstructible<JS::Value, Wrappable const*>);
@@ -206,38 +237,27 @@ static_assert(!IsConstructible<JS::Value, GC::Ptr<Wrappable>>);
 static_assert(!IsConstructible<JS::Value, GC::Ref<Wrappable>>);
 static_assert(!IsConstructible<JS::Value, GC::Root<Wrappable> const&>);
 
-template<typename T>
-requires(IsBaseOf<Wrappable, T> && !IsSameIgnoringCV<T, Wrappable>)
-[[nodiscard]] GC::Ref<PlatformObject> create_global_object_wrapper(JS::Realm& wrapper_realm, GC::Ref<T> wrappable)
-{
-    return create_global_object_wrapper(wrapper_realm, GC::Ref<Wrappable> { wrappable });
-}
+// The wrapper of the wrappable in the wrapper world of the realm, which the Rust bindings find or create
+// (Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs) for the code of LibWeb that hands a wrapper to script.
+extern "C" JS::Object* web_bindings_wrap(void* realm, Wrappable* wrappable);
 
-WEB_API GC::Ptr<PlatformObject> wrap(WrapperWorld& wrapper_world, JS::Realm& preferred_realm, GC::Ptr<Wrappable>);
+// The same, for the code outside of LibWeb, which cannot call the Rust bindings directly on every platform.
+WEB_API JS::Object& wrap(JS::Realm&, Wrappable&);
 
-template<typename T>
-requires(IsBaseOf<Wrappable, T> && !IsSameIgnoringCV<T, Wrappable>)
-[[nodiscard]] GC::Ref<PlatformObject> wrap(WrapperWorld& wrapper_world, JS::Realm& preferred_realm, GC::Ref<T> wrappable)
-{
-    return wrap(wrapper_world, preferred_realm, GC::Ref<Wrappable> { wrappable });
-}
-
-template<typename T>
-requires(IsBaseOf<Wrappable, T> && !IsSameIgnoringCV<T, Wrappable>)
-[[nodiscard]] GC::Ptr<PlatformObject> wrap(WrapperWorld& wrapper_world, JS::Realm& preferred_realm, GC::Ptr<T> wrappable)
-{
-    return wrap(wrapper_world, preferred_realm, GC::Ptr<Wrappable> { wrappable });
-}
+// Give the new wrapper of an object of an interface implemented in C++ the prototype of its construction, from the
+// prototype that the Rust bindings found, or else from the new target of an [HTMLConstructor]. Defined in
+// Libraries/LibWeb/Bindings/Rust/src/bindings/interface.rs.
+extern "C" JSCompletion web_bindings_set_prototype_of_constructed_wrapper(JSObject* wrapper, JSObject* prototype, u16 interface_name);
+extern "C" JSCompletion web_bindings_set_prototype_from_new_target(JSObject* wrapper, JSObject* new_target, u16 interface_name);
 
 WEB_API void cache_global_object_wrapper(JS::Realm&);
 WEB_API Wrappable* wrappable_impl_from(JS::Object*);
 WEB_API Wrappable const* wrappable_impl_from(JS::Object const*);
 
 template<typename Impl, typename Object>
+requires(IsBaseOf<Wrappable, Impl>)
 [[nodiscard]] CopyConst<Object, Impl>* impl_from(Object* object)
 {
-    static_assert(IsBaseOf<Wrappable, Impl>);
-
     if (!object)
         return nullptr;
 

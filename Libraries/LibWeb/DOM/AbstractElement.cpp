@@ -5,7 +5,7 @@
  */
 
 #include <AK/Utf16StringBuilder.h>
-#include <LibWeb/CSS/ComputedProperties.h>
+#include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
 #include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
@@ -16,22 +16,28 @@
 
 namespace Web::DOM {
 
-AbstractElement::AbstractElement(GC::Ref<Element> element, Optional<CSS::PseudoElement> pseudo_element)
+AbstractElement::AbstractElement(GC::Ref<Element> element, Optional<CSS::PseudoElement> pseudo_element, Utf16FlyString highlight_name)
     : m_element(element)
     , m_pseudo_element(move(pseudo_element))
+    , m_highlight_name(move(highlight_name))
 {
 }
 
-AbstractElement::AbstractElement(Element const& element, Optional<CSS::PseudoElement> pseudo_element)
+AbstractElement::AbstractElement(Element const& element, Optional<CSS::PseudoElement> pseudo_element, Utf16FlyString highlight_name)
     : m_element(const_cast<Element&>(element))
     , m_pseudo_element(move(pseudo_element))
+    , m_highlight_name(move(highlight_name))
 {
 }
 
 void AbstractElement::visit(GC::Cell::Visitor& visitor) const
 {
     visitor.visit(m_element);
-    visitor.visit(m_inheritance_override);
+}
+
+void AbstractElement::visit_edges(GC::Cell::Visitor& visitor) const
+{
+    visitor.visit(m_element);
 }
 
 Document& AbstractElement::document() const
@@ -75,39 +81,36 @@ AbstractElement::TreeCountingFunctionResolutionContext AbstractElement::tree_cou
     };
 }
 
-Layout::NodeWithStyle* AbstractElement::layout_node()
+Layout::NodeWithStyle* AbstractElement::layout_node(Layout::BegunRead const& read)
 {
     if (m_pseudo_element.has_value())
-        return m_element->pseudo_element_layout_node(*m_pseudo_element);
-    return m_element->layout_node();
+        return m_element->pseudo_element_layout_node(read, *m_pseudo_element);
+    return m_element->layout_node(read);
 }
 
-Layout::NodeWithStyle* AbstractElement::unsafe_layout_node()
+Layout::NodeWithStyle* AbstractElement::unsafe_layout_node(Layout::BegunRead const& read)
 {
     if (m_pseudo_element.has_value())
-        return m_element->pseudo_element_unsafe_layout_node(*m_pseudo_element);
-    return m_element->unsafe_layout_node();
+        return m_element->pseudo_element_unsafe_layout_node(read, *m_pseudo_element);
+    return m_element->unsafe_layout_node(read);
 }
 
 GC::Ptr<Element const> AbstractElement::parent_element() const
 {
     if (m_pseudo_element.has_value())
-        return m_element;
+        return m_element.ptr();
     return m_element->parent_element();
 }
 
 Element* AbstractElement::flat_tree_parent_element() const
 {
     if (m_pseudo_element.has_value())
-        return m_element;
+        return m_element.ptr();
     return m_element->flat_tree_parent_element();
 }
 
 Optional<AbstractElement> AbstractElement::element_to_inherit_style_from() const
 {
-    if (m_inheritance_override)
-        return AbstractElement { *m_inheritance_override };
-
     GC::Ptr<Element const> element = m_element->element_to_inherit_style_from(m_pseudo_element);
 
     if (!element)
@@ -116,47 +119,36 @@ Optional<AbstractElement> AbstractElement::element_to_inherit_style_from() const
     return AbstractElement { const_cast<DOM::Element&>(*element) };
 }
 
-Optional<AbstractElement> AbstractElement::walk_layout_tree(WalkMethod walk_method)
+GC::Ptr<Node> AbstractElement::root()
 {
-    // NB: Called during style recalculation.
-    Layout::Node* node = unsafe_layout_node();
-    if (!node)
-        return OptionalNone {};
+    if (m_pseudo_element.has_value()) {
+        if (auto pseudo_element = m_element->get_pseudo_element(*m_pseudo_element); pseudo_element.has_value())
+            return pseudo_element->root();
 
-    while (true) {
-        switch (walk_method) {
-        case WalkMethod::Previous:
-            node = node->previous_in_pre_order();
-            break;
-        case WalkMethod::PreviousSibling:
-            node = node->previous_sibling();
-            break;
-        }
-        if (!node)
-            return OptionalNone {};
-
-        if (auto* previous_element = as_if<Element>(node->dom_node()))
-            return AbstractElement { *previous_element };
-
-        if (node->is_generated_for_pseudo_element()) {
-            auto pseudo_element = node->generated_for_pseudo_element();
-            if (pseudo_element.has_value() && CSS::is_tree_abiding_pseudo_element(*pseudo_element))
-                return AbstractElement { *node->pseudo_element_generator(), pseudo_element };
-        }
+        return nullptr;
     }
+
+    return m_element->root();
 }
 
-bool AbstractElement::is_before(AbstractElement const& other) const
+CSS::ComputedStyleRecordView AbstractElement::computed_style() const
 {
-    // NB: Called during style recalculation.
-    auto this_node = unsafe_layout_node();
-    auto other_node = other.unsafe_layout_node();
-    return this_node && other_node && this_node->is_before(*other_node);
+    return m_element->computed_style(m_pseudo_element);
 }
 
-CSS::ComputedValues const* AbstractElement::computed_values() const
+CSS::StyleRecordID AbstractElement::style_record_identity() const
 {
-    return m_element->computed_values(m_pseudo_element);
+    return m_element->style_record_identity(m_pseudo_element);
+}
+
+CSS::InstalledStyle const& AbstractElement::installed_style() const
+{
+    return m_element->installed_style(m_pseudo_element);
+}
+
+CSS::ComputedValuesFFI::StyleRecordGroups const* AbstractElement::style_record_groups() const
+{
+    return m_element->style_record_groups(m_pseudo_element);
 }
 
 GC::Ptr<CSS::CSSStyleProperties const> AbstractElement::inline_style() const
@@ -185,44 +177,24 @@ void AbstractElement::set_custom_property_data(RefPtr<CSS::CustomPropertyData co
     m_element->set_custom_property_data(m_pseudo_element, move(data));
 }
 
+void AbstractElement::replace_custom_property_data(Badge<CSS::StyleComputer>, RefPtr<CSS::CustomPropertyData const> data, CSS::IsAnimationOverlay is_animation_overlay)
+{
+    m_element->replace_custom_property_data(m_pseudo_element, move(data), is_animation_overlay);
+}
+
+bool AbstractElement::custom_property_data_is_animation_overlay() const
+{
+    return m_element->custom_property_data_is_animation_overlay(m_pseudo_element);
+}
+
 RefPtr<CSS::StyleValue const> AbstractElement::get_custom_property(Utf16FlyString const& name) const
 {
     auto data = custom_property_data();
     if (!data)
         return nullptr;
-    if (auto const* property = data->get(name))
+    if (auto property = data->get(name); property.has_value())
         return property->value;
     return nullptr;
-}
-
-bool AbstractElement::has_non_empty_counters_set() const
-{
-    if (m_pseudo_element.has_value())
-        return m_element->get_synthetic_pseudo_element(*m_pseudo_element)->has_non_empty_counters_set();
-    return m_element->has_non_empty_counters_set();
-}
-
-Optional<CSS::CountersSet const&> AbstractElement::counters_set() const
-{
-    if (m_pseudo_element.has_value())
-        return m_element->get_synthetic_pseudo_element(*m_pseudo_element)->counters_set();
-    return m_element->counters_set();
-}
-
-CSS::CountersSet& AbstractElement::ensure_counters_set()
-{
-    if (m_pseudo_element.has_value())
-        return m_element->get_synthetic_pseudo_element(*m_pseudo_element)->ensure_counters_set();
-    return m_element->ensure_counters_set();
-}
-
-void AbstractElement::set_counters_set(OwnPtr<CSS::CountersSet>&& counters_set)
-{
-    if (m_pseudo_element.has_value()) {
-        m_element->get_synthetic_pseudo_element(*m_pseudo_element)->set_counters_set(move(counters_set));
-    } else {
-        m_element->set_counters_set(move(counters_set));
-    }
 }
 
 Utf16String AbstractElement::debug_description() const
@@ -232,6 +204,11 @@ Utf16String AbstractElement::debug_description() const
         builder.append(m_element->debug_description());
         builder.append_ascii("::"sv);
         builder.append_ascii(CSS::pseudo_element_name(*m_pseudo_element));
+        if (!m_highlight_name.is_empty()) {
+            builder.append_code_unit('(');
+            builder.append(m_highlight_name);
+            builder.append_code_unit(')');
+        }
         return builder.to_string();
     }
     return m_element->debug_description();
@@ -240,16 +217,6 @@ Utf16String AbstractElement::debug_description() const
 CSS::StyleScope const& AbstractElement::style_scope() const
 {
     return m_element->style_scope();
-}
-
-Vector<GC::Ref<CSS::CSSAnimation>> const* AbstractElement::css_defined_animations() const
-{
-    return m_element->css_defined_animations(m_pseudo_element);
-}
-
-void AbstractElement::set_css_defined_animations(Vector<GC::Ref<CSS::CSSAnimation>>&& animations)
-{
-    m_element->set_css_defined_animations(m_pseudo_element, move(animations));
 }
 
 }

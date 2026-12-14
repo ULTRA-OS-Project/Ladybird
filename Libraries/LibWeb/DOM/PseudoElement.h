@@ -8,36 +8,36 @@
 
 #include <AK/Badge.h>
 #include <AK/OwnPtr.h>
-#include <AK/WeakPtr.h>
+#include <LibGC/Cell.h>
 #include <LibGC/CellAllocator.h>
-#include <LibJS/Heap/Cell.h>
+#include <LibWeb/CSS/InstalledStyle.h>
+#include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/PixelUnits.h>
 #include <LibWeb/TreeNode.h>
+#include <LibWebCommon/PixelUnits.h>
 
 namespace Web::Animations {
 
 struct AnimationUpdateContext;
-class KeyframeEffect;
 
 }
 
 namespace Web::DOM {
 
-class WEB_API PseudoElement : public JS::Cell {
-    GC_CELL(PseudoElement, JS::Cell);
+class WEB_API PseudoElement : public GC::Cell {
+    GC_CELL(PseudoElement, GC::Cell);
     GC_DECLARE_ALLOCATOR(PseudoElement);
 
 public:
-    virtual Layout::NodeWithStyle* layout_node() const = 0;
-    virtual Layout::NodeWithStyle* unsafe_layout_node() const = 0;
+    virtual Layout::NodeWithStyle* layout_node(Layout::BegunRead const& read) const = 0;
+    virtual Layout::NodeWithStyle* unsafe_layout_node(Layout::BegunRead const& read) const = 0;
 
-    virtual RefPtr<CSS::ComputedValues const> computed_values() const = 0;
-    virtual void update_animated_properties(Badge<Web::Animations::KeyframeEffect> const&, DOM::AbstractElement, Web::Animations::KeyframeEffect&, Web::Animations::AnimationUpdateContext&) = 0;
+    virtual Node& root() const = 0;
 
-    virtual RefPtr<CSS::CustomPropertyData const> custom_property_data() const = 0;
-    virtual void set_custom_property_data(RefPtr<CSS::CustomPropertyData const> value) = 0;
+    virtual CSS::InstalledStyle const& installed_style() const = 0;
+    CSS::StyleRecordID style_record_identity() const { return installed_style().record(); }
+    virtual void update_animated_properties(Badge<Web::Animations::EffectRef> const&, DOM::AbstractElement, Web::Animations::EffectRef const&, Web::Animations::AnimationUpdateContext&) = 0;
 };
 
 class WEB_API SyntheticPseudoElement : public PseudoElement {
@@ -45,39 +45,39 @@ class WEB_API SyntheticPseudoElement : public PseudoElement {
     GC_DECLARE_ALLOCATOR(SyntheticPseudoElement);
 
 public:
-    SyntheticPseudoElement();
+    explicit SyntheticPseudoElement(CSS::PseudoElement type);
+    SyntheticPseudoElement(CSS::PseudoElement type, GC::Ref<Element> originating_element);
     virtual ~SyntheticPseudoElement() override;
 
-    Layout::NodeWithStyle* layout_node() const override { return m_layout_node.ptr(); }
-    Layout::NodeWithStyle* unsafe_layout_node() const override { return m_layout_node.ptr(); }
-    void set_layout_node(Layout::NodeWithStyle*);
+    CSS::PseudoElement type() const { return m_type; }
 
-    RefPtr<CSS::ComputedValues const> computed_values() const override;
-    void update_animated_properties(Badge<Web::Animations::KeyframeEffect> const&, DOM::AbstractElement, Web::Animations::KeyframeEffect&, Web::Animations::AnimationUpdateContext&) override;
-    void set_computed_style(RefPtr<CSS::ComputedValues const>);
-    void refresh_computed_values(NonnullRefPtr<CSS::ComputedValues const>);
-    void set_computed_values_in_display_none_subtree();
+    Layout::NodeWithStyle* layout_node(Layout::BegunRead const& read) const override { return unsafe_layout_node(read); }
+    Layout::NodeWithStyle* unsafe_layout_node(Layout::BegunRead const& read) const override;
 
-    RefPtr<CSS::CustomPropertyData const> custom_property_data() const override;
-    void set_custom_property_data(RefPtr<CSS::CustomPropertyData const> value) override;
+    virtual Node& root() const override;
 
-    bool has_non_empty_counters_set() const { return m_counters_set; }
-    Optional<CSS::CountersSet const&> counters_set() const;
-    CSS::CountersSet& ensure_counters_set();
-    void set_counters_set(OwnPtr<CSS::CountersSet>&&);
+    virtual CSS::InstalledStyle const& installed_style() const override { return m_installed_style; }
+    void update_animated_properties(Badge<Web::Animations::EffectRef> const&, DOM::AbstractElement, Web::Animations::EffectRef const&, Web::Animations::AnimationUpdateContext&) override;
+    void set_computed_style(Layout::BegunRead const&, CSS::InstalledStyle);
+    // Swaps in a record a style installation installs, which the render side noted the pseudo-element holds, unless
+    // `tell_render_side` asks.
+    void swap_in_style_record(Layout::BegunRead const&, CSS::StyleEngineFFI::Record const* record);
+    void clear_computed_style(RefPtr<CSS::ComputedValues const> style_to_preserve_for_detachment = nullptr);
+    // Installs `style`, which the engine just published for the pseudo-element, without asking the engine for it.
+    void replace_installed_style(Layout::BegunRead const&, CSS::InstalledStyle);
 
     CSSPixelPoint scroll_offset() const { return m_scroll_offset; }
-    void set_scroll_offset(CSSPixelPoint value) { m_scroll_offset = value; }
+    void set_scroll_offset(CSSPixelPoint);
+    void publish_scroll_offset() const;
 
-    virtual void visit_edges(JS::Cell::Visitor&) override;
+    virtual void visit_edges(GC::Cell::Visitor&) override;
 
 private:
-    struct CustomPropertyDataStorage;
-
-    WeakPtr<Layout::NodeWithStyle> m_layout_node;
-    RefPtr<CSS::ComputedValues const> m_computed_values;
-    OwnPtr<CustomPropertyDataStorage> m_custom_property_data;
-    OwnPtr<CSS::CountersSet> m_counters_set;
+    CSS::PseudoElement m_type;
+    GC::Ptr<Element> m_originating_element;
+    // The authoritative StyleEngine record. C++ compatibility consumers borrow the record-owned
+    // computed-values view rather than retaining one complete style per pseudo-element.
+    CSS::InstalledStyle m_installed_style;
     CSSPixelPoint m_scroll_offset {};
 };
 
@@ -89,11 +89,19 @@ class SyntheticPseudoElementTreeNode
     GC_DECLARE_ALLOCATOR(SyntheticPseudoElementTreeNode);
 
 public:
-    SyntheticPseudoElementTreeNode();
+    explicit SyntheticPseudoElementTreeNode(CSS::PseudoElement type);
+    SyntheticPseudoElementTreeNode(CSS::PseudoElement type, GC::Ref<Element> originating_element);
     virtual ~SyntheticPseudoElementTreeNode() override;
 
 protected:
-    virtual void visit_edges(JS::Cell::Visitor& visitor) override;
+    virtual void visit_edges(GC::Cell::Visitor& visitor) override;
+
+private:
+    friend class TreeNode<SyntheticPseudoElementTreeNode>;
+    TreeNodeLinks<SyntheticPseudoElementTreeNode>& tree_node_links() { return m_tree_node_links; }
+    TreeNodeLinks<SyntheticPseudoElementTreeNode> const& tree_node_links() const { return m_tree_node_links; }
+
+    TreeNodeLinks<SyntheticPseudoElementTreeNode> m_tree_node_links;
 };
 
 class WEB_API ElementReferencePseudoElement : public PseudoElement {
@@ -105,19 +113,18 @@ class WEB_API ElementReferencePseudoElement : public PseudoElement {
     {
     }
 
-    Layout::NodeWithStyle* layout_node() const override;
-    Layout::NodeWithStyle* unsafe_layout_node() const override;
+    Layout::NodeWithStyle* layout_node(Layout::BegunRead const& read) const override;
+    Layout::NodeWithStyle* unsafe_layout_node(Layout::BegunRead const& read) const override;
 
-    RefPtr<CSS::ComputedValues const> computed_values() const override;
-    void update_animated_properties(Badge<Web::Animations::KeyframeEffect> const&, DOM::AbstractElement, Web::Animations::KeyframeEffect&, Web::Animations::AnimationUpdateContext&) override;
+    virtual Node& root() const override;
 
-    RefPtr<CSS::CustomPropertyData const> custom_property_data() const override;
-    void set_custom_property_data(RefPtr<CSS::CustomPropertyData const> value) override;
+    virtual CSS::InstalledStyle const& installed_style() const override;
+    void update_animated_properties(Badge<Web::Animations::EffectRef> const&, DOM::AbstractElement, Web::Animations::EffectRef const&, Web::Animations::AnimationUpdateContext&) override;
 
     GC::Ref<Element> const& referenced_element() const { return m_referenced_element; }
 
 protected:
-    virtual void visit_edges(JS::Cell::Visitor& visitor) override;
+    virtual void visit_edges(GC::Cell::Visitor& visitor) override;
 
 private:
     GC::Ref<Element> m_referenced_element;

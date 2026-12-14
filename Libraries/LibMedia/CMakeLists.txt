@@ -1,52 +1,78 @@
-include(audio)
-
 set(SOURCES
-    Audio/AudioDevices.cpp
     Audio/AudioRingBuffer.cpp
-    Audio/NullPlaybackStream.cpp
-    Audio/PlaybackStream.cpp
     Audio/WSOLAAlgorithm.cpp
     Audio/WSOLAInternals.cpp
     Audio/WSOLATimeStretcher.cpp
+    AudioDiscardIntervals.cpp
+    Codecs/AudioPacketDurationParser.cpp
     Codecs/FLAC.cpp
     Codecs/Opus.cpp
     Codecs/Vorbis.cpp
-    Containers/ConstantBitrateContainerNavigator.cpp
-    Containers/FLACNavigator.cpp
-    Containers/IndexedContainerNavigator.cpp
-    Containers/MP3Navigator.cpp
-    Containers/OggNavigator.cpp
+    ContainerID.cpp
+    Containers/ADTS/ADTSDemuxer.cpp
+    Containers/ADTS/FrameHeader.cpp
+    Containers/ADTS/Reader.cpp
+    Containers/FLAC/FLACDemuxer.cpp
+    Containers/FLAC/Reader.cpp
+    Containers/FrameScanTimeline.cpp
+    Containers/ID3.cpp
+    Containers/ISOBMFF/FragmentSampleIterator.cpp
+    Containers/ISOBMFF/ISOBMFFDemuxer.cpp
+    Containers/ISOBMFF/SampleIterator.cpp
+    Containers/ISOBMFF/Reader.cpp
+    Containers/ISOBMFF/Streamer.cpp
     Containers/Matroska/MatroskaDemuxer.cpp
     Containers/Matroska/Reader.cpp
     Containers/Matroska/SampleIterator.cpp
     Containers/Matroska/Streamer.cpp
+    Containers/Matroska/TrackBlockContext.cpp
+    Containers/MP3/FrameHeader.cpp
+    Containers/MP3/MP3Demuxer.cpp
+    Containers/MP3/Reader.cpp
+    Containers/MP3/StreamInfo.cpp
+    Containers/Ogg/OggDemuxer.cpp
+    Containers/Ogg/Reader.cpp
+    Containers/WAV/Reader.cpp
+    Containers/WAV/WAVDemuxer.cpp
     DecodeAudioStream.cpp
+    DecoderRegistrations.cpp
+    DemuxerRegistry.cpp
+    DemuxerScanState.cpp
     IncrementallyPopulatedStream.cpp
+    I420Picture.cpp
+    LiveDemuxer.cpp
+    MediaSourceExtensions/ISOBMFFByteStreamParser.cpp
+    MediaSourceExtensions/SourceBufferDemuxer.cpp
+    MediaSourceExtensions/SourceBufferProcessor.cpp
+    MediaSourceExtensions/TrackBuffer.cpp
+    MediaSourceExtensions/WebMByteStreamParser.cpp
+    MediaSupport.cpp
     MediaTime.cpp
     MonotonicMediaClock.cpp
+    PlaybackDebugInfo.cpp
     PlaybackManager.cpp
     PlaybackStates/BufferingStateHandler.cpp
-    PlaybackStates/PlayingStateHandler.cpp
-    PlaybackStates/StartingStateHandler.cpp
+    PlaybackStates/EndedStateHandler.cpp
     PlaybackStates/PausedStateHandler.cpp
     PlaybackStates/PlaybackStateHandler.cpp
+    PlaybackStates/PlayingStateHandler.cpp
     PlaybackStates/ResumingStateHandler.cpp
+    PlaybackStates/StartingStateHandler.cpp
+    PlaybackStates/SuspendedStateHandler.cpp
     Processors/AudioMixer.cpp
     Processors/AudioTimeStretchProcessor.cpp
     Producers/DecodedAudioProducer.cpp
     Producers/DecodedVideoProducer.cpp
     Producers/RemoteVideoProducer.cpp
+    RemoteVideoDecoder.cpp
     Sinks/AudioPlaybackSink.cpp
     Sinks/DisplayingVideoSink.cpp
+    Sinks/LiveAudioSink.cpp
     Sinks/RemoteVideoSink.cpp
-    VideoPresentation/PresentedFramePage.cpp
+    TimeRanges.cpp
+    Track.cpp
     VideoPresentation/VideoPresentationClientConnection.cpp
     VideoPresentation/VideoPresentationServerConnection.cpp
-    TimeRanges.cpp
-    VideoEdgeQueue.cpp
-    VideoFrame.cpp
-    VideoFrameHandle.cpp
-    VideoFramePool.cpp
 )
 
 set(GENERATED_SOURCES
@@ -54,45 +80,55 @@ set(GENERATED_SOURCES
     VideoPresentation/VideoPresentationServerEndpoint.h
 )
 
+if (APPLE)
+    list(APPEND SOURCES
+        AudioToolbox/AudioToolboxAudioDecoder.cpp
+    )
+endif()
+
+if (WIN32)
+    list(APPEND SOURCES
+        WindowsMediaFoundation/WindowsMediaFoundationAudioDecoder.cpp
+    )
+endif()
+
 compile_ipc(VideoPresentation/VideoPresentationClient.ipc VideoPresentation/VideoPresentationClientEndpoint.h)
 compile_ipc(VideoPresentation/VideoPresentationServer.ipc VideoPresentation/VideoPresentationServerEndpoint.h)
 
 ladybird_lib(LibMedia media EXPLICIT_SYMBOL_EXPORT)
-target_link_libraries(LibMedia PRIVATE LibCore LibCrypto LibIPC LibGfx LibSync LibThreading LibUnicode)
+target_link_libraries(LibMedia PRIVATE LibCore LibCrypto LibIPC LibGfx LibThreading LibUnicode)
+target_link_libraries(LibMedia PUBLIC LibAudio LibMediaCodecs)
+
+if (APPLE)
+    target_link_libraries(LibMedia PRIVATE "-framework AudioToolbox")
+endif()
+
+if (WIN32)
+    target_link_libraries(LibMedia PRIVATE mfplat mfuuid)
+endif()
 
 target_sources(LibMedia PRIVATE
         FFmpeg/FFmpegAudioConverter.cpp
         FFmpeg/FFmpegAudioDecoder.cpp
-        FFmpeg/FFmpegDemuxer.cpp
-        FFmpeg/FFmpegHelpers.cpp
-        FFmpeg/FFmpegIOContext.cpp
-        FFmpeg/FFmpegVideoDecoder.cpp
+        FFmpeg/FFmpegAudioEncoder.cpp
+        FFmpeg/FFmpegChannelLayout.cpp
+        FFmpeg/FFmpegVideoEncoder.cpp
 )
 
-if (NOT ANDROID)
-    target_link_libraries(LibMedia PRIVATE PkgConfig::AVCODEC PkgConfig::AVFORMAT PkgConfig::AVUTIL PkgConfig::LIBSWRESAMPLE)
+if (LINUX AND NOT ANDROID)
+    # LibMediaCodecs loads the bundled FFmpeg, and every call goes through its functions.
+    ladybird_use_bundled_ffmpeg_headers(LibMedia)
+elseif (NOT ANDROID)
+    target_link_libraries(LibMedia PRIVATE PkgConfig::AVCODEC PkgConfig::AVUTIL PkgConfig::LIBSWRESAMPLE)
 else()
     target_include_directories(LibMedia PRIVATE ${FFMPEG_INCLUDE_DIRS})
     target_link_directories(LibMedia PRIVATE ${FFMPEG_LIBRARY_DIRS})
     target_link_libraries(LibMedia PRIVATE ${FFMPEG_LIBRARIES})
 endif()
 
-if (LADYBIRD_AUDIO_BACKEND STREQUAL "PULSE")
+if (LINUX)
     target_sources(LibMedia PRIVATE
-        Audio/PlaybackStreamPulseAudio.cpp
-        Audio/PulseAudioWrappers.cpp
+        FFmpeg/SystemFFmpegDecoders.cpp
     )
-    target_compile_definitions(LibMedia PRIVATE LIBMEDIA_AUDIO_BACKEND=1)
-    target_link_libraries(LibMedia PRIVATE PkgConfig::PULSEAUDIO)
-elseif (LADYBIRD_AUDIO_BACKEND STREQUAL "AUDIO_UNIT")
-    target_sources(LibMedia PRIVATE Audio/PlaybackStreamAudioUnit.cpp)
-    target_compile_definitions(LibMedia PRIVATE LIBMEDIA_AUDIO_BACKEND=1)
-    find_library(AUDIO_TOOLBOX AudioToolbox REQUIRED)
-    target_link_libraries(LibMedia PRIVATE ${AUDIO_TOOLBOX})
-elseif(LADYBIRD_AUDIO_BACKEND STREQUAL "WASAPI")
-    target_sources(LibMedia PRIVATE Audio/PlaybackStreamWasapi.cpp)
-    target_compile_definitions(LibMedia PRIVATE LIBMEDIA_AUDIO_BACKEND=1)
-    target_link_libraries(LibMedia PRIVATE ole32 avrt winmm)
-elseif (DEFINED LADYBIRD_AUDIO_BACKEND)
-    message(FATAL_ERROR "Please update ${CMAKE_CURRENT_LIST_FILE} for audio backend ${LADYBIRD_AUDIO_BACKEND}")
+    target_link_libraries(LibMedia PRIVATE ${CMAKE_DL_LIBS})
 endif()

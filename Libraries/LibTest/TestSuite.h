@@ -9,8 +9,10 @@
 
 #include <AK/ByteString.h>
 #include <AK/Function.h>
+#include <AK/HashMap.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
+#include <AK/kmalloc.h>
 #include <LibTest/Export.h>
 #include <LibTest/Macros.h>
 #include <LibTest/Randomized/RandomnessSource.h>
@@ -21,6 +23,8 @@ namespace Test {
 
 class TEST_API TestSuite {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     static TestSuite& the()
     {
         if (s_global == nullptr)
@@ -37,7 +41,7 @@ public:
 
     int run(Vector<NonnullRefPtr<TestCase>> const&);
     int main(ByteString const& suite_name, Span<StringView> arguments);
-    Vector<NonnullRefPtr<TestCase>> find_cases(ByteString const& search, bool find_tests, bool find_benchmarks);
+    Vector<NonnullRefPtr<TestCase>> find_cases(ByteString const& search, StringView suite = {});
     void add_case(NonnullRefPtr<TestCase> const& test_case)
     {
         m_cases.append(test_case);
@@ -46,7 +50,7 @@ public:
     TestResult current_test_result() const { return m_current_test_result; }
     void set_current_test_result(TestResult result) { m_current_test_result = result; }
 
-    void set_suite_setup(Function<void()> setup) { m_setup = move(setup); }
+    void set_suite_setup(ByteString const& source, Function<void()> setup) { m_setups.set(source, move(setup)); }
     // The RandomnessSource is where generators record / replay random data
     // from. Initially a live "truly random" RandomnessSource is used, and when
     // a failure is found, a set of hardcoded RandomnessSources is used during
@@ -68,11 +72,9 @@ private:
     static TestSuite* s_global;
     Vector<NonnullRefPtr<TestCase>> m_cases;
     AK::Duration m_test_time;
-    AK::Duration m_bench_time;
     ByteString m_suite_name;
-    u64 m_benchmark_repetitions = 1;
     u64 m_randomized_runs = 100;
-    Function<void()> m_setup;
+    HashMap<ByteString, Function<void()>> m_setups;
     TestResult m_current_test_result = TestResult::NotRun;
     Randomized::RandomnessSource m_randomness_source = Randomized::RandomnessSource::live();
     bool m_reporting_enabled = true;

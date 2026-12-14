@@ -4,10 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Infrastructure/HTTP/CORS.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/CORS.h>
 #include <LibWeb/HTML/Navigator.h>
 #include <LibWeb/HTML/NavigatorBeacon.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
@@ -16,11 +16,11 @@
 namespace Web::HTML {
 
 // https://w3c.github.io/beacon/#sendbeacon-method
-WebIDL::ExceptionOr<bool> NavigatorBeaconPartial::send_beacon(Utf16View url, Fetch::NullableBodyInit const& data)
+WebIDL::ExceptionOr<bool> NavigatorBeaconPartial::send_beacon(Utf16View url, Fetch::BodyInitABI const* data)
 {
     auto& navigator = as<Navigator>(*this);
-    auto& realm = navigator.window().principal_realm();
     auto& relevant_settings_object = HTML::relevant_settings_object(navigator.window());
+    auto& realm = relevant_settings_object.realm();
 
     // 1. Set base to this's relevant settings object's API base URL.
     // NB: This is handled by the encoding_parse_url() call below.
@@ -43,9 +43,9 @@ WebIDL::ExceptionOr<bool> NavigatorBeaconPartial::send_beacon(Utf16View url, Fet
 
     // 6. If data is not null:
     GC::Ptr<Fetch::Infrastructure::Body> transmitted_data;
-    if (!data.has<Empty>()) {
+    if (data) {
         // 6.1 Set transmittedData and contentType to the result of extracting data's byte stream with the keepalive flag set.
-        auto body_with_type = TRY(Fetch::extract_body(realm, data.downcast<Fetch::BodyInit>(), true));
+        auto body_with_type = TRY(Fetch::extract_body(realm, Fetch::body_init_from_abi(*data), true));
         transmitted_data = body_with_type.body;
         auto& content_type = body_with_type.type;
 
@@ -72,20 +72,24 @@ WebIDL::ExceptionOr<bool> NavigatorBeaconPartial::send_beacon(Utf16View url, Fet
 
     // 7.1 Let req be a new request, initialized as follows:
     auto req = Fetch::Infrastructure::Request::create();
-    req->set_method("POST"sv);                         // method: POST
-    req->set_client(&relevant_settings_object);        // client: this's relevant settings object
-    req->set_url_list({ parsed_url.release_value() }); // url: parsedUrl
-    req->set_header_list(header_list);                 // header list: headerList
-    req->set_origin(origin);                           // origin: origin
-    req->set_keepalive(true);                          // keepalive: true
+    req->set_method("POST"sv);                           // method: POST
+    req->set_client(relevant_settings_object.address()); // client: this's relevant settings object
+    req->set_url_list({ parsed_url.release_value() });   // url: parsedUrl
+    req->set_header_list(header_list);                   // header list: headerList
+    req->set_origin(origin);                             // origin: origin
+    req->set_keepalive(true);                            // keepalive: true
     if (transmitted_data)
-        req->set_body(GC::Ref<Fetch::Infrastructure::Body> { *transmitted_data });       // body: transmittedData
+        req->set_body(transmitted_data->fetch_body());                                   // body: transmittedData
     req->set_mode(cors_mode);                                                            // mode: corsMode
     req->set_credentials_mode(Fetch::Infrastructure::Request::CredentialsMode::Include); // credentials mode: include
     req->set_initiator_type(Fetch::Infrastructure::Request::InitiatorType::Beacon);      // initiator type: "beacon"
+    // INTEROP: Other browsers make a CORS preflight for a beacon with a non-safelisted Content-Type, but the spec
+    //          does not set the unsafe-request flag that main fetch needs to make one. Set it, as fetch() and
+    //          XMLHttpRequest do.
+    req->set_unsafe_request(true);
 
     // 7.2 Fetch req.
-    (void)Fetch::Fetching::fetch(realm, req, Fetch::Infrastructure::FetchAlgorithms::create({}));
+    (void)Fetch::Fetching::fetch(relevant_settings_object, req, Fetch::Infrastructure::FetchAlgorithms::create(Fetch::Infrastructure::FetchAlgorithms::Input { Fetch::Engine::BodyIntent::DrainAndDiscard }));
 
     return true;
 }

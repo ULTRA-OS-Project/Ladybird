@@ -6,17 +6,15 @@
 
 #include <AK/Debug.h>
 #include <AK/IDAllocator.h>
+#include <AK/Mutex.h>
 #include <AK/NonnullRefPtr.h>
 #include <ImageDecoder/ConnectionFromClient.h>
 #include <ImageDecoder/ImageDecoderClientEndpoint.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Process.h>
-#include <LibCore/System.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ImageFormats/ImageDecoder.h>
 #include <LibGfx/ImageFormats/TIFFMetadata.h>
-#include <LibIPC/TransportHandle.h>
-#include <LibSync/Mutex.h>
 #include <LibThreading/ThreadPool.h>
 
 namespace ImageDecoder {
@@ -24,10 +22,31 @@ namespace ImageDecoder {
 static HashMap<int, RefPtr<ConnectionFromClient>> s_connections;
 static IDAllocator s_client_ids;
 
-ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transport)
+static i64 s_next_session_id { 1 };
+static auto s_is_held_open_by_browser = ConnectionFromClient::IsHeldOpenByBrowser::No;
+static size_t s_client_count { 0 };
+
+static void exit_if_no_longer_needed()
+{
+    if (s_client_count == 0 && s_is_held_open_by_browser == ConnectionFromClient::IsHeldOpenByBrowser::No)
+        Core::Process::terminate_immediately(0);
+}
+
+void ConnectionFromClient::set_is_held_open_by_browser(IsHeldOpenByBrowser is_held_open)
+{
+    s_is_held_open_by_browser = is_held_open;
+    exit_if_no_longer_needed();
+}
+
+ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transport, RefPtr<ClientGroup> group)
     : IPC::ConnectionFromClient<ImageDecoderClientEndpoint, ImageDecoderServerEndpoint>(*this, move(transport), s_client_ids.allocate())
+    , m_is_frame_client(group ? IsFrameClient::Yes : IsFrameClient::No)
+    , m_group(group ? group.release_nonnull() : make_ref_counted<ClientGroup>())
 {
     s_connections.set(client_id(), *this);
+    m_group->clients.set(this);
+    if (m_is_frame_client == IsFrameClient::No)
+        ++s_client_count;
 }
 
 void ConnectionFromClient::die()
@@ -39,50 +58,18 @@ void ConnectionFromClient::die()
     for (auto& [_, job] : m_pending_frame_jobs)
         job->cancel();
     m_pending_frame_jobs.clear();
-    m_animation_sessions.clear();
+
+    m_group->clients.remove(this);
+    if (m_group->clients.is_empty())
+        m_group->animation_sessions.clear();
 
     auto client_id = this->client_id();
     s_connections.remove(client_id);
     s_client_ids.deallocate(client_id);
 
-    if (s_connections.is_empty()) {
-        Core::Process::terminate_immediately(0);
-    }
-}
-
-Messages::ImageDecoderServer::InitTransportResponse ConnectionFromClient::init_transport([[maybe_unused]] int peer_pid)
-{
-#ifdef AK_OS_WINDOWS
-    m_transport->set_peer_pid(peer_pid);
-    return Core::System::getpid();
-#endif
-    VERIFY_NOT_REACHED();
-}
-
-ErrorOr<IPC::TransportHandle> ConnectionFromClient::connect_new_client()
-{
-    auto paired = TRY(IPC::Transport::create_paired());
-    auto handle = move(paired.remote_handle);
-
-    // Note: A ref is stored in the static s_connections map
-    auto client = adopt_ref(*new ConnectionFromClient(move(paired.local)));
-
-    return handle;
-}
-
-Messages::ImageDecoderServer::ConnectNewClientsResponse ConnectionFromClient::connect_new_clients(size_t count)
-{
-    Vector<IPC::TransportHandle> handles;
-    handles.ensure_capacity(count);
-    for (size_t i = 0; i < count; ++i) {
-        auto handle_or_error = connect_new_client();
-        if (handle_or_error.is_error()) {
-            dbgln("Failed to connect new client: {}", handle_or_error.error());
-            return Vector<IPC::TransportHandle> {};
-        }
-        handles.unchecked_append(handle_or_error.release_value());
-    }
-    return handles;
+    if (m_is_frame_client == IsFrameClient::No)
+        --s_client_count;
+    exit_if_no_longer_needed();
 }
 
 static void decode_image_to_bitmaps_and_durations_with_decoder(Gfx::ImageDecoder const& decoder, Optional<Gfx::IntSize> ideal_size, Vector<RefPtr<Gfx::Bitmap>>& bitmaps, Vector<u32>& durations)
@@ -103,7 +90,13 @@ static void decode_image_to_bitmaps_and_durations_with_decoder(Gfx::ImageDecoder
     }
 }
 
-static constexpr u32 STREAMING_BATCH_SIZE = 4;
+static Optional<Gfx::GainMap> gain_map_for_single_frame(Gfx::ImageDecoder const& decoder)
+{
+    if (decoder.is_animated() || decoder.frame_count() != 1)
+        return {};
+    auto gain_map = decoder.gain_map();
+    return gain_map.is_error() ? Optional<Gfx::GainMap> {} : gain_map.release_value();
+}
 
 static ErrorOr<ConnectionFromClient::DecodeResult> decode_image_to_details(Core::AnonymousBuffer encoded_buffer, Optional<Gfx::IntSize> ideal_size, Optional<ByteString> const& known_mime_type)
 {
@@ -120,6 +113,8 @@ static ErrorOr<ConnectionFromClient::DecodeResult> decode_image_to_details(Core:
     result.loop_count = decoder->loop_count();
     result.frame_count = decoder->frame_count();
 
+    // NB: An image that can be decoded at reduced sizes tells its color space and metadata from its header alone, so
+    //     asking for them here leaves the frames to be decoded at the ideal size below.
     if (auto maybe_icc_data = decoder->color_space(); !maybe_icc_data.is_error())
         result.color_profile = maybe_icc_data.value();
     else
@@ -142,25 +137,15 @@ static ErrorOr<ConnectionFromClient::DecodeResult> decode_image_to_details(Core:
     bool const use_streaming = result.is_animated && result.frame_count > 1;
 
     if (use_streaming) {
-        // Collect all durations cheaply (via frame_duration(), no pixel decode for GIF).
+        // Clients take the first frame from here and ask for the others when they need them.
+        auto first_frame = TRY(decoder->frame(0, ideal_size));
+        first_frame.image->set_alpha_type_destructive(Gfx::AlphaType::Premultiplied);
+        bitmaps.append(first_frame.image);
+
+        // NB: Some decoders only know their durations once they have decoded, so this must come after the first frame.
         result.durations.ensure_capacity(result.frame_count);
         for (u32 i = 0; i < result.frame_count; ++i)
             result.durations.unchecked_append(decoder->frame_duration(i));
-
-        // Decode only the first batch of frames.
-        u32 const batch_size = min(STREAMING_BATCH_SIZE, result.frame_count);
-        bitmaps.ensure_capacity(batch_size);
-        for (u32 i = 0; i < batch_size; ++i) {
-            auto frame_or_error = decoder->frame(i, ideal_size);
-            if (frame_or_error.is_error())
-                break;
-            auto frame = frame_or_error.release_value();
-            frame.image->set_alpha_type_destructive(Gfx::AlphaType::Premultiplied);
-            bitmaps.unchecked_append(frame.image);
-            // If frame_duration() returned 0, use the actual decoded duration.
-            if (result.durations[i] == 0)
-                result.durations[i] = frame.duration;
-        }
 
         // Keep decoder alive for future frame requests.
         result.decoder = decoder;
@@ -172,6 +157,14 @@ static ErrorOr<ConnectionFromClient::DecodeResult> decode_image_to_details(Core:
     if (bitmaps.is_empty())
         return Error::from_string_literal("Could not decode image");
 
+    if (bitmaps.first()) {
+        result.gain_map = gain_map_for_single_frame(*decoder);
+        result.natural_size = bitmaps.first()->size();
+    }
+    if (!result.is_animated && result.frame_count == 1 && decoder->can_decode_at_reduced_sizes()) {
+        result.natural_size = decoder->size();
+        result.can_decode_at_reduced_sizes = true;
+    }
     result.bitmaps = Gfx::BitmapSequence { move(bitmaps) };
 
     return result;
@@ -207,15 +200,15 @@ NonnullRefPtr<ConnectionFromClient::PendingJob> ConnectionFromClient::start_deco
 
                 if (result_value.decoder) {
                     // This is a streaming animated decode. Create a session.
-                    session_id = strong_this->m_next_session_id++;
+                    session_id = s_next_session_id++;
                     auto session = make_ref_counted<AnimationSession>();
                     session->encoded_data = move(result_value.encoded_data);
                     session->decoder = move(result_value.decoder);
                     session->frame_count = result_value.frame_count;
-                    strong_this->m_animation_sessions.set(session_id, move(session));
+                    strong_this->m_group->animation_sessions.set(session_id, move(session));
                 }
 
-                strong_this->async_did_decode_image(request_id, result_value.is_animated, result_value.loop_count, move(result_value.bitmaps), move(result_value.durations), result_value.scale, move(result_value.color_profile), session_id);
+                strong_this->async_did_decode_image(request_id, result_value.is_animated, result_value.loop_count, move(result_value.bitmaps), move(result_value.durations), result_value.scale, move(result_value.color_profile), session_id, move(result_value.gain_map), result_value.natural_size, result_value.can_decode_at_reduced_sizes);
                 strong_this->m_pending_jobs.remove(request_id);
             });
         });
@@ -223,8 +216,9 @@ NonnullRefPtr<ConnectionFromClient::PendingJob> ConnectionFromClient::start_deco
     return job;
 }
 
-void ConnectionFromClient::decode_image(Core::AnonymousBuffer encoded_buffer, Optional<Gfx::IntSize> ideal_size, Optional<ByteString> mime_type, i64 request_id)
+void ConnectionFromClient::decode_image(IPC::BufferCopiedOnReceipt encoded_data, Optional<Gfx::IntSize> ideal_size, Optional<ByteString> mime_type, i64 request_id)
 {
+    auto encoded_buffer = encoded_data.buffer();
     if (!encoded_buffer.is_valid()) {
         dbgln_if(IMAGE_DECODER_DEBUG, "Encoded data is invalid");
         async_did_fail_to_decode_image(request_id, "Encoded data is invalid"_string);
@@ -240,17 +234,39 @@ void ConnectionFromClient::decode_image(Core::AnonymousBuffer encoded_buffer, Op
     m_pending_jobs.set(request_id, start_decode_image_job(request_id, move(encoded_buffer), ideal_size, move(mime_type)));
 }
 
-void ConnectionFromClient::cancel_decoding(i64 request_id)
+Messages::ImageDecoderServer::DecodeFirstFrameSynchronouslyResponse ConnectionFromClient::decode_first_frame_synchronously(IPC::BufferCopiedOnReceipt encoded_data, Optional<Gfx::IntSize> ideal_size, Optional<ByteString> mime_type)
 {
-    if (auto job = m_pending_jobs.take(request_id); job.has_value()) {
-        job.value()->cancel();
-    }
+    // NB: The client asks for this when it needs the pixels of an image it decoded before, either again after it
+    //     discarded them or at a larger size than it has, so it is waiting on the reply and the decode runs right here
+    //     instead of on the thread pool.
+    auto encoded_buffer = encoded_data.buffer();
+    if (!encoded_buffer.is_valid())
+        return { Gfx::BitmapSequence {}, Gfx::ColorSpace {}, {} };
+
+    auto decoder_or_error = Gfx::ImageDecoder::try_create_for_raw_bytes(ReadonlyBytes { encoded_buffer.data<u8>(), encoded_buffer.size() }, mime_type);
+    if (decoder_or_error.is_error() || !decoder_or_error.value() || decoder_or_error.value()->frame_count() == 0)
+        return { Gfx::BitmapSequence {}, Gfx::ColorSpace {}, {} };
+    auto decoder = decoder_or_error.release_value();
+
+    auto frame_or_error = decoder->frame(0, ideal_size);
+    if (frame_or_error.is_error())
+        return { Gfx::BitmapSequence {}, Gfx::ColorSpace {}, {} };
+    auto bitmap = frame_or_error.release_value().image;
+    bitmap->set_alpha_type_destructive(Gfx::AlphaType::Premultiplied);
+
+    Gfx::ColorSpace color_space;
+    if (auto maybe_color_space = decoder->color_space(); !maybe_color_space.is_error())
+        color_space = maybe_color_space.release_value();
+
+    Vector<RefPtr<Gfx::Bitmap>> bitmaps;
+    bitmaps.append(move(bitmap));
+    return { Gfx::BitmapSequence { move(bitmaps) }, move(color_space), gain_map_for_single_frame(*decoder) };
 }
 
 void ConnectionFromClient::request_animation_frames(i64 session_id, u32 start_frame_index, u32 count)
 {
-    auto it = m_animation_sessions.find(session_id);
-    if (it == m_animation_sessions.end())
+    auto it = m_group->animation_sessions.find(session_id);
+    if (it == m_group->animation_sessions.end())
         return;
 
     auto session = it->value;
@@ -277,7 +293,7 @@ NonnullRefPtr<ConnectionFromClient::PendingJob> ConnectionFromClient::start_fram
                 if (job->is_canceled())
                     return FrameDecodeResult {};
 
-                Sync::MutexLocker locker { session->decoder_mutex };
+                MutexLocker locker { session->decoder_mutex };
                 if (!session->decoder)
                     return Error::from_string_literal("Animation session has no decoder");
 
@@ -332,9 +348,23 @@ NonnullRefPtr<ConnectionFromClient::PendingJob> ConnectionFromClient::start_fram
 
 void ConnectionFromClient::stop_animation_decode(i64 session_id)
 {
-    if (auto job = m_pending_frame_jobs.take(session_id); job.has_value())
-        job.value()->cancel();
-    m_animation_sessions.remove(session_id);
+    // NB: The job belongs to whichever of the clients sharing the session asked for the frames.
+    for (auto* client : m_group->clients) {
+        if (auto job = client->m_pending_frame_jobs.take(session_id); job.has_value())
+            job.value()->cancel();
+    }
+    m_group->animation_sessions.remove(session_id);
+}
+
+void ConnectionFromClient::connect_frame_client(IPC::TransportHandle handle)
+{
+    auto transport_or_error = handle.create_transport();
+    if (transport_or_error.is_error()) {
+        dbgln("ImageDecoder: Could not take up a frame client: {}", transport_or_error.error());
+        return;
+    }
+    // NB: The new connection keeps itself alive in s_connections until it dies.
+    (void)ConnectionFromClient::construct(transport_or_error.release_value(), m_group);
 }
 
 }

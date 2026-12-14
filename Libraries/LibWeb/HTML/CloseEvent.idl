@@ -1,15 +1,15 @@
 // https://websockets.spec.whatwg.org/#the-closeevent-interface
-[Exposed=*]
+[Exposed=*, ImplementedIn=Rust]
 interface CloseEvent : Event {
     constructor(DOMString type, optional CloseEventInit eventInitDict = {});
 
     readonly attribute boolean wasClean;
     readonly attribute unsigned short code;
-    readonly attribute Utf16USVString reason;
+    readonly attribute USVString reason;
 };
 
 dictionary CloseEventInit : EventInit {
     boolean wasClean = false;
     unsigned short code = 0;
-    Utf16USVString reason = "";
+    USVString reason = "";
 };

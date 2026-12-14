@@ -3,6 +3,7 @@
 # Copyright (c) 2025, ayeteadoe <ayeteadoe@gmail.com>
 # Copyright (c) 2025, Tim Flynn <trflynn89@ladybird.org>
 # Copyright (c) 2025, Nicolas Danelon <nicolasdanelon@gmail.com>
+# Copyright (c) 2026, Ali Mohammad Pur <ali@ladybird.org>
 #
 # SPDX-License-Identifier: BSD-2-Clause
 
@@ -19,11 +20,13 @@ sys.path.append(str(Path(__file__).resolve().parent))
 
 from Utils.build_vcpkg import build_vcpkg
 from Utils.find_compiler import pick_host_compiler
-from Utils.host_platform import GUIFramework
 from Utils.host_platform import HostArchitecture
 from Utils.host_platform import HostSystem
 from Utils.host_platform import Platform
 from Utils.utils import run_command
+from Utils.vcpkg_deps import build_dependencies
+
+LADYBIRD_SOURCE_DIR = Path(__file__).resolve().parent.parent
 
 
 def main():
@@ -44,9 +47,6 @@ def main():
     compiler_parser.add_argument("--cc", required=False, default=default_cc)
     compiler_parser.add_argument("--cxx", required=False, default=default_cxx)
     compiler_parser.add_argument("--jobs", "-j", required=False)
-    compiler_parser.add_argument(
-        "--gui", "--ui", required=False, type=GUIFramework.from_string, choices=platform.valid_gui_frameworks()
-    )
 
     target_parser = argparse.ArgumentParser(add_help=False)
     target_parser.add_argument("target", nargs=argparse.OPTIONAL)
@@ -67,6 +67,9 @@ def main():
 
     run_parser = subparsers.add_parser(
         "run", help="Runs the application on the build host", parents=[preset_parser, compiler_parser, target_parser]
+    )
+    run_parser.add_argument(
+        "--no-build", action="store_true", help="Run an existing binary without configuring or building"
     )
     run_parser.add_argument(
         "args", nargs=argparse.REMAINDER, help="Additional arguments passed through to the application"
@@ -107,6 +110,14 @@ def main():
     )
     vcpkg_parser.add_argument("--jobs", "-j", required=False)
 
+    deps_parser = subparsers.add_parser(
+        "deps", help="Builds the third-party dependencies", parents=[preset_parser, compiler_parser]
+    )
+    deps_parser.add_argument("--fetch", action="store_true", help="Only download dependency sources")
+    deps_parser.add_argument(
+        "--rebuild", action="store_true", help="Rebuild all dependencies through the graph, ignoring prior state"
+    )
+
     subparsers.add_parser("clean", help="Cleans the build environment", parents=[preset_parser])
 
     rebuild_parser = subparsers.add_parser(
@@ -132,26 +143,40 @@ def main():
         parser.print_help()
         sys.exit(1)
 
+    # FIXME: The devcontainer installation script (.devcontainer/features/vcpkg-cache/install.sh) currently runs as the
+    #        root user. We should set up the vcpkg cache as a non-root user.
+    if args.command == "vcpkg":
+        _, vcpkg_preset_dir = configure_build_env(platform, args.preset, args.jobs)
+        build_vcpkg(vcpkg_preset_dir)
+        return
+
     if platform.host_system != HostSystem.Windows and os.geteuid() == 0:
         print("Do not run ladybird.py as root, your Build directory will become root-owned", file=sys.stderr)
         sys.exit(1)
-    elif platform.host_system == HostSystem.Windows and "VCINSTALLDIR" not in os.environ:
+    elif (
+        platform.host_system == HostSystem.Windows
+        and "VCINSTALLDIR" not in os.environ
+        and not (args.command == "run" and args.no_build)
+    ):
         print("ladybird.py must be run from a Visual Studio enabled environment", file=sys.stderr)
         sys.exit(1)
 
     if "target" in args:
-        if platform.host_system != HostSystem.Windows and args.target == "ladybird":
-            args.target = "Ladybird"
+        if args.target == "Ladybird":
+            args.target = "ladybird"
+        # Accept a helper's executable name in place of its target name.
+        targets_by_executable_name = {name: target for target, name in HELPER_EXECUTABLE_NAMES.items()}
+        args.target = targets_by_executable_name.get(args.target, args.target)
         if not args.target and args.command not in ("build", "rebuild"):
-            args.target = "ladybird" if platform.host_system == HostSystem.Windows else "Ladybird"
+            args.target = "ladybird"
 
     if args.command == "build":
-        build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs, args.gui)
+        build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs)
         build_main(build_dir, args.jobs, args.target, args.args)
     elif args.command == "test":
-        build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs, args.gui)
+        build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs)
         build_main(build_dir, args.jobs)
-        test_main(build_dir, args.preset, args.pattern)
+        test_main(build_dir, args.preset, args.jobs, args.pattern)
     elif args.command == "run":
         if args.preset == "Sanitizer":
             # FIXME: Find some way to centralize these b/w CMakePresets.json, CI files, Documentation and here.
@@ -163,65 +188,87 @@ def main():
             os.environ["UBSAN_OPTIONS"] = os.environ.get(
                 "UBSAN_OPTIONS", "print_stacktrace=1:print_summary=1:halt_on_error=1"
             )
-        build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs, args.gui)
-        build_main(build_dir, args.jobs, args.target)
+        if args.no_build:
+            build_dir, _ = configure_build_env(platform, args.preset, args.jobs)
+        else:
+            build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs)
+            build_main(build_dir, args.jobs, args.target)
         run_main(platform.host_system, build_dir, args.target, args.args)
     elif args.command == "debug":
-        build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs, args.gui)
+        build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs)
         build_main(build_dir, args.jobs, args.target, args.args)
         debug_main(platform.host_system, build_dir, args.target, args.debugger, args.cmd)
     elif args.command == "profile":
-        build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs, args.gui)
+        build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs)
         build_main(build_dir, args.jobs, args.target)
         profile_main(platform.host_system, build_dir, args.target, args.args)
     elif args.command == "install":
-        build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs, args.gui)
+        build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs)
         build_main(build_dir, args.jobs, args.target, args.args)
         build_main(build_dir, args.jobs, "install", args.args)
-    elif args.command == "vcpkg":
-        configure_build_env(platform, args.preset, args.jobs)
-        build_vcpkg()
+    elif args.command == "deps":
+        if platform.host_system == HostSystem.Windows:
+            parser.error(
+                "The deps command is not supported on Windows; dependencies are built during CMake configuration"
+            )
+        build_preset_dir, vcpkg_preset_dir = configure_build_env(platform, args.preset, args.jobs)
+        build_vcpkg(vcpkg_preset_dir)
+        (cc, cxx) = pick_host_compiler(platform, args.cc, args.cxx)
+        build_dependencies(
+            platform, args.preset, build_preset_dir, cc, cxx, args.jobs, fetch_only=args.fetch, rebuild=args.rebuild
+        )
     elif args.command == "clean":
         clean_main(platform, args.preset)
     elif args.command == "rebuild":
         clean_main(platform, args.preset)
-        build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs, args.gui)
+        build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs)
         build_main(build_dir, args.jobs, args.target, args.args)
     elif args.command == "addr2line":
-        build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs, args.gui)
+        build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs)
         build_main(build_dir, args.jobs, args.target)
         addr2line_main(build_dir, args.target, args.program, args.addresses)
 
 
-def configure_main(
-    platform: Platform, preset: str, cc: str, cxx: str, jobs: Optional[str], gui: Optional[GUIFramework]
-) -> Path:
-    ladybird_source_dir, build_preset_dir = configure_build_env(platform, preset, jobs)
-    build_vcpkg()
+def configure_main(platform: Platform, preset: str, cc: str, cxx: str, jobs: Optional[str]) -> Path:
+    build_preset_dir, vcpkg_preset_dir = configure_build_env(platform, preset, jobs)
+    build_vcpkg(vcpkg_preset_dir)
+
+    # On Windows the dependencies are still built by vcpkg's toolchain file at configure time.
+    staged_deps = platform.host_system != HostSystem.Windows
+    vcpkg_triplet = None
+
+    if staged_deps:
+        (cc, cxx) = pick_host_compiler(platform, cc, cxx)
+        vcpkg_triplet = build_dependencies(platform, preset, build_preset_dir, cc, cxx, jobs)
 
     if build_preset_dir.joinpath("build.ninja").exists() or build_preset_dir.joinpath("ladybird.sln").exists():
-        if not gui or gui == gui_for_build_dir(build_preset_dir):
-            return build_preset_dir
-
-    if not gui:
-        gui = platform.default_gui_framework()
+        return build_preset_dir
 
     validate_cmake_version()
 
-    (cc, cxx) = pick_host_compiler(platform, cc, cxx)
+    if not staged_deps:
+        (cc, cxx) = pick_host_compiler(platform, cc, cxx)
 
     config_args = [
         "cmake",
         "--preset",
         preset,
         "-S",
-        ladybird_source_dir,
+        LADYBIRD_SOURCE_DIR,
         "-B",
         build_preset_dir,
         f"-DCMAKE_C_COMPILER={cc}",
         f"-DCMAKE_CXX_COMPILER={cxx}",
-        f"-DLADYBIRD_GUI_FRAMEWORK={gui}",
     ]
+
+    if staged_deps:
+        config_args.extend(
+            [
+                "-DVCPKG_MANIFEST_INSTALL=OFF",
+                f"-DVCPKG_TARGET_TRIPLET={vcpkg_triplet}",
+                f"-DVCPKG_HOST_TRIPLET={vcpkg_triplet}",
+            ]
+        )
 
     if platform.host_system == HostSystem.Linux and platform.host_architecture == HostArchitecture.AArch64:
         config_args.extend(configure_skia_jemalloc())
@@ -231,21 +278,6 @@ def configure_main(
     run_command(config_args, exit_on_failure=True)
 
     return build_preset_dir
-
-
-def gui_for_build_dir(build_preset_dir: Path) -> Optional[GUIFramework]:
-    cmake_cachefile = build_preset_dir.joinpath("CMakeCache.txt")
-    if not cmake_cachefile.exists():
-        return None
-
-    with cmake_cachefile.open("r") as f:
-        for line in f:
-            if line.startswith("LADYBIRD_GUI_FRAMEWORK:STRING="):
-                try:
-                    return GUIFramework.from_string(line.strip().split("=", 1)[1])
-                except ValueError:
-                    return None
-    return None
 
 
 def configure_skia_jemalloc() -> list[str]:
@@ -284,25 +316,43 @@ def configure_skia_jemalloc() -> list[str]:
 
 
 def configure_build_env(platform: Platform, preset: str, jobs: Optional[str] = None) -> tuple[Path, Path]:
-    ladybird_source_dir = ensure_ladybird_source_dir()
-    build_root_dir = ladybird_source_dir / "Build"
+    ladybird_main_source_dir = find_main_ladybird_source_dir()
 
-    known_presets = {
-        "Debug": build_root_dir / "debug",
+    os.environ["LADYBIRD_SOURCE_DIR"] = str(LADYBIRD_SOURCE_DIR)
+    os.environ["LADYBIRD_MAIN_SOURCE_DIR"] = str(ladybird_main_source_dir)
+
+    build_root_dir = LADYBIRD_SOURCE_DIR / "Build"
+    main_build_root_dir = ladybird_main_source_dir / "Build"
+
+    BUILD_PRESETS = {
         "All_Debug": build_root_dir / "alldebug",
+        "Debug": build_root_dir / "debug",
         "Distribution": build_root_dir / "distribution",
+        "Fuzzers": build_root_dir / "fuzzers",
         "Release": build_root_dir / "release",
-        "Sanitizer": build_root_dir / "sanitizers",
+        "Sanitizer": build_root_dir / "sanitizer",
+        "ThreadSanitizer": build_root_dir / "tsan",
     }
 
-    build_preset_dir = known_presets.get(preset, None)
-    if not build_preset_dir:
+    VCPKG_PRESETS = {
+        "All_Debug": main_build_root_dir / "vcpkg-debug",
+        "Debug": main_build_root_dir / "vcpkg-debug",
+        "Distribution": main_build_root_dir / "vcpkg-distribution",
+        "Fuzzers": main_build_root_dir / "vcpkg-distribution",
+        "Release": main_build_root_dir / "vcpkg-release",
+        "Sanitizer": main_build_root_dir / "vcpkg-sanitizer",
+        "ThreadSanitizer": main_build_root_dir / "vcpkg-release",
+    }
+
+    build_preset_dir = BUILD_PRESETS.get(preset, None)
+    vcpkg_preset_dir = VCPKG_PRESETS.get(preset, None)
+
+    if not build_preset_dir or not vcpkg_preset_dir:
         print(f'Unknown build preset "{preset}"', file=sys.stderr)
         sys.exit(1)
 
-    vcpkg_root = str(build_root_dir / "vcpkg")
-    os.environ["PATH"] += os.pathsep + vcpkg_root
-    os.environ["VCPKG_ROOT"] = vcpkg_root
+    os.environ["PATH"] += os.pathsep + str(vcpkg_preset_dir)
+    os.environ["VCPKG_ROOT"] = str(vcpkg_preset_dir)
 
     if jobs:
         os.environ["VCPKG_MAX_CONCURRENCY"] = jobs
@@ -316,7 +366,7 @@ def configure_build_env(platform: Platform, preset: str, jobs: Optional[str] = N
         # Ninja binaries but still downloads, builds and uses its own pinned gn, meson and pkg-config.
         os.environ["VCPKG_FORCE_SYSTEM_BINARIES"] = "1"
 
-    return ladybird_source_dir, build_preset_dir
+    return build_preset_dir, vcpkg_preset_dir
 
 
 def validate_cmake_version():
@@ -339,18 +389,28 @@ def validate_cmake_version():
         sys.exit(1)
 
 
-def ensure_ladybird_source_dir() -> Path:
-    ladybird_source_dir = os.environ.get("LADYBIRD_SOURCE_DIR", None)
-    ladybird_source_dir = Path(ladybird_source_dir) if ladybird_source_dir else None
+def find_main_ladybird_source_dir() -> Path:
+    """
+    Detects if this checkout is a git worktree and, if so, finds the main worktree to be used for a shared vcpkg build.
+    """
+    git_path = LADYBIRD_SOURCE_DIR / ".git"
+    if not git_path.is_file():
+        return LADYBIRD_SOURCE_DIR
 
-    if not ladybird_source_dir or not ladybird_source_dir.is_dir():
-        root_dir = run_command(["git", "rev-parse", "--show-toplevel"], return_output=True, exit_on_failure=True)
-        assert root_dir
+    with open(git_path, "r") as git_file:
+        git_root = git_file.read()
 
-        os.environ["LADYBIRD_SOURCE_DIR"] = root_dir
-        ladybird_source_dir = Path(root_dir)
+    segments = git_root.split(":", 1)
+    if len(segments) != 2:
+        return LADYBIRD_SOURCE_DIR
 
-    return ladybird_source_dir
+    main_worktree = Path(segments[1].strip())
+    main_worktree = main_worktree.parent.parent
+
+    # Detect whether the main worktree is a full clone or a bare clone. In full clones, the current main worktree path
+    # should be the ".git" directory. If anyone has a very unusual git layout, we could instead parse the git config
+    # file (main_worktree / "config") to detect if the main worktree is bare.
+    return main_worktree.parent if main_worktree.name == ".git" else main_worktree
 
 
 def is_running_under_coding_agent() -> bool:
@@ -378,7 +438,7 @@ def build_main(build_dir: Path, jobs: Optional[str], target: Optional[str] = Non
     run_command(build_args, exit_on_failure=True)
 
 
-def test_main(build_dir: Path, preset: str, pattern: Optional[str]):
+def test_main(build_dir: Path, preset: str, jobs: Optional[str], pattern: Optional[str]):
     test_args = [
         "ctest",
         "--preset",
@@ -388,30 +448,58 @@ def test_main(build_dir: Path, preset: str, pattern: Optional[str]):
         str(build_dir),
     ]
 
+    if jobs:
+        test_args.extend(["--parallel", jobs])
+    elif "CTEST_PARALLEL_LEVEL" not in os.environ:
+        test_args.append("--parallel")
+
     if pattern:
         test_args.extend(["-R", pattern])
 
     run_command(test_args, exit_on_failure=True)
 
 
-def run_main(host_system: HostSystem, build_dir: Path, target: str, args: list[str]):
-    run_args = []
+# The executables of these targets have other names, which share a prefix so that tools like pgrep find all of them.
+HELPER_EXECUTABLE_NAMES = {
+    "AudioServer": "ladybird-audio",
+    "CameraServer": "ladybird-camera",
+    "Compositor": "ladybird-gpu",
+    "Hub": "ladybird-hub",
+    "ImageDecoder": "ladybird-image",
+    "MediaServer": "ladybird-media",
+    "ProcessReaper": "ladybird-reaper",
+    "RequestServer": "ladybird-net",
+    "SystemProbe": "ladybird-probe",
+    "VideoDecoderServer": "ladybird-video",
+    "WebContent": "ladybird-render",
+    "WebDriver": "ladybird-driver",
+    "WebRTCClient": "ladybird-webrtc",
+}
 
-    if host_system == HostSystem.macOS and target in (
-        "ImageDecoder",
-        "Ladybird",
-        "RequestServer",
-        "WebContent",
-        "WebDriver",
-        "WebWorker",
-    ):
-        run_args.append(str(build_dir.joinpath("bin", "Ladybird.app", "Contents", "MacOS", target)))
-    else:
-        run_args.append(str(build_dir.joinpath("bin", target)))
+
+def executable_path(host_system: HostSystem, build_dir: Path, target: str) -> Path:
+    name = HELPER_EXECUTABLE_NAMES.get(target, target)
+    if host_system == HostSystem.macOS and (target == "ladybird" or target in HELPER_EXECUTABLE_NAMES):
+        return build_dir.joinpath("bin", "Ladybird.app", "Contents", "MacOS", name)
+    # Elsewhere, the helpers are built into libexec, except on Windows, where everything is next to the browser.
+    if host_system != HostSystem.Windows and target in HELPER_EXECUTABLE_NAMES and target != "WebDriver":
+        return build_dir.joinpath("libexec", name)
+    return build_dir.joinpath("bin", name)
+
+
+def run_main(host_system: HostSystem, build_dir: Path, target: str, args: list[str]):
+    run_args = [str(executable_path(host_system, build_dir, target))]
 
     run_args.extend(args)
 
-    run_command(run_args, exit_on_failure=True)
+    if host_system == HostSystem.Windows:
+        os.environ["LADYBIRD_ATTACH_CONSOLE"] = "1"
+
+    try:
+        run_command(run_args, exit_on_failure=True)
+    except FileNotFoundError:
+        print(f"Executable not found: {run_args[0]}. Build the target before running it.", file=sys.stderr)
+        sys.exit(1)
 
 
 def debug_main(host_system: HostSystem, build_dir: Path, target: str, debugger: str, debugger_commands: list[str]):
@@ -424,12 +512,12 @@ def debug_main(host_system: HostSystem, build_dir: Path, target: str, debugger: 
     for cmd in debugger_commands:
         gdb_args.extend(["-ex" if debugger == "gdb" else "-o", cmd])
 
-    if target == "Ladybird" and host_system == HostSystem.macOS:
+    if target == "ladybird" and host_system == HostSystem.macOS:
         gdb_args.append(str(build_dir.joinpath("bin", "Ladybird.app")))
     elif host_system == HostSystem.Windows:
-        gdb_args.append(str(build_dir.joinpath("bin", target + ".exe")))
+        gdb_args.append(str(build_dir.joinpath("bin", HELPER_EXECUTABLE_NAMES.get(target, target) + ".exe")))
     else:
-        gdb_args.append(str(build_dir.joinpath("bin", target)))
+        gdb_args.append(str(executable_path(host_system, build_dir, target)))
 
     run_command(gdb_args, exit_on_failure=True)
 
@@ -441,10 +529,10 @@ def profile_main(host_system: HostSystem, build_dir: Path, target: str, args: li
 
     valgrind_args = ["valgrind", "--tool=callgrind", "--instr-atstart=yes"]
 
-    if target == "Ladybird" and host_system == HostSystem.macOS:
+    if target == "ladybird" and host_system == HostSystem.macOS:
         valgrind_args.append(str(build_dir.joinpath("bin", "Ladybird.app")))
     else:
-        valgrind_args.append(str(build_dir.joinpath("bin", target)))
+        valgrind_args.append(str(executable_path(host_system, build_dir, target)))
 
     valgrind_args.extend(args)
 
@@ -452,10 +540,10 @@ def profile_main(host_system: HostSystem, build_dir: Path, target: str, args: li
 
 
 def clean_main(platform: Platform, preset: str):
-    ladybird_source_dir, build_preset_dir = configure_build_env(platform, preset)
+    build_preset_dir, _ = configure_build_env(platform, preset)
     shutil.rmtree(str(build_preset_dir), ignore_errors=True)
 
-    user_vars_cmake_module = ladybird_source_dir.joinpath("Meta", "CMake", "vcpkg", "user-variables.cmake")
+    user_vars_cmake_module = LADYBIRD_SOURCE_DIR.joinpath("Meta", "CMake", "vcpkg", "user-variables.cmake")
     user_vars_cmake_module.unlink(missing_ok=True)
 
 
@@ -464,11 +552,13 @@ def addr2line_main(build_dir, target: str, program: str, addresses: list[str]):
         print(f"Please install {program}!", file=sys.stderr)
         sys.exit(1)
 
+    executable_name = HELPER_EXECUTABLE_NAMES.get(target, target)
     binary_file_path = None
     for root, _, files in os.walk(build_dir):
-        if target in files:
-            candidate = Path(root) / target
-            if os.access(candidate, os.X_OK):
+        if executable_name in files:
+            candidate = Path(root) / executable_name
+            # Links may point at an installed build, whose addresses differ from this build's.
+            if not candidate.is_symlink() and os.access(candidate, os.X_OK):
                 binary_file_path = str(candidate)
 
     if not binary_file_path:

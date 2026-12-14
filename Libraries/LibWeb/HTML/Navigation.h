@@ -1,219 +1,74 @@
 /*
  * Copyright (c) 2023, Andrew Kaster <akaster@serenityos.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
 #pragma once
 
+#include <AK/Function.h>
 #include <AK/Utf16String.h>
-#include <LibJS/Runtime/Promise.h>
-#include <LibWeb/Bindings/NavigationType.h>
-#include <LibWeb/DOM/EventTarget.h>
-#include <LibWeb/HTML/HistoryHandlingBehavior.h>
+#include <LibGC/Ptr.h>
+#include <LibWeb/Bindings/Navigation.h>
+#include <LibWeb/Bindings/RustInterface.h>
+#include <LibWeb/Forward.h>
 #include <LibWeb/HTML/StructuredSerializeTypes.h>
 #include <LibWeb/HTML/UserNavigationInvolvement.h>
+#include <LibWebCommon/Bindings/NavigationType.h>
+#include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 
 namespace Web::HTML {
 
-class NavigationHistoryEntry;
-
-using NavigationUpdateCurrentEntryOptions = Bindings::NavigationUpdateCurrentEntryOptions;
-using NavigationOptions = Bindings::NavigationOptions;
-using NavigationNavigateOptions = Bindings::NavigationNavigateOptions;
-using NavigationReloadOptions = Bindings::NavigationReloadOptions;
-
-struct NavigationResult {
-    static NavigationResult from_promises(GC::Ref<WebIDL::Promise> committed, GC::Ref<WebIDL::Promise> finished)
-    {
-        return NavigationResult {
-            .committed = committed,
-            .finished = finished,
-            .entry = nullptr,
-        };
-    }
-
-    static NavigationResult resolved_with_entry(GC::Ref<NavigationHistoryEntry> entry)
-    {
-        return NavigationResult {
-            .committed = nullptr,
-            .finished = nullptr,
-            .entry = entry,
-        };
-    }
-
-    GC::Ptr<WebIDL::Promise> committed;
-    GC::Ptr<WebIDL::Promise> finished;
-    GC::Ptr<NavigationHistoryEntry> entry;
-};
-
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigation-api-method-tracker
-struct NavigationAPIMethodTracker final : public JS::Cell {
-    GC_CELL(NavigationAPIMethodTracker, JS::Cell);
-    GC_DECLARE_ALLOCATOR(NavigationAPIMethodTracker);
-
-    NavigationAPIMethodTracker(GC::Ref<Navigation> navigation,
-        Optional<Utf16String> key,
-        JS::Value info,
-        Optional<StorageSerializationRecord> serialized_state,
-        GC::Ptr<NavigationHistoryEntry> committed_to_entry,
-        GC::Ref<WebIDL::Promise> committed_promise,
-        GC::Ref<WebIDL::Promise> finished_promise);
-
-    virtual void visit_edges(Cell::Visitor&) override;
-
-    GC::Ref<Navigation> navigation;
-    Optional<Utf16String> key;
-    JS::Value info;
-    Optional<StorageSerializationRecord> serialized_state;
-    GC::Ptr<NavigationHistoryEntry> committed_to_entry;
-    GC::Ref<WebIDL::Promise> committed_promise;
-    GC::Ref<WebIDL::Promise> finished_promise;
+// The trackers are cells of the Rust implementation of the navigation API, which C++ code only passes along.
+struct NavigationAPIMethodTracker : public GC::ForeignCell {
 };
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigation-interface
-class Navigation : public DOM::EventTarget {
-    WEB_WRAPPABLE(Navigation, DOM::EventTarget);
-    GC_DECLARE_ALLOCATOR(Navigation);
+// The state of the navigation API and its algorithms are in Bindings/Rust/src/html/navigation.rs.
+class Navigation final : public Bindings::RustInterfaceCell {
+    WEB_RUST_INTERFACE(Navigation, navigation)
 
 public:
     [[nodiscard]] static GC::Ref<Navigation> create(Window&);
 
-    // IDL properties and methods
-    Vector<GC::Ref<NavigationHistoryEntry>> entries() const;
-    GC::Ptr<NavigationHistoryEntry> current_entry() const;
-    WebIDL::ExceptionOr<void> update_current_entry(NavigationUpdateCurrentEntryOptions);
+    // Calls the callback with the session history entry of each of the entries, which are none if the navigation has
+    // entries and events disabled.
+    void for_each_entry(Function<void(SessionHistoryEntry&)> const&) const;
 
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-navigation-transition
-    GC::Ptr<NavigationTransition> transition() const { return m_transition; }
-
-    bool can_go_back() const;
-    bool can_go_forward() const;
-
-    WebIDL::ExceptionOr<NavigationResult> navigate(Utf16String url, Bindings::NavigationNavigateOptions const&);
-    WebIDL::ExceptionOr<NavigationResult> reload(Bindings::NavigationReloadOptions const&);
-
-    WebIDL::ExceptionOr<NavigationResult> traverse_to(Utf16String key, Bindings::NavigationOptions const&);
-    WebIDL::ExceptionOr<NavigationResult> back(Bindings::NavigationOptions const&);
-    WebIDL::ExceptionOr<NavigationResult> forward(Bindings::NavigationOptions const&);
-
-    // Event Handlers
-    void set_onnavigate(WebIDL::CallbackType*);
-    WebIDL::CallbackType* onnavigate();
-
-    void set_onnavigatesuccess(WebIDL::CallbackType*);
-    WebIDL::CallbackType* onnavigatesuccess();
-
-    void set_onnavigateerror(WebIDL::CallbackType*);
-    WebIDL::CallbackType* onnavigateerror();
-
-    void set_oncurrententrychange(WebIDL::CallbackType*);
-    WebIDL::CallbackType* oncurrententrychange();
-
-    // Abstract Operations
     bool has_entries_and_events_disabled() const;
-    i64 get_the_navigation_api_entry_index(SessionHistoryEntry const&) const;
-    void abort_the_ongoing_navigation(GC::Ptr<WebIDL::DOMException> error = {});
-    void abort_a_navigate_event(GC::Ref<NavigateEvent>, GC::Ref<WebIDL::DOMException> reason);
-    bool fire_a_traverse_navigate_event(NonnullRefPtr<SessionHistoryEntry> destination_she, UserNavigationInvolvement = UserNavigationInvolvement::None);
+
+    bool has_ongoing_navigate_event() const;
+    void clear_ongoing_navigate_event_and_api_method_tracker();
+    void abort_the_ongoing_navigation();
+
+    bool suppress_normal_scroll_restoration_during_ongoing_navigation() const;
+    void set_focus_changed_during_ongoing_navigation(bool);
+    void set_was_initial_about_blank_opened();
+
+    bool fire_a_traverse_navigate_event(SessionHistoryEntry& destination_she, UserNavigationInvolvement = UserNavigationInvolvement::None);
     bool fire_a_push_replace_reload_navigate_event(
         NavigationType,
-        URL::URL destination_url,
+        URL::URL const& destination_url,
         bool is_same_document,
         UserNavigationInvolvement = UserNavigationInvolvement::None,
         GC::Ptr<DOM::Element> source_element = {},
-        Optional<GC::ConservativeVector<XHR::FormDataEntry>&> form_data_entry_list = {},
-        Optional<StorageSerializationRecord> navigation_api_state = {},
-        Optional<StorageSerializationRecord> classic_history_api_state = {});
-    bool fire_a_download_request_navigate_event(URL::URL destination_url, UserNavigationInvolvement user_involvement, GC::Ptr<DOM::Element> source_element, Utf16String filename);
+        Optional<GC::RootVector<XHR::FormDataEntry>&> form_data_entry_list = {},
+        Optional<StorageSerializationRecord> const& navigation_api_state = {},
+        Optional<StorageSerializationRecord> const& classic_history_api_state = {},
+        GC::Ptr<NavigationAPIMethodTracker> api_method_tracker = {});
+    bool fire_a_download_request_navigate_event(URL::URL const& destination_url, UserNavigationInvolvement, GC::Ptr<DOM::Element> source_element, Utf16String const& filename);
 
-    void initialize_the_navigation_api_entries_for_a_new_document(Vector<NonnullRefPtr<SessionHistoryEntry>> const& new_shes, NonnullRefPtr<SessionHistoryEntry> initial_she);
-    void initialize_the_navigation_api_entries_for_reconstructed_session_history(Vector<NonnullRefPtr<SessionHistoryEntry>> const& new_shes, NonnullRefPtr<SessionHistoryEntry> initial_she);
-    void update_the_navigation_api_entries_for_a_same_document_navigation(NonnullRefPtr<SessionHistoryEntry> destination_she, Bindings::NavigationType);
+    void initialize_the_navigation_api_entries_for_a_new_document(Vector<NonnullRefPtr<SessionHistoryEntry>> const& new_shes, SessionHistoryEntry& initial_she);
+    void initialize_the_navigation_api_entries_for_reconstructed_session_history(Vector<NonnullRefPtr<SessionHistoryEntry>> const& new_shes, SessionHistoryEntry& initial_she);
+    void update_the_navigation_api_entries_for_a_same_document_navigation(SessionHistoryEntry& destination_she, NavigationType);
 
-    virtual ~Navigation() override;
-
-    // Internal Getters/Setters
-    GC::Ptr<NavigateEvent> ongoing_navigate_event() const { return m_ongoing_navigate_event; }
-
-    bool focus_changed_during_ongoing_navigation() const { return m_focus_changed_during_ongoing_navigation; }
-    void set_focus_changed_during_ongoing_navigation(bool b) { m_focus_changed_during_ongoing_navigation = b; }
-
-    bool suppress_normal_scroll_restoration_during_ongoing_navigation() const { return m_suppress_normal_scroll_restoration_during_ongoing_navigation; }
-
-    void set_was_initial_about_blank_opened(bool b) { m_was_initial_about_blank_opened = b; }
-
-private:
-    explicit Navigation(Window&);
-
-    Window& window() const;
-
-    virtual void visit_edges(Visitor&) override;
-
-    using AnyException = decltype(declval<WebIDL::ExceptionOr<void>>().exception());
-    NavigationResult early_error_result(AnyException);
-    NavigationResult early_error_result(GC::Ref<WebIDL::DOMException>);
-
-    GC::Ref<NavigationAPIMethodTracker> maybe_set_the_upcoming_non_traverse_api_method_tracker(JS::Value info, Optional<StorageSerializationRecord>);
-    GC::Ref<NavigationAPIMethodTracker> add_an_upcoming_traverse_api_method_tracker(Utf16String destination_key, JS::Value info);
-    WebIDL::ExceptionOr<NavigationResult> perform_a_navigation_api_traversal(Utf16String key, Bindings::NavigationOptions const&);
-    WebIDL::ExceptionOr<NavigationResult> reload_internal(Bindings::NavigationReloadOptions const&);
-    WebIDL::ExceptionOr<NavigationResult> back_internal(Bindings::NavigationOptions const&);
-    WebIDL::ExceptionOr<NavigationResult> forward_internal(Bindings::NavigationOptions const&);
-    void promote_an_upcoming_api_method_tracker_to_ongoing(Optional<Utf16String> destination_key);
-    void resolve_the_finished_promise(GC::Ref<NavigationAPIMethodTracker>);
-    void reject_the_finished_promise(GC::Ref<NavigationAPIMethodTracker>, JS::Value exception);
-    void reject_the_finished_promise(GC::Ref<NavigationAPIMethodTracker>, GC::Ref<WebIDL::DOMException> exception);
-    void clean_up(GC::Ref<NavigationAPIMethodTracker>);
-    void notify_about_the_committed_to_entry(GC::Ref<NavigationAPIMethodTracker>, GC::Ref<NavigationHistoryEntry>);
-    void run_the_navigate_event_intercept_commit_handler_steps(GC::Ref<NavigateEvent>, GC::Ptr<NavigationAPIMethodTracker>);
-
-    bool inner_navigate_event_firing_algorithm(
-        NavigationType,
-        GC::Ref<NavigationDestination>,
-        UserNavigationInvolvement,
-        GC::Ptr<DOM::Element> source_element,
-        Optional<GC::ConservativeVector<XHR::FormDataEntry>&> form_data_entry_list,
-        Optional<Utf16String> download_request_filename,
-        Optional<StorageSerializationRecord> classic_history_api_state);
-
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigation-entry-list
-    // Each Navigation has an associated entry list, a list of NavigationHistoryEntry objects, initially empty.
-    Vector<GC::Ref<NavigationHistoryEntry>> m_entry_list;
-
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigation-current-entry-index
-    // Each Navigation has an associated current entry index, an integer, initially −1.
-    i64 m_current_entry_index { -1 };
-
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-navigation-transition
-    // Each Navigation has a transition, which is a NavigationTransition or null, initially null.
-    GC::Ptr<NavigationTransition> m_transition { nullptr };
-
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#ongoing-navigate-event
-    GC::Ptr<NavigateEvent> m_ongoing_navigate_event { nullptr };
-
-    GC::Ref<Window> m_window;
-
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#focus-changed-during-ongoing-navigation
-    bool m_focus_changed_during_ongoing_navigation { false };
-
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#suppress-normal-scroll-restoration-during-ongoing-navigation
-    bool m_suppress_normal_scroll_restoration_during_ongoing_navigation { false };
-
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#ongoing-api-method-tracker
-    GC::Ptr<NavigationAPIMethodTracker> m_ongoing_api_method_tracker = nullptr;
-
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#upcoming-non-traverse-api-method-tracker
-    GC::Ptr<NavigationAPIMethodTracker> m_upcoming_non_traverse_api_method_tracker = nullptr;
-
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#upcoming-non-traverse-api-method-tracker
-    HashMap<Utf16String, GC::Ref<NavigationAPIMethodTracker>> m_upcoming_traverse_api_method_trackers;
-
-    // AD-HOC: Set when document.open() is called on an initial about:blank document.
-    bool m_was_initial_about_blank_opened { false };
+    // Step 8 of https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application,
+    // given that its conditions hold.
+    void update_the_activation(SessionHistoryEntry& previous_entry_for_activation, NavigationType, bool previous_entry_for_activation_document_is_initial_about_blank);
 };
 
-HistoryHandlingBehavior to_history_handling_behavior(NavigationHistoryBehavior);
-NavigationHistoryBehavior to_navigation_history_behavior(HistoryHandlingBehavior);
+HistoryHandlingBehavior to_history_handling_behavior(Bindings::NavigationHistoryBehavior);
 
 }

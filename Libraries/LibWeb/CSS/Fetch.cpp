@@ -4,21 +4,20 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibWeb/CSS/CSSStyleSheet.h>
 #include <LibWeb/CSS/Fetch.h>
+#include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/Loader/ResourceLoader.h>
-#include <LibWeb/Painting/ViewportPaintable.h>
 
 namespace Web::CSS {
 
 // https://drafts.csswg.org/css-values-4/#style-resource-base-url
 
 struct StyleResourceContext {
-    GC::Ptr<CSSStyleSheet> sheet;
+    RefPtr<StyleSheetState> sheet;
     Optional<bool> parent_style_sheet_origin_clean;
     ::URL::URL url;
 };
@@ -33,7 +32,7 @@ static StyleResourceContext style_resource_context(RuleOrDeclaration css_rule_or
     }
 
     // 1. Let sheet be null.
-    GC::Ptr<CSSStyleSheet> sheet;
+    RefPtr<StyleSheetState> sheet;
 
     // 2. If cssRuleOrDeclaration is a CSS declaration block whose parent CSS rule is not null, set cssRuleOrDeclaration to cssRuleOrDeclaration’s parent CSS rule.
     if (auto* block = css_rule_or_declaration.value.get_pointer<RuleOrDeclaration::StyleDeclaration>()) {
@@ -66,21 +65,25 @@ static StyleResourceContext style_resource_context(RuleOrDeclaration css_rule_or
     return { nullptr, {}, api_base_url };
 }
 
+::URL::URL style_resource_base_url(RuleOrDeclaration css_rule_or_declaration)
+{
+    return style_resource_context(css_rule_or_declaration).url;
+}
+
 // https://drafts.csswg.org/css-values-4/#resolve-a-style-resource-url
-static Optional<::URL::URL> resolve_a_style_resource_url(StyleResourceURL const& url_value, RuleOrDeclaration css_rule_or_declaration)
+Optional<::URL::URL> resolve_a_style_resource_url(StyleResourceURL const& url_value, RuleOrDeclaration css_rule_or_declaration)
 {
     // 1. Let baseURL be the style resource base URL given cssRuleOrDeclaration.
-    auto base_url = style_resource_context(css_rule_or_declaration).url;
+    auto base_url = style_resource_base_url(css_rule_or_declaration);
 
     // 2. Return the result of the URL parser steps with urlValue’s url and base.
-    auto url_string = url_value.visit(
-        [](::URL::URL const& url) { return url.to_string(); },
-        [](CSS::URL const& url) { return url.url(); });
-    return DOMURL::parse_from_byte_string(url_string.bytes_as_string_view(), base_url);
+    return url_value.visit(
+        [&](::URL::URL const& url) { return DOMURL::parse_from_byte_string(url.to_string(), base_url); },
+        [&](CSS::URL const& url) { return DOMURL::parse(url.url(), base_url); });
 }
 
 // https://drafts.csswg.org/css-values-4/#fetch-a-style-resource
-static GC::Ptr<Fetch::Infrastructure::Request> fetch_a_style_resource_impl(StyleResourceURL const& url_value, RuleOrDeclaration css_rule_or_declaration, Fetch::Infrastructure::Request::Destination destination, CorsMode cors_mode)
+static RefPtr<Fetch::Infrastructure::Request> fetch_a_style_resource_impl(StyleResourceURL const& url_value, RuleOrDeclaration css_rule_or_declaration, Fetch::Infrastructure::Request::Destination destination, CorsMode cors_mode)
 {
     // 1. Let parsedUrl be the result of resolving urlValue given cssRuleOrDeclaration. If that failed, return.
     auto parsed_url = resolve_a_style_resource_url(url_value, css_rule_or_declaration);
@@ -92,7 +95,7 @@ static GC::Ptr<Fetch::Infrastructure::Request> fetch_a_style_resource_impl(Style
 
     // 3. Let req be a new request whose url is parsedUrl, whose destination is destination, mode is corsMode,
     //    origin is environmentSettings’s origin, credentials mode is "same-origin", use-url-credentials flag is set,
-    //    client is environmentSettings, and whose referrer is environmentSettings’s API base URL.
+    //    client is environmentSettings, and whose referrer is "client".
     auto request = Fetch::Infrastructure::Request::create();
     request->set_url(parsed_url.release_value());
     request->set_destination(destination);
@@ -100,12 +103,22 @@ static GC::Ptr<Fetch::Infrastructure::Request> fetch_a_style_resource_impl(Style
     request->set_origin(environment_settings.origin());
     request->set_credentials_mode(Fetch::Infrastructure::Request::CredentialsMode::SameOrigin);
     request->set_use_url_credentials(true);
-    request->set_client(&environment_settings);
-    request->set_referrer(environment_settings.api_base_url());
+    request->set_client(environment_settings.address());
+    request->set_referrer(Fetch::Infrastructure::Request::Referrer::Client);
 
     // 4. If corsMode is "no-cors", set req’s credentials mode to "include".
     if (cors_mode == CorsMode::NoCors)
         request->set_credentials_mode(Fetch::Infrastructure::Request::CredentialsMode::Include);
+
+    // INTEROP: Other engines fetch the resources of a style sheet that was itself fetched with the sheet's URL as the
+    //          referrer, and with the referrer policy of the response that the sheet was fetched from.
+    auto context = style_resource_context(css_rule_or_declaration);
+    if (context.sheet) {
+        if (auto referrer_policy = context.sheet->fetched_referrer_policy(); referrer_policy.has_value()) {
+            request->set_referrer(context.url);
+            request->set_referrer_policy(*referrer_policy);
+        }
+    }
 
     // 5. Apply any URL request modifier steps that apply to this request.
     if (auto const* css_url = url_value.get_pointer<CSS::URL>())
@@ -114,7 +127,6 @@ static GC::Ptr<Fetch::Infrastructure::Request> fetch_a_style_resource_impl(Style
     // 6. If req’s mode is "cors", and sheet is not null, then set req’s referrer to the style resource base URL given cssRuleOrDeclaration. [CSSOM]
     // FIXME: Spec issue - sheet is not defined as a variable, we use the sheet determined from 'style resource base URL' instead.
     //        https://github.com/w3c/csswg-drafts/issues/12288
-    auto context = style_resource_context(css_rule_or_declaration);
     if (request->mode() == Fetch::Infrastructure::Request::Mode::CORS && (context.sheet || context.parent_style_sheet_origin_clean.has_value()))
         request->set_referrer(context.url);
 
@@ -124,8 +136,9 @@ static GC::Ptr<Fetch::Infrastructure::Request> fetch_a_style_resource_impl(Style
             request->set_initiator_type(Fetch::Infrastructure::Request::InitiatorType::CSS);
     } else {
         // AD-HOC: If the resource is not associated with a stylesheet, we must still set an initiator type in order
-        //         for this resource to be observable through a PerformanceObserver. WPT relies on this.
-        request->set_initiator_type(Fetch::Infrastructure::Request::InitiatorType::Script);
+        //         for this resource to be observable through a PerformanceObserver. WPT relies on this. Chrome and
+        //         Firefox report such a resource, for example one from a style attribute, as initiated by CSS.
+        request->set_initiator_type(Fetch::Infrastructure::Request::InitiatorType::CSS);
     }
 
     // 9. Fetch req, with processresponseconsumebody set to processResponse.
@@ -134,7 +147,7 @@ static GC::Ptr<Fetch::Infrastructure::Request> fetch_a_style_resource_impl(Style
 }
 
 // https://drafts.csswg.org/css-values-4/#fetch-a-style-resource
-GC::Ptr<Fetch::Infrastructure::FetchController> fetch_a_style_resource(StyleResourceURL const& url_value, RuleOrDeclaration css_rule_or_declaration, Fetch::Infrastructure::Request::Destination destination, CorsMode cors_mode, Fetch::Infrastructure::FetchAlgorithms::ProcessResponseConsumeBodyFunction process_response)
+GC::Ptr<Fetch::Infrastructure::FetchController> fetch_a_style_resource(StyleResourceURL const& url_value, RuleOrDeclaration css_rule_or_declaration, Fetch::Infrastructure::Request::Destination destination, CorsMode cors_mode, GC::Ref<GC::Function<Fetch::Infrastructure::FetchAlgorithms::ProcessResponseConsumeBodyFunction::FunctionType>> process_response)
 {
     auto request = fetch_a_style_resource_impl(url_value, css_rule_or_declaration, destination, cors_mode);
     if (!request)
@@ -142,10 +155,10 @@ GC::Ptr<Fetch::Infrastructure::FetchController> fetch_a_style_resource(StyleReso
 
     auto& environment_settings = *css_rule_or_declaration.environment_settings_object;
 
-    Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input {};
-    fetch_algorithms_input.process_response_consume_body = move(process_response);
+    Fetch::Infrastructure::FetchAlgorithms::Input fetch_algorithms_input { Fetch::Engine::BodyIntent::ConsumeForCallback };
+    fetch_algorithms_input.process_response_consume_body = process_response;
 
-    return Fetch::Fetching::fetch(environment_settings.realm(), *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
+    return Fetch::Fetching::fetch(environment_settings, *request, Fetch::Infrastructure::FetchAlgorithms::create(move(fetch_algorithms_input)));
 }
 
 // https://drafts.csswg.org/css-images-4/#fetch-an-external-image-for-a-stylesheet
@@ -166,8 +179,11 @@ GC::Ptr<HTML::SharedResourceRequest> fetch_an_external_image_for_a_stylesheet(St
     if (!request)
         return {};
 
-    auto shared_resource_request = HTML::SharedResourceRequest::get_or_create(document, request->url());
+    auto shared_resource_request = HTML::SharedResourceRequest::get_or_create(document, *request);
 
+    // NB: A stylesheet's image waits for the fetch without callbacks, or adds them only once the fetch has started,
+    //     including a fetch that another user already started.
+    shared_resource_request->wait_without_callbacks();
     if (shared_resource_request->needs_fetching())
         shared_resource_request->fetch_resource(*request);
 
@@ -175,7 +191,7 @@ GC::Ptr<HTML::SharedResourceRequest> fetch_an_external_image_for_a_stylesheet(St
 }
 
 // https://drafts.csswg.org/css-values-5/#apply-request-modifiers-from-url-value
-void apply_request_modifiers_from_url_value(URL const& url, GC::Ref<Fetch::Infrastructure::Request> request)
+void apply_request_modifiers_from_url_value(URL const& url, NonnullRefPtr<Fetch::Infrastructure::Request> request)
 {
     // To apply request modifiers from URL value given a request req and a <url> url, call the URL request modifier
     // steps for url’s <request-url-modifier>s in sequence given req.

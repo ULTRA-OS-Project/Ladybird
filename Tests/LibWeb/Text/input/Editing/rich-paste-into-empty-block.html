@@ -3,7 +3,7 @@
 <script>
     // Chromium keeps an empty destination paragraph as the container for pasted block content. This fixture records
     // that topology, including the selection restored by native undo and redo.
-    asyncTest(async done => {
+    promiseTest(async () => {
         const platformControl = internals.MOD_CTRL | internals.MOD_SUPER;
         const platformControlShift = platformControl | internals.MOD_SHIFT;
         const selection = getSelection();
@@ -38,8 +38,7 @@
         const sourceEnd = host.children[2].querySelector("i").firstChild;
         selection.setBaseAndExtent(sourceStart, 0, sourceEnd, sourceEnd.length);
         internals.sendKey(host, "C", platformControl);
-        internals.dispatchUserActivatedEvent(host, new Event("mousedown"));
-        await navigator.clipboard.read();
+        await readClipboardFromPaste(host);
 
         selection.collapse(host.firstElementChild, 0);
         const pasteInput = new Promise(resolve => host.addEventListener("input", event => {
@@ -63,6 +62,5 @@
             println(`FAIL: ${failures.length}/${assertionCount} empty-block assertions failed\n${failures.join("\n")}`);
         else
             println(`PASS: ${assertionCount} empty-block assertions match Chromium`);
-        done();
     });
 </script>

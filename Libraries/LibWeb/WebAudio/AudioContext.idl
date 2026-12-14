@@ -2,7 +2,7 @@
 enum AudioContextLatencyCategory { "balanced", "interactive", "playback" };
 
 // https://webaudio.github.io/web-audio-api/#AudioContext
-[Exposed=Window]
+[Exposed=Window, ImplementedIn=Rust]
 interface AudioContext : BaseAudioContext {
     constructor(optional AudioContextOptions contextOptions = {});
     readonly attribute double baseLatency;
@@ -12,9 +12,9 @@ interface AudioContext : BaseAudioContext {
     [CreatesPromise] Promise<undefined> suspend ();
     [CreatesPromise] Promise<undefined> close ();
     MediaElementAudioSourceNode createMediaElementSource (HTMLMediaElement mediaElement);
-    [FIXME] MediaStreamAudioSourceNode createMediaStreamSource (MediaStream mediaStream);
+    MediaStreamAudioSourceNode createMediaStreamSource (MediaStream mediaStream);
     [FIXME] MediaStreamTrackAudioSourceNode createMediaStreamTrackSource (MediaStreamTrack mediaStreamTrack);
-    [FIXME] MediaStreamAudioDestinationNode createMediaStreamDestination ();
+    MediaStreamAudioDestinationNode createMediaStreamDestination ();
 };
 
 // https://webaudio.github.io/web-audio-api/#AudioContextOptions

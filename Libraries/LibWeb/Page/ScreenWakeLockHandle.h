@@ -7,16 +7,12 @@
 #pragma once
 
 #include <AK/Noncopyable.h>
+#include <LibGC/Cell.h>
 #include <LibGC/Root.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibWeb/Forward.h>
+#include <LibWebCommon/Page/ScreenWakeLockState.h>
 
 namespace Web {
-
-enum class ScreenWakeLockState {
-    Released,
-    Acquired,
-};
 
 class ScreenWakeLockHandle {
     AK_MAKE_NONCOPYABLE(ScreenWakeLockHandle);
@@ -26,7 +22,7 @@ public:
     explicit ScreenWakeLockHandle(Page&);
     ~ScreenWakeLockHandle();
 
-    void visit_edges(JS::Cell::Visitor&);
+    void visit_edges(GC::Cell::Visitor&);
 
 private:
     GC::Ref<Page> m_page;

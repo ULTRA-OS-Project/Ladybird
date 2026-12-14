@@ -6,78 +6,44 @@
 
 #pragma once
 
-#include <AK/ByteString.h>
+#include <AK/Noncopyable.h>
+#include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
+#include <AK/RefPtr.h>
 #include <AK/Utf16String.h>
 #include <AK/Vector.h>
-#include <LibCore/ImmutableBytes.h>
+#include <LibGC/Forward.h>
 #include <LibJS/Export.h>
 #include <LibJS/Forward.h>
 #include <LibJS/Position.h>
 
 namespace JS {
 
-class JS_API SourceCode : public RefCounted<SourceCode> {
+// The source code that scripts, modules and functions are compiled from. A pointer to it is the Rust runtime's source
+// code itself, which the runtime and its embedder share by reference counting. Only the runtime creates and destroys
+// it, and only the VM's thread may reference or release it.
+class JS_API SourceCode {
+    AK_MAKE_NONCOPYABLE(SourceCode);
+    AK_MAKE_NONMOVABLE(SourceCode);
+
 public:
+    GC_HOLDS_NO_CELL_EDGES;
+
     static NonnullRefPtr<SourceCode const> create(Utf16String filename, Utf16String code);
-    static NonnullRefPtr<SourceCode const> create(Utf16String filename, size_t length_in_code_units, ByteString source_encoding, Core::ImmutableBytes source_bytes);
 
-    Utf16String const& filename() const { return m_filename; }
-    Utf16String const& code() const;
-    Utf16View const& code_view() const;
-    size_t length_in_code_units() const { return m_length_in_code_units; }
+    Utf16String const& filename() const;
+    // NB: The runtime may hold the code compressed, so this is a string of its own, not a reference to one.
+    Utf16String code() const;
+    size_t length_in_code_units() const;
 
-    u16 const* utf16_data() const;
-    Utf16String source_text_from_offsets(size_t start_offset, size_t length) const;
+    void ref() const;
+    void unref() const;
 
-    SourceRange range_from_offsets(u32 start_offset, u32 end_offset) const;
-
-private:
-    SourceCode(Utf16String filename, Utf16String code);
-    SourceCode(Utf16String filename, size_t length_in_code_units, ByteString source_encoding, Core::ImmutableBytes source_bytes);
-    void ensure_code() const;
-    Utf16String decode_source_range(size_t start_offset, size_t length) const;
-    bool source_bytes_can_be_sliced_by_code_unit_offsets() const;
-    Optional<Utf16String> source_text_from_utf8_source_bytes(size_t start_offset, size_t length) const;
-    bool ensure_utf8_source_byte_spans() const;
-    Optional<size_t> byte_offset_for_utf8_code_unit_offset(size_t code_unit_offset) const;
-
-    struct Utf8SourceByteSpan {
-        size_t code_unit_offset { 0 };
-        size_t code_unit_length { 0 };
-        size_t byte_offset { 0 };
-        size_t byte_length { 0 };
-    };
-
-    Utf16String m_filename;
-    Optional<Utf16String> mutable m_code;
-    ByteString m_source_encoding;
-    Core::ImmutableBytes mutable m_source_bytes;
-    Utf16View mutable m_code_view;
-    size_t m_length_in_code_units { 0 };
-
-    // For fast mapping of offsets to line/column numbers, we build a list of
-    // starting points (with byte offsets into the source string) and which
-    // line:column they map to. This can then be binary-searched.
-    void fill_position_cache() const;
-    struct CachedPosition {
-        Position position;
-        u32 offset { 0 };
-    };
-    Vector<CachedPosition> mutable m_cached_positions;
-
-    // Cached UTF-16 widening of ASCII source data, lazily populated by
-    // utf16_data() for use by the Rust compilation pipeline.
-    Vector<u16> mutable m_utf16_data_cache;
-    Optional<bool> mutable m_source_bytes_can_be_sliced_by_code_unit_offsets;
-
-    // OPTIMIZATION: For byte-backed UTF-8 sources containing non-ASCII, we lazily build a map of the spans where
-    //               UTF-16 code unit offsets diverge from byte offsets, so source text extraction can slice the
-    //               source bytes directly instead of decoding the whole source on every request.
-    Vector<Utf8SourceByteSpan> mutable m_utf8_source_byte_spans;
-    size_t mutable m_utf8_source_byte_span_initial_byte_offset { 0 };
-    bool mutable m_tried_to_build_utf8_source_byte_spans { false };
-    bool mutable m_can_use_utf8_source_byte_spans { false };
+    SourceCode() = delete;
+    ~SourceCode() = delete;
 };
 
 }
+
+template<>
+inline constexpr bool AllocatedWithCustomAllocator<JS::SourceCode> = true;

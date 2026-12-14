@@ -8,17 +8,20 @@
 
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Time.h>
+#include <AK/kmalloc.h>
 #include <LibCore/EventLoopImplementation.h>
 
 namespace Core {
 
 class EventLoopManagerUnix final : public EventLoopManager {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     virtual ~EventLoopManagerUnix() override;
 
     virtual NonnullOwnPtr<EventLoopImplementation> make_implementation() override;
 
-    virtual intptr_t register_timer(EventReceiver&, int milliseconds, bool should_reload) override;
+    virtual intptr_t register_timer(EventReceiver&, AK::Duration interval, bool should_reload) override;
     virtual void unregister_timer(intptr_t timer_id) override;
 
     virtual void register_notifier(Notifier&) override;
@@ -30,10 +33,10 @@ public:
     virtual void unregister_signal(int handler_id) override;
 
     void wait_for_events(EventLoopImplementation::PumpMode);
-    static Optional<MonotonicTime> get_next_timer_expiration();
 
 private:
     void dispatch_signal(int signal_number);
+    void dispatch_pending_signals();
     static void handle_signal(int signal_number);
 };
 
@@ -47,14 +50,10 @@ public:
     virtual int exec() override;
     virtual size_t pump(PumpMode) override;
     virtual void quit(int) override;
-    virtual bool was_exit_requested() const override { return m_exit_requested; }
 
     virtual void wake() override;
 
 private:
-    bool m_exit_requested { false };
-    int m_exit_code { 0 };
-
     // The write end of the wake pipe, copied by value so it remains valid even
     // if ThreadData is destroyed before this event loop (e.g. during exit()).
     int m_wake_pipe_write_fd;

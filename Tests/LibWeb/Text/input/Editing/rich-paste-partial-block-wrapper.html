@@ -3,7 +3,7 @@
 <script>
     // These source ranges come from the SCEditor-derived Chromium differential fixture. Each range contains only part
     // of one block even though Range::cloneContents() represents it with a complete div wrapper.
-    asyncTest(async done => {
+    promiseTest(async () => {
         const platformControl = internals.MOD_CTRL | internals.MOD_SUPER;
         const platformControlShift = platformControl | internals.MOD_SHIFT;
         const failures = [];
@@ -88,8 +88,7 @@
         async function copyAndPaste(selection, sourceStart, sourceStartOffset, sourceEnd, sourceEndOffset, target, targetOffset) {
             selection.setBaseAndExtent(sourceStart, sourceStartOffset, sourceEnd, sourceEndOffset);
             internals.sendKey(host, "C", platformControl);
-            internals.dispatchUserActivatedEvent(host, new Event("mousedown"));
-            await navigator.clipboard.read();
+            await readClipboardFromPaste(host);
 
             selection.collapse(target, targetOffset);
             const pasteInput = new Promise(resolve => host.addEventListener("input", event => {
@@ -191,6 +190,5 @@
             println(`FAIL: ${failures.length}/${assertionCount} partial-block assertions failed\n${failures.join("\n")}`);
         else
             println(`PASS: ${assertionCount} partial-block assertions match Chromium`);
-        done();
     });
 </script>

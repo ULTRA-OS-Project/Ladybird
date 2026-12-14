@@ -1,14 +1,16 @@
-$e7eb680d class-lhs-name-no-createvariable.js:1:1
-  Registers: 7
+$cda1eeda class-lhs-name-no-createvariable.js:1:5
+  Registers: 8
   Blocks:    1
   Constants:
-    [0] = String("method")
-    [1] = Undefined
+    [0] = Undefined
+    [1] = String("method")
 
 block0:
-  [   0] GetLexicalEnvironment dst:reg4
-  [   8] CreateLexicalEnvironment dst:reg5, parent:reg4, capacity:0, is_catch_environment:false
-  [  20] SetLexicalEnvironment environment:reg4
-  [  28] NewClass dst:reg6, class_environment:reg5, class_blueprint_index:0 (x), element_keys:[element_keys:String("method")]
-  [  50] SetGlobal `x`, src:reg6
-  [  60] End value:Undefined
+  [   0] Enter
+  [   1] GetLexicalEnvironment dst:reg4
+  [   3] Mov dst:reg5, src:Undefined
+  [   6] CreateLexicalEnvironment dst:reg7, parent:reg4, capacity:0, is_catch_environment:false
+  [  12] SetLexicalEnvironment environment:reg4
+  [  14] NewClass dst:reg6, class_environment:reg7, class_blueprint_index:0 (x), element_keys_are_in_array:false, element_keys:[element_keys:String("method")]
+  [  23] SetGlobal `x`, src:reg6
+  [  29] End value:reg5

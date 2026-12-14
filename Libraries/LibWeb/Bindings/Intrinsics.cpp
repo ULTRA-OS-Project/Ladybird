@@ -5,80 +5,25 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibJS/Forward.h>
-#include <LibJS/Runtime/NativeFunction.h>
-#include <LibJS/Runtime/Object.h>
-#include <LibWeb/Bindings/InterfaceObject.h>
+#include <LibJS/HostClassBuilder.h>
 #include <LibWeb/Bindings/Intrinsics.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 
 namespace Web::Bindings {
 
-GC_DEFINE_ALLOCATOR(Intrinsics);
-
-void Intrinsics::visit_edges(JS::Cell::Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_namespaces);
-    visitor.visit(m_prototypes);
-    visitor.visit(m_constructors);
-    visitor.visit(m_realm);
-    visitor.visit(m_unforgeable_functions);
+// NB: The Rust bindings keep the objects of each realm, see Libraries/LibWeb/Bindings/Rust/src/bindings/intrinsics.rs.
+extern "C" {
+JSObject* web_bindings_intrinsic(void* realm, IntrinsicKind, FlatPtr name);
+void web_bindings_set_intrinsic(void* realm, IntrinsicKind, FlatPtr name, JSObject*);
 }
 
-Intrinsics& host_defined_intrinsics(JS::Realm& realm)
+JS::Object* find_intrinsic(JS::Realm& realm, IntrinsicKind kind, Utf16FlyString const& name)
 {
-    ASSERT(realm.host_defined());
-    return static_cast<Bindings::HostDefined&>(*realm.host_defined()).intrinsics;
+    return JS::HostABI::object_from_abi(web_bindings_intrinsic(&realm, kind, name.raw_identity()));
 }
 
-GC::Ref<JS::NativeFunction> Intrinsics::ensure_web_unforgeable_function(
-    Utf16FlyString const& interface_name,
-    Utf16FlyString const& attribute_name,
-    Function<JS::ThrowCompletionOr<JS::Value>(JS::VM&)> behaviour,
-    UnforgeableKey::Type type)
+void remember_intrinsic(JS::Realm& realm, IntrinsicKind kind, Utf16FlyString const& name, JS::Object& object)
 {
-    UnforgeableKey key { interface_name, attribute_name, type };
-    if (auto it = m_unforgeable_functions.find(key); it != m_unforgeable_functions.end())
-        return *it->value;
-
-    auto function = JS::NativeFunction::create(*m_realm, move(behaviour), type == UnforgeableKey::Type::Setter ? 1 : 0, attribute_name, m_realm, type == UnforgeableKey::Type::Setter ? "set"sv : "get"sv);
-    m_unforgeable_functions.set(key, *function);
-    return *function;
-}
-
-JS::Object& Intrinsics::existing_web_prototype(Utf16FlyString const& class_name)
-{
-    auto it = m_prototypes.find(class_name);
-    VERIFY(it != m_prototypes.end());
-    return *it->value;
-}
-
-void Intrinsics::create_web_prototype_and_constructor(JS::Realm& realm, InterfaceObjectMetadata const& metadata)
-{
-    auto prototype = realm.create<InterfacePrototypeObject>(realm, metadata);
-    m_prototypes.set(Utf16FlyString::from_utf16(metadata.utf16_namespaced_name), prototype);
-
-    create_web_constructor(realm, metadata, prototype);
-}
-
-void Intrinsics::create_web_constructor(JS::Realm& realm, InterfaceObjectMetadata const& metadata, JS::Object& prototype)
-{
-    auto& vm = realm.vm();
-
-    auto constructor = realm.create<InterfaceConstructor>(realm, metadata);
-    m_constructors.set(Utf16FlyString::from_utf16(metadata.utf16_namespaced_name), constructor);
-
-    prototype.define_direct_property(vm.names.constructor, constructor.ptr(), JS::Attribute::Writable | JS::Attribute::Configurable);
-}
-
-}
-
-namespace AK {
-
-unsigned Traits<Web::Bindings::UnforgeableKey>::hash(Web::Bindings::UnforgeableKey const& key)
-{
-    return pair_int_hash(pair_int_hash(key.attribute_name.hash(), key.interface_name.hash()), to_underlying(key.type));
+    web_bindings_set_intrinsic(&realm, kind, name.raw_identity(), JS::HostABI::object_to_abi(&object));
 }
 
 }

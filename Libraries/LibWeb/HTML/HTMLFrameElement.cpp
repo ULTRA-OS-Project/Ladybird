@@ -4,28 +4,26 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibWeb/CSS/ComputedProperties.h>
 #include <LibWeb/CSS/StyleValues/DisplayStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLFrameElement.h>
+#include <LibWeb/HTML/HTMLFrameSetElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/ReferrerPolicy/ReferrerPolicy.h>
+#include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 
 namespace Web::HTML {
 
-GC_DEFINE_ALLOCATOR(HTMLFrameElement);
-
 static GC::Ref<DOM::Event> create_event_for_element(HTMLElement& element, Utf16FlyString const& event_name)
 {
-    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(relevant_global_object(element)));
+    return DOM::Event::create(event_name, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element)));
 }
 
-HTMLFrameElement::HTMLFrameElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : NavigableContainer(document, move(qualified_name))
+HTMLFrameElement::HTMLFrameElement(DOM::RustMadePrefix prefix)
+    : NavigableContainer(prefix)
 {
     // https://html.spec.whatwg.org/multipage/obsolete.html#frames:potentially-delays-the-load-event
     // The frame element potentially delays the load event.
@@ -34,23 +32,17 @@ HTMLFrameElement::HTMLFrameElement(DOM::Document& document, DOM::QualifiedName q
 
 HTMLFrameElement::~HTMLFrameElement() = default;
 
-// https://html.spec.whatwg.org/multipage/obsolete.html#frames:html-element-insertion-steps
-void HTMLFrameElement::inserted()
+// https://html.spec.whatwg.org/multipage/obsolete.html#frames:html-element-post-connection-steps
+void HTMLFrameElement::post_connection()
 {
-    Base::inserted();
-
-    // 1. If insertedNode is not in a document tree, then return.
-    if (!in_a_document_tree())
+    // 1. If insertedNode's node document's browsing context is null, then return.
+    if (document().browsing_context() == nullptr)
         return;
 
-    // 2. If insertedNode's root's browsing context is null, then return.
-    if (root().document().browsing_context() == nullptr)
-        return;
-
-    // 3. Create a new child navigable for insertedNode.
+    // 2. Create a new child navigable for insertedNode.
     create_new_child_navigable();
 
-    // 4. Process the frame attributes for insertedNode, with initialInsertion set to true.
+    // 3. Process the frame attributes for insertedNode, with initialInsertion set to true.
     process_the_frame_attributes(InitialInsertion::Yes);
 }
 
@@ -72,6 +64,11 @@ void HTMLFrameElement::attribute_changed(Utf16FlyString const& name, Optional<Ut
     // user agent must process the frame attributes.
     if (content_navigable() && name == HTML::AttributeNames::src)
         process_the_frame_attributes();
+
+    if (first_is_one_of(name, HTML::AttributeNames::frameborder, HTML::AttributeNames::bordercolor)) {
+        if (auto* frameset = as_if<HTMLFrameSetElement>(parent()))
+            DOM::RustFFI::rust_html_frameset_element_layout_data_changed(frameset);
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#dom-tabindex
@@ -101,7 +98,7 @@ void HTMLFrameElement::process_the_frame_attributes(InitialInsertion initial_ins
         return;
     }
 
-    // 3. Navigate an iframe or frame given element, url, the empty string, and initialInsertion.
+    // 4. Navigate an iframe or frame given element, url, the empty string, null, and initialInsertion.
     navigate_an_iframe_or_frame(*url, ReferrerPolicy::ReferrerPolicy::EmptyString, {}, initial_insertion);
 }
 

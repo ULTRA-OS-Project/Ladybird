@@ -6,24 +6,44 @@
         <string>NSApplication</string>
         <key>CFBundleIconFile</key>
         <string>app_icon.icns</string>
+        ${LADYBIRD_ICON_COMPOSER_PLIST_ENTRY}
+        ${LADYBIRD_SPARKLE_PLIST_ENTRIES}
         <key>CFBundlePackageType</key>
         <string>APPL</string>
         <key>CFBundleGetInfoString</key>
         <string>Ladybird</string>
+        <key>CFBundleName</key>
+        <string>Ladybird</string>
+        <key>CFBundleDisplayName</key>
+        <string>Ladybird</string>
         <key>CFBundleSignature</key>
         <string></string>
         <key>CFBundleExecutable</key>
-        <string>Ladybird</string>
+        <string>ladybird</string>
         <key>CFBundleIdentifier</key>
-        <string>org.ladybird.Ladybird</string>
-        <key>NSPrincipalClass</key>
-        <string>NSApplication</string>
+        <string>${MACOSX_BUNDLE_GUI_IDENTIFIER}</string>
+        <key>CFBundleShortVersionString</key>
+        <string>${MACOSX_BUNDLE_SHORT_VERSION_STRING}</string>
+        <key>CFBundleVersion</key>
+        <string>${MACOSX_BUNDLE_BUNDLE_VERSION}</string>
+        <key>LSMinimumSystemVersion</key>
+        <string>${CMAKE_OSX_DEPLOYMENT_TARGET}</string>
+        <key>LSFileQuarantineEnabled</key>
+        <true/>
         <key>NSHighResolutionCapable</key>
         <string>True</string>
         <key>NSLocationUsageDescription</key>
         <string>Ladybird needs your location to provide it to websites that request geolocation access.</string>
         <key>NSLocationWhenInUseUsageDescription</key>
         <string>Ladybird needs your location to provide it to websites that request geolocation access.</string>
+        <key>NSBluetoothAlwaysUsageDescription</key>
+        <string>Ladybird uses Bluetooth to find your phone when you create or use a passkey on the phone for a website.</string>
+        <key>NSCameraUsageDescription</key>
+        <string>Ladybird needs access to your camera to provide video capture to websites that request it.</string>
+        <key>NSCameraUseContinuityCameraDeviceType</key>
+        <true/>
+        <key>NSMicrophoneUsageDescription</key>
+        <string>Ladybird needs access to your microphone to provide audio capture to websites that request it.</string>
         <key>CFBundleDocumentTypes</key>
         <array>
             <dict>
@@ -31,8 +51,6 @@
                 <string>Web documents</string>
                 <key>CFBundleTypeRole</key>
                 <string>Viewer</string>
-                <key>CFBundleTypeIconFile</key>
-                <string>document.icns</string>
                 <key>LSItemContentTypes</key>
                 <array>
                     <string>public.html</string>
@@ -45,8 +63,6 @@
                 <string>Other documents</string>
                 <key>CFBundleTypeRole</key>
                 <string>Viewer</string>
-                <key>CFBundleTypeIconFile</key>
-                <string>document.icns</string>
                 <key>CFBundleTypeExtensions</key>
                 <array>
                     <string>md</string>

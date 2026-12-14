@@ -22,12 +22,11 @@ enum class SegmenterGranularity {
     Sentence,
     Word,
 };
-SegmenterGranularity segmenter_granularity_from_string(StringView);
-SegmenterGranularity segmenter_granularity_from_string(Utf16View);
-Utf16String segmenter_granularity_to_string(SegmenterGranularity);
 
 class Segmenter {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     static NonnullOwnPtr<Segmenter> create(SegmenterGranularity segmenter_granularity);
     static NonnullOwnPtr<Segmenter> create(Utf16View locale, SegmenterGranularity segmenter_granularity);
     static NonnullOwnPtr<Segmenter> create_for_ascii_grapheme(size_t length);
@@ -51,6 +50,10 @@ public:
     };
     virtual Optional<size_t> previous_boundary(size_t index, Inclusive = Inclusive::No) = 0;
     virtual Optional<size_t> next_boundary(size_t index, Inclusive = Inclusive::No) = 0;
+
+    // https://wicg.github.io/scroll-to-text-fragment/#word-boundaries
+    // A word boundary is defined in UAX29 in UAX29#Word_Boundaries.
+    bool is_boundary(size_t index) { return next_boundary(index, Inclusive::Yes) == index; }
 
     using SegmentationCallback = Function<IterationDecision(size_t)>;
     virtual void for_each_boundary(String, SegmentationCallback) = 0;

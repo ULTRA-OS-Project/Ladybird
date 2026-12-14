@@ -10,9 +10,11 @@
 #include <AK/ByteString.h>
 #include <AK/Concepts.h>
 #include <AK/Forward.h>
+#include <AK/MemoryStream.h>
+#include <AK/NumericLimits.h>
 #include <AK/Queue.h>
+#include <AK/ScopeGuard.h>
 #include <AK/StdLibExtras.h>
-#include <AK/Stream.h>
 #include <AK/String.h>
 #include <AK/Time.h>
 #include <AK/Try.h>
@@ -20,7 +22,6 @@
 #include <AK/Utf16FlyString.h>
 #include <AK/Variant.h>
 #include <LibCore/Forward.h>
-#include <LibCore/SharedCircularQueue.h>
 #include <LibIPC/Attachment.h>
 #include <LibIPC/Concepts.h>
 #include <LibIPC/File.h>
@@ -39,7 +40,7 @@ inline ErrorOr<T> decode(Decoder&)
 
 class Decoder {
 public:
-    Decoder(Stream& stream, Queue<Attachment>& attachments)
+    Decoder(FixedMemoryStream& stream, Queue<Attachment>& attachments)
         : m_stream(stream)
         , m_attachments(attachments)
     {
@@ -47,6 +48,11 @@ public:
 
     template<typename T>
     ErrorOr<T> decode();
+
+    // Decodes a string, byte buffer or vector, which goes as its size and then its contents, refusing one larger than
+    // max_size before decoding its contents.
+    template<typename T>
+    ErrorOr<T> decode_with_max_size(size_t max_size);
 
     template<typename T>
     ErrorOr<void> decode_into(T& value)
@@ -63,20 +69,33 @@ public:
 
     ErrorOr<size_t> decode_size();
 
-    Stream& stream() { return m_stream; }
+    FixedMemoryStream& stream() { return m_stream; }
     Queue<Attachment>& attachments() { return m_attachments; }
 
 private:
-    Stream& m_stream;
+    FixedMemoryStream& m_stream;
     Queue<Attachment>& m_attachments;
+    size_t m_max_size_of_next_value { NumericLimits<size_t>::max() };
 };
 
 template<Arithmetic T>
+requires(!IsSame<T, bool>)
 ErrorOr<T> decode(Decoder& decoder)
 {
     T value { 0 };
     TRY(decoder.decode_into(value));
     return value;
+}
+
+template<SameAs<bool> T>
+ErrorOr<T> decode(Decoder& decoder)
+{
+    // Only 0 and 1 are valid representations of a bool, so read the byte as an integer first.
+    u8 byte { 0 };
+    TRY(decoder.decode_into(byte));
+    if (byte > 1)
+        return Error::from_string_literal("IPC decode: Invalid bool value");
+    return byte == 1;
 }
 
 template<Enum T>
@@ -117,6 +136,9 @@ template<>
 ErrorOr<UnixDateTime> decode(Decoder&);
 
 template<>
+ErrorOr<MonotonicTime> decode(Decoder&);
+
+template<>
 ErrorOr<IPv4Address> decode(Decoder&);
 
 template<>
@@ -132,6 +154,9 @@ template<>
 ErrorOr<URL::Host> decode(Decoder&);
 
 template<>
+ErrorOr<URL::OpaqueHost> decode(Decoder&);
+
+template<>
 ErrorOr<File> decode(Decoder&);
 
 template<>
@@ -144,13 +169,7 @@ template<>
 ErrorOr<Core::AnonymousBuffer> decode(Decoder&);
 
 template<>
-ErrorOr<Core::ProxyData> decode(Decoder&);
-
-template<>
-ErrorOr<URL::BlobURLEntry::Blob> decode(Decoder&);
-
-template<>
-ErrorOr<URL::BlobURLEntry::MediaSource> decode(Decoder&);
+ErrorOr<URL::BlobURLEntry> decode(Decoder&);
 
 template<Concepts::Array T>
 ErrorOr<T> decode(Decoder& decoder)
@@ -191,6 +210,12 @@ ErrorOr<T> decode(Decoder& decoder)
         return Error::from_string_literal("IPC decode: Vector size would overflow");
     TRY(vector.try_resize(size));
     TRY(decoder.decode_into({ reinterpret_cast<u8*>(vector.data()), size * sizeof(typename T::ValueType) }));
+    if constexpr (IsSame<typename T::ValueType, bool>) {
+        for (auto byte : ReadonlyBytes { reinterpret_cast<u8 const*>(vector.data()), size }) {
+            if (byte > 1)
+                return Error::from_string_literal("IPC decode: Invalid bool value");
+        }
+    }
     return vector;
 }
 
@@ -209,13 +234,6 @@ ErrorOr<T> decode(Decoder& decoder)
     }
 
     return hashmap;
-}
-
-template<Concepts::SharedSingleProducerCircularQueue T>
-ErrorOr<T> decode(Decoder& decoder)
-{
-    auto anon_file = TRY(decoder.decode<IPC::File>());
-    return T::create(anon_file.take_fd());
 }
 
 template<Concepts::Optional T>
@@ -257,11 +275,27 @@ ErrorOr<T> decode(Decoder& decoder)
     return Detail::decode_variant<T>(decoder, index);
 }
 
+template<Concepts::Encoded T>
+ErrorOr<T> decode(Decoder& decoder)
+{
+    return T::from_bytes(TRY(decoder.decode<ByteBuffer>()));
+}
+
 // This must be last so that it knows about the above specializations.
 template<typename T>
 ErrorOr<T> Decoder::decode()
 {
     return IPC::decode<T>(*this);
+}
+
+template<typename T>
+ErrorOr<T> Decoder::decode_with_max_size(size_t max_size)
+{
+    // NB: Decoding a string, byte buffer or vector starts with decode_size(), which checks the size against this. The
+    //     bound ends with the value, so it never applies to anything decoded after it.
+    m_max_size_of_next_value = max_size;
+    ScopeGuard reset_max_size = [&] { m_max_size_of_next_value = NumericLimits<size_t>::max(); };
+    return decode<T>();
 }
 
 }

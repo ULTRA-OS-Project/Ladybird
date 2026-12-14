@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <script src="../../include.js"></script>
+<script src="../../work-test.js"></script>
 <script>
     function addBystanders(parent, count) {
         for (let i = 0; i < count; ++i) {
@@ -8,15 +9,6 @@
             bystander.textContent = `bystander ${i}`;
             parent.appendChild(bystander);
         }
-    }
-
-    function counterSummary() {
-        const counters = internals.getStyleInvalidationCounters();
-        return {
-            fullStyleInvalidations: counters.fullStyleInvalidations,
-            elementStyleRecomputations: counters.elementStyleRecomputations,
-            elementStyleNoopRecomputations: counters.elementStyleNoopRecomputations,
-        };
     }
 
     test(() => {
@@ -52,23 +44,22 @@
         addBystanders(container, 30);
         addBystanders(document.body, 30);
 
-        internals.resetStyleInvalidationCounters();
-        getComputedStyle(target).color;
+        const readWork = mutate => styleWork(() => {
+            mutate();
+            getComputedStyle(target).color;
+        }, internals, { flush: false });
+        const names = elements => `[${elements.map(shortStyleName).join(", ")}]`;
+        const unchanged = work => work.restyled().filter(element => !work.changed().includes(element));
 
-        const initialCounters = counterSummary();
-        const initialElementCount = document.querySelectorAll("*").length;
+        // styleWork() settles everything the page setup left pending before measuring, or what this
+        // traces would depend on how much of that was still outstanding when the first read arrived.
+        const initialWork = readWork(() => {});
         println(`initial target color: ${getComputedStyle(target).color}`);
-        println(`initial full invalidations: ${initialCounters.fullStyleInvalidations}`);
-        println(`initial recomputations bounded: ${initialCounters.elementStyleRecomputations < initialElementCount + 5}`);
+        println(`initial read restyled: ${names(initialWork.restyled())}`);
 
-        internals.resetStyleInvalidationCounters();
-        container.style.width = "300px";
-        getComputedStyle(target).color;
-
-        const dynamicCounters = counterSummary();
+        const dynamicWork = readWork(() => container.style.width = "300px");
         println(`dynamic target color: ${getComputedStyle(target).color}`);
-        println(`dynamic full invalidations: ${dynamicCounters.fullStyleInvalidations}`);
-        println(`dynamic recomputations bounded: ${dynamicCounters.elementStyleRecomputations <= 4}`);
-        println(`dynamic noop recomputations bounded: ${dynamicCounters.elementStyleNoopRecomputations <= 2}`);
+        println(`dynamic read restyled: ${names(dynamicWork.restyled())}`);
+        println(`dynamic read restyled without change: ${names(unchanged(dynamicWork))}`);
     });
 </script>

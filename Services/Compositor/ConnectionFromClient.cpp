@@ -6,20 +6,20 @@
 
 #include <AK/IDAllocator.h>
 #include <Compositor/ConnectionFromClient.h>
+#include <Compositor/ConnectionFromPresentation.h>
 #include <Compositor/ConnectionFromWebContent.h>
+#include <LibCompositing/FontServiceClient.h>
 #include <LibCore/Process.h>
-#include <LibCore/System.h>
 #include <LibIPC/Transport.h>
 
 namespace Compositor {
 
 static IDAllocator s_web_content_connection_ids;
 
-ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transport, RefPtr<Gfx::SkiaBackendContext> skia_backend_context, bool async_scrolling_enabled)
+ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transport, RefPtr<Gfx::SkiaBackendContext> skia_backend_context, bool scrollbars_always_shown)
     : IPC::ConnectionFromClient<CompositorControlClientEndpoint, CompositorControlServerEndpoint>(*this, move(transport), 1)
-    , m_compositor_state(CompositorState::create(move(skia_backend_context), async_scrolling_enabled))
+    , m_compositor_state(CompositorState::create(move(skia_backend_context), scrollbars_always_shown))
 {
-    m_compositor_state->set_client(*this);
 }
 
 void ConnectionFromClient::die()
@@ -29,23 +29,9 @@ void ConnectionFromClient::die()
     Core::Process::terminate_immediately(0);
 }
 
-void ConnectionFromClient::did_allocate_backing_stores(Web::Compositor::CompositorContextId context_id, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage>&& backing_stores)
+void ConnectionFromClient::set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation)
 {
-    async_did_allocate_backing_stores(context_id, move(bitmap_ids), move(backing_stores));
-}
-
-void ConnectionFromClient::did_present_frame(Web::Compositor::CompositorContextId context_id, Gfx::IntRect content_rect, Gfx::IntRect damage_rect, i32 bitmap_id)
-{
-    async_did_present_frame(context_id, content_rect, damage_rect, bitmap_id);
-}
-
-Messages::CompositorControlServer::InitTransportResponse ConnectionFromClient::init_transport([[maybe_unused]] int peer_pid)
-{
-#ifdef AK_OS_WINDOWS
-    m_transport->set_peer_pid(peer_pid);
-    return Core::System::getpid();
-#endif
-    VERIFY_NOT_REACHED();
+    MUST(Compositing::install_font_service(move(handle), move(catalog), catalog_size, generation));
 }
 
 Messages::CompositorControlServer::ConnectWebContentResponse ConnectionFromClient::connect_web_content()
@@ -62,65 +48,67 @@ Messages::CompositorControlServer::ConnectWebContentResponse ConnectionFromClien
     return { move(paired_transport.remote_handle), web_content_connection_id };
 }
 
-void ConnectionFromClient::create_context(Web::Compositor::CompositorContextId context_id, Optional<u64> page_id, i32 web_content_connection_id)
+void ConnectionFromClient::connect_render_clock(i32 web_content_connection_id, IPC::TransportHandle handle)
 {
-    auto* connection = web_content_connection(web_content_connection_id);
-    VERIFY(connection);
-    m_compositor_state->create_context(context_id, page_id, *connection);
+    if (auto connection = m_web_content_connections.get(web_content_connection_id); connection.has_value())
+        (*connection)->install_render_clock_channel(move(handle));
 }
 
-void ConnectionFromClient::viewport_size_updated(Web::Compositor::CompositorContextId context_id, Gfx::IntSize viewport_size, Web::Compositor::WindowResizingInProgress window_resize_in_progress)
+void ConnectionFromClient::connect_video_presentation(i32 web_content_connection_id, IPC::TransportHandle handle)
 {
-    m_compositor_state->viewport_size_updated(context_id, viewport_size, window_resize_in_progress);
+    if (auto connection = m_web_content_connections.get(web_content_connection_id); connection.has_value())
+        (*connection)->install_video_presentation_channel(move(handle));
 }
 
-void ConnectionFromClient::set_display_metadata(Web::Compositor::CompositorContextId context_id, Optional<u64> display_id, double refresh_rate)
+Messages::CompositorControlServer::CreatePresentationConnectionResponse ConnectionFromClient::create_presentation_connection(bool synthesizes_scroll_momentum, bool scrolls_elastically, Optional<u64> gpu_presentation_adapter_luid)
 {
-    m_compositor_state->set_display_metadata(context_id, display_id, refresh_rate);
+    auto paired_transport = MUST(IPC::Transport::create_paired());
+    // NB: The capabilities come with the connection, so the first backing stores of a context bound to it match them.
+    auto capabilities = RustFFI::FfiPresentationCapabilities {
+        .synthesizes_scroll_momentum = synthesizes_scroll_momentum,
+        .scrolls_elastically = scrolls_elastically,
+        .has_gpu_presentation_adapter = gpu_presentation_adapter_luid.has_value(),
+        .gpu_presentation_adapter_luid = gpu_presentation_adapter_luid.value_or(0),
+    };
+    auto connection = ConnectionFromPresentation::construct(move(paired_transport.local), m_compositor_state, capabilities);
+    auto presentation_id = connection->presentation_id().value();
+    connection->set_on_death([this, presentation_id] {
+        m_presentation_connections.remove(presentation_id);
+    });
+    m_presentation_connections.set(presentation_id, move(connection));
+    return { move(paired_transport.remote_handle), presentation_id };
 }
 
-Messages::CompositorControlServer::HandleMouseEventResponse ConnectionFromClient::handle_mouse_event(Web::Compositor::CompositorContextId context_id, Web::MouseEvent event)
+ErrorOr<OwnPtr<IPC::MessageBuffer>> ConnectionFromClient::handle_raw(IPC::RawMessage& message)
 {
-    return m_compositor_state->handle_mouse_event(context_id, event);
+    auto outcome = m_compositor_state->handle_message_from_control(message);
+    if (outcome.misbehavior.has_value()) {
+        did_misbehave(outcome.misbehavior->characters());
+        return nullptr;
+    }
+    return move(outcome.response);
 }
 
-Messages::CompositorControlServer::DispatchMouseEventToWebContentResponse ConnectionFromClient::dispatch_mouse_event_to_web_content(Web::Compositor::CompositorContextId context_id, Web::MouseEvent event)
+void ConnectionFromClient::create_context(Web::CompositorContextId context_id, Optional<u64> page_id, i32 web_content_connection_id)
 {
-    return m_compositor_state->dispatch_mouse_event_to_web_content(context_id, event);
+    auto connection = m_web_content_connections.get(web_content_connection_id);
+    if (!connection.has_value()) {
+        dbgln("Compositor: Ignoring context {} for WebContent connection {}, which is already gone", context_id, web_content_connection_id);
+        return;
+    }
+
+    m_compositor_state->create_context(context_id, page_id, **connection);
 }
 
-Messages::CompositorControlServer::HandlePinchEventResponse ConnectionFromClient::handle_pinch_event(Web::Compositor::CompositorContextId context_id, Web::PinchEvent event)
+void ConnectionFromClient::set_context_visibility(Web::CompositorContextId context_id, Compositing::ContextVisibility visibility)
 {
-    return m_compositor_state->handle_pinch_event(context_id, event);
-}
-
-Messages::CompositorControlServer::AsyncScrollByResponse ConnectionFromClient::async_scroll_by(Web::Compositor::CompositorContextId context_id, Gfx::FloatPoint position, Gfx::FloatPoint delta_in_device_pixels)
-{
-    return m_compositor_state->async_scroll_by(context_id, position, delta_in_device_pixels);
-}
-
-void ConnectionFromClient::presented_bitmap_ready_to_paint(Web::Compositor::CompositorContextId context_id, i32 bitmap_id)
-{
-    m_compositor_state->presented_bitmap_ready_to_paint(context_id, bitmap_id);
-}
-
-void ConnectionFromClient::set_client_gpu_presentation_capability(bool supported, u64 adapter_luid)
-{
-    m_compositor_state->set_client_gpu_presentation_capability(supported, adapter_luid);
+    m_compositor_state->set_context_visibility(context_id, visibility);
 }
 
 void ConnectionFromClient::crash()
 {
     warnln("Crashing Compositor process by request from Browser");
     VERIFY_NOT_REACHED();
-}
-
-ConnectionFromWebContent* ConnectionFromClient::web_content_connection(i32 web_content_connection_id)
-{
-    auto it = m_web_content_connections.find(web_content_connection_id);
-    if (it == m_web_content_connections.end())
-        return nullptr;
-    return it->value.ptr();
 }
 
 }

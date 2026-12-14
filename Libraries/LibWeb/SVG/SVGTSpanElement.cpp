@@ -5,25 +5,23 @@
  */
 
 #include <LibGC/Heap.h>
-#include <LibWeb/Layout/SVGTextBox.h>
+#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/SVG/SVGTSpanElement.h>
 #include <LibWeb/SVG/SVGTextElement.h>
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGTSpanElement);
-
-SVGTSpanElement::SVGTSpanElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGTextPositioningElement(document, move(qualified_name))
+SVGTSpanElement::SVGTSpanElement(DOM::RustMadePrefix prefix)
+    : SVGTextPositioningElement(prefix)
 {
 }
 
-RefPtr<Layout::Node> SVGTSpanElement::create_layout_node(NonnullRefPtr<CSS::ComputedValues const> style)
+CSS::ElementBoxKind SVGTSpanElement::box_kind() const
 {
     // Text must be within an SVG <text> element.
     if (first_flat_tree_ancestor_of_type<SVGTextElement>())
-        return make_ref_counted<Layout::SVGTextBox>(document(), *this, style);
-    return {};
+        return CSS::ElementBoxKind::SvgText;
+    return CSS::ElementBoxKind::NoBox;
 }
 
 }

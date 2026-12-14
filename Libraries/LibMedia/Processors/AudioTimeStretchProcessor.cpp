@@ -19,30 +19,24 @@ AudioTimeStretchProcessor::AudioTimeStretchProcessor() = default;
 
 AudioTimeStretchProcessor::~AudioTimeStretchProcessor()
 {
-    Sync::MutexLocker locker { m_mutex };
     if (m_input != nullptr)
         m_input->set_wake_handler(nullptr);
 }
 
 ErrorOr<void> AudioTimeStretchProcessor::connect_input(NonnullRefPtr<AudioProducer> const& input)
 {
-    Sync::MutexLocker locker { m_mutex };
-    VERIFY(m_input == nullptr);
-    m_input = input;
     input->set_wake_handler([this] {
-        bool should_wake;
-        {
-            Sync::MutexLocker locker { m_mutex };
-            should_wake = m_downstream_needs_wake;
-        }
-        if (should_wake)
-            dispatch_wake();
+        dispatch_wake();
     });
 
+    MutexLocker locker { m_mutex };
+    VERIFY(m_input == nullptr);
+    m_input = input;
     if (m_sample_specification.is_valid()) {
         if (auto result = input->set_output_sample_specification(m_sample_specification); result.is_error()) {
-            input->set_wake_handler(nullptr);
             m_input = nullptr;
+            locker.unlock();
+            input->set_wake_handler(nullptr);
             return result.release_error();
         }
         if (m_started)
@@ -53,32 +47,39 @@ ErrorOr<void> AudioTimeStretchProcessor::connect_input(NonnullRefPtr<AudioProduc
 
 void AudioTimeStretchProcessor::disconnect_input(NonnullRefPtr<AudioProducer> const& input)
 {
-    Sync::MutexLocker locker { m_mutex };
-    VERIFY(m_input == input);
+    {
+        MutexLocker locker { m_mutex };
+        VERIFY(m_input == input);
+        m_input = nullptr;
+    }
     input->set_wake_handler(nullptr);
-    m_input = nullptr;
 }
 
 void AudioTimeStretchProcessor::seek(AK::Duration timestamp)
 {
-    RefPtr<AudioProducer> input;
+    seek_with_output_frame(timestamp, {});
+}
+
+void AudioTimeStretchProcessor::seek_continuing_at_output_frame(AK::Duration timestamp, i64 output_frame_index)
+{
+    seek_with_output_frame(timestamp, output_frame_index);
+}
+
+void AudioTimeStretchProcessor::seek_with_output_frame(AK::Duration timestamp, Optional<i64> output_frame_index)
+{
     {
-        Sync::MutexLocker locker { m_mutex };
+        MutexLocker locker { m_mutex };
         VERIFY(m_sample_specification.is_valid());
         auto target_frame = timestamp.to_time_units(1, m_sample_specification.sample_rate());
-        prime_stretcher_for_input_seek_while_locked(target_frame, target_frame);
+        prime_stretcher_for_input_seek_while_locked(target_frame, output_frame_index.value_or(target_frame));
 
         m_pending_block.clear();
-        m_downstream_needs_wake = true;
         m_stretcher_reached_eos = false;
 
-        input = m_input;
-        timestamp = m_next_emit_media_time;
-    }
-
-    if (input != nullptr) {
-        input->seek(timestamp);
-        return;
+        if (m_input != nullptr) {
+            m_input->seek(m_next_emit_media_time);
+            return;
+        }
     }
 
     dispatch_wake();
@@ -86,7 +87,7 @@ void AudioTimeStretchProcessor::seek(AK::Duration timestamp)
 
 ErrorOr<void> AudioTimeStretchProcessor::set_output_sample_specification(Audio::SampleSpecification sample_specification)
 {
-    Sync::MutexLocker locker { m_mutex };
+    MutexLocker locker { m_mutex };
     if (m_sample_specification == sample_specification)
         return {};
     m_sample_specification = sample_specification;
@@ -100,7 +101,7 @@ ErrorOr<void> AudioTimeStretchProcessor::set_output_sample_specification(Audio::
 
 void AudioTimeStretchProcessor::start()
 {
-    Sync::MutexLocker locker { m_mutex };
+    MutexLocker locker { m_mutex };
     m_started = true;
     if (m_input != nullptr)
         m_input->start();
@@ -108,17 +109,12 @@ void AudioTimeStretchProcessor::start()
 
 void AudioTimeStretchProcessor::set_wake_handler(PipelineWakeHandler handler)
 {
-    m_wake_handler = move(handler);
+    m_wake_handler.set(move(handler));
 }
 
 void AudioTimeStretchProcessor::dispatch_wake()
 {
-    {
-        Sync::MutexLocker locker { m_mutex };
-        m_downstream_needs_wake = false;
-    }
-    if (m_wake_handler)
-        m_wake_handler();
+    m_wake_handler.dispatch();
 }
 
 void AudioTimeStretchProcessor::set_playback_rate(float rate)
@@ -126,17 +122,15 @@ void AudioTimeStretchProcessor::set_playback_rate(float rate)
     VERIFY(isfinite(rate));
     VERIFY(rate > 0.0f);
 
-    bool should_wake_downstream = false;
     {
-        Sync::MutexLocker locker { m_mutex };
+        MutexLocker locker { m_mutex };
         if (m_playback_rate == rate)
             return;
         m_playback_rate = rate;
-        should_wake_downstream = m_downstream_needs_wake;
     }
 
-    if (should_wake_downstream)
-        dispatch_wake();
+    // The new rate can change how much input a block needs, so let downstream pull again.
+    dispatch_wake();
 }
 
 void AudioTimeStretchProcessor::prime_stretcher_for_input_seek_while_locked(i64 target_frame, i64 output_frame) const
@@ -173,6 +167,15 @@ void AudioTimeStretchProcessor::maybe_recover_from_stale_upstream_eos_while_lock
     m_stretcher_reached_eos = false;
 }
 
+bool AudioTimeStretchProcessor::input_is_suspended_while_locked() const
+{
+    if (m_input == nullptr || !m_sample_specification.is_valid())
+        return false;
+    auto output = m_input->peek();
+    m_input_checkpoint = output.checkpoint;
+    return output.status == PipelineStatus::Suspended;
+}
+
 PipelineStatus AudioTimeStretchProcessor::produce_block_while_locked(AudioBlock& into) const
 {
     if (m_input == nullptr || !m_sample_specification.is_valid())
@@ -199,16 +202,11 @@ PipelineStatus AudioTimeStretchProcessor::produce_block_while_locked(AudioBlock&
             return PipelineStatus::Error;
 
         auto output = m_input->peek();
+        m_input_checkpoint = output.checkpoint;
         if (output.status == PipelineStatus::EndOfStream) {
             m_stretcher->signal_end_of_stream();
             m_stretcher_reached_eos = false;
             continue;
-        }
-        if (output.status == PipelineStatus::Suspended) {
-            auto emit_target_frame = m_next_emit_media_time.to_time_units(1, m_sample_specification.sample_rate());
-            prime_stretcher_for_input_seek_while_locked(emit_target_frame, m_next_output_frame);
-            m_input->seek(m_next_emit_media_time);
-            return PipelineStatus::Pending;
         }
         if (output.status != PipelineStatus::HaveData)
             return output.status;
@@ -220,19 +218,22 @@ PipelineStatus AudioTimeStretchProcessor::produce_block_while_locked(AudioBlock&
 
 AudioProducerOutput AudioTimeStretchProcessor::peek()
 {
-    Sync::MutexLocker locker { m_mutex };
+    MutexLocker locker { m_mutex };
     auto status = PipelineStatus::HaveData;
-    if (m_pending_block.is_empty())
+    if (input_is_suspended_while_locked()) {
+        m_pending_block.clear();
+        status = PipelineStatus::Suspended;
+    } else if (m_pending_block.is_empty()) {
         status = produce_block_while_locked(m_pending_block);
+    }
     if (!m_pending_block.is_empty())
         status = PipelineStatus::HaveData;
-    m_downstream_needs_wake = is_waiting_for_data(status);
-    return { m_pending_block.is_empty() ? nullptr : &m_pending_block, status };
+    return { m_pending_block.is_empty() ? nullptr : &m_pending_block, status, m_input_checkpoint };
 }
 
 void AudioTimeStretchProcessor::consume()
 {
-    Sync::MutexLocker locker { m_mutex };
+    MutexLocker locker { m_mutex };
     m_pending_block.clear();
 }
 

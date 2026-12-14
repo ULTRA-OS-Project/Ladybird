@@ -2,12 +2,13 @@
 <script src="../include.js"></script>
 <script src="gamepad-helper.js"></script>
 <script>
-    asyncTest(async (done) => {
+    promiseTest(async () => {
+        startUsingGamepads();
         const gamepad = internals.connectVirtualGamepad();
-        await handleSDLInputEvents();
+        await pumpGamepadEvents();
 
         gamepad.setButton(gamepad.buttons[0], true);
-        await handleSDLInputEvents();
+        await pumpGamepadEvents();
 
         const iframe = document.createElement("iframe");
         document.body.append(iframe);
@@ -33,7 +34,6 @@
         println(`reset promise is parent realm: ${resetPromise instanceof Promise}`);
 
         gamepad.disconnect();
-        await handleSDLInputEvents();
-        done();
+        await pumpGamepadEvents();
     });
 </script>

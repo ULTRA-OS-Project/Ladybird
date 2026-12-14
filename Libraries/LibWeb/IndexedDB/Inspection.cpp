@@ -5,92 +5,69 @@
  */
 
 #include <AK/JsonArray.h>
+#include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
-#include <LibWeb/HTML/StructuredSerialize.h>
-#include <LibWeb/IndexedDB/IDBKeyRange.h>
 #include <LibWeb/IndexedDB/Inspection.h>
-#include <LibWeb/IndexedDB/Internal/Algorithms.h>
-#include <LibWeb/IndexedDB/Internal/Database.h>
-#include <LibWeb/IndexedDB/Internal/Index.h>
-#include <LibWeb/IndexedDB/Internal/Key.h>
-#include <LibWeb/IndexedDB/Internal/ObjectStore.h>
-#include <LibWeb/Infra/JSON.h>
 #include <LibWeb/StorageAPI/StorageKey.h>
+
+// The inspection entry points of the Rust implementation of IndexedDB, Libraries/LibWeb/Bindings/Rust/src/indexed_db/exports.rs.
+extern "C" {
+
+struct KeyPathAbi {
+    u8 kind;
+    FlatPtr const* strings;
+    size_t count;
+};
+
+enum class InspectionStatus : u8 {
+    Done = 0,
+    NoDatabase = 1,
+    NoObjectStore = 2,
+    NoRecord = 3,
+    Blocked = 4,
+    Failed = 5,
+};
+
+void web_rust_indexed_db_inspect_databases(void* realm, void* ctx, void (*on_database)(void*, FlatPtr name, u64 version, FlatPtr const* object_store_names, size_t count));
+bool web_rust_indexed_db_inspect_object_stores(void* realm, FlatPtr database_name, void* ctx, void (*on_object_store)(void*, FlatPtr name, KeyPathAbi const*, bool auto_increment), void (*on_index)(void*, FlatPtr name, KeyPathAbi const*, bool unique, bool multi_entry));
+void web_rust_indexed_db_inspect_records(void* realm, FlatPtr database_name, FlatPtr object_store_name, void* ctx, bool (*on_record)(void*, JsonValue* key), void (*on_record_value)(void*, ReadonlyBytes value));
+InspectionStatus web_rust_indexed_db_delete_database_for_inspection(void* realm, FlatPtr database_name);
+InspectionStatus web_rust_indexed_db_clear_object_store_for_inspection(void* realm, FlatPtr database_name, FlatPtr object_store_name);
+InspectionStatus web_rust_indexed_db_delete_record_for_inspection(void* realm, FlatPtr database_name, FlatPtr object_store_name, void* ctx, bool (*matches)(void*, JsonValue* key));
+}
 
 namespace Web::IndexedDB {
 
 struct IndexedDatabaseDocument {
     String url;
     GC::Ref<DOM::Document> document;
-    StorageAPI::StorageKey storage_key;
+
+    void visit_edges(GC::Cell::Visitor& visitor) { visitor.visit(document); }
 };
 
-JsonValue serialize_key_for_inspection(Key& key)
+static String serialize_key_path(KeyPathAbi const& key_path)
 {
-    switch (key.type()) {
-    case Key::Invalid:
-        return {};
-    case Key::Number:
-    case Key::Date:
-        return key.value_as_double();
-    case Key::String:
-        return key.value_as_string().to_utf8();
-    case Key::Binary:
-        return key.dump();
-    case Key::Array: {
-        JsonArray keys;
-        for (auto const& subkey : key.subkeys())
-            keys.must_append(serialize_key_for_inspection(*subkey));
-        return keys;
-    }
-    }
+    if (key_path.kind == 1)
+        return Utf16String::from_raw(key_path.strings[0]).to_utf8();
 
-    VERIFY_NOT_REACHED();
+    JsonArray array;
+    for (size_t i = 0; i < key_path.count; ++i)
+        array.must_append(Utf16String::from_raw(key_path.strings[i]).to_utf8());
+    return array.serialized();
 }
 
-static String serialize_key_path(KeyPath const& key_path)
+static GC::RootVector<IndexedDatabaseDocument> indexed_database_documents_for_inspection(DOM::Document& root_document)
 {
-    return key_path.visit(
-        [](Utf16String const& value) {
-            return value.to_utf8();
-        },
-        [](Vector<Utf16String> const& values) {
-            JsonArray array;
-            for (auto const& value : values)
-                array.must_append(value.to_utf8());
-            return array.serialized();
-        });
-}
-
-static String serialize_record_value(JS::Realm& realm, HTML::StorageSerializationRecord const& record)
-{
-    HTML::TemporaryExecutionContext context(realm, HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
-
-    auto value = HTML::structured_deserialize(realm.vm(), record, realm);
-    if (value.is_exception())
-        return "<unserializable>"_string;
-
-    auto serialized = Infra::serialize_javascript_value_to_json_string(realm, value.release_value());
-    if (serialized.is_exception())
-        return "<unserializable>"_string;
-
-    return serialized.release_value();
-}
-
-static Vector<IndexedDatabaseDocument> indexed_database_documents_for_inspection(DOM::Document& root_document)
-{
-    Vector<IndexedDatabaseDocument> documents;
+    GC::RootVector<IndexedDatabaseDocument> documents;
 
     auto append_document = [&](DOM::Document& document) {
-        auto storage_key = StorageAPI::obtain_a_storage_key(document.relevant_settings_object());
-        if (!storage_key.has_value())
+        if (!StorageAPI::obtain_a_storage_key(document.relevant_settings_object()).has_value())
             return;
 
-        documents.append({ document.url().serialize(), document, storage_key.release_value() });
+        documents.append({ document.url().serialize(), document });
     };
 
     append_document(root_document);
@@ -99,7 +76,11 @@ static Vector<IndexedDatabaseDocument> indexed_database_documents_for_inspection
         if (!content_navigable)
             return TraversalDecision::Continue;
 
-        auto content_document = as<HTML::LocalNavigable>(*content_navigable).active_document();
+        // FIXME: Inspect a document hosted by another process.
+        auto* local_navigable = as_if<HTML::LocalNavigable>(*content_navigable);
+        if (!local_navigable)
+            return TraversalDecision::Continue;
+        auto content_document = local_navigable->active_document();
         if (!content_document)
             return TraversalDecision::Continue;
 
@@ -122,81 +103,94 @@ static Optional<IndexedDatabaseDocument> matching_document(DOM::Document& docume
     return {};
 }
 
+struct DatabaseVisitor {
+    Function<void(String, u64, Vector<String>)> on_database;
+};
+
+static void for_each_database(DOM::Document& document, Function<void(String, u64, Vector<String>)> on_database)
+{
+    DatabaseVisitor visitor { move(on_database) };
+    web_rust_indexed_db_inspect_databases(&HTML::relevant_realm(document), &visitor, [](void* ctx, FlatPtr name, u64 version, FlatPtr const* object_store_names, size_t count) {
+        Vector<String> names;
+        for (size_t i = 0; i < count; ++i)
+            names.append(Utf16String::from_raw(object_store_names[i]).to_utf8());
+        static_cast<DatabaseVisitor*>(ctx)->on_database(Utf16String::from_raw(name).to_utf8(), version, move(names));
+    });
+}
+
 Vector<InspectionStorageHost> inspect_indexed_database_storage(DOM::Document& document)
 {
     Vector<InspectionStorageHost> hosts;
     for (auto const& entry : indexed_database_documents_for_inspection(document)) {
         Vector<InspectionDatabase> databases;
-        for (auto& database : Database::for_key(entry.storage_key)) {
-            if (!database || database->version() == 0)
-                continue;
+        for_each_database(entry.document, [&](String name, u64 version, Vector<String> object_store_names) {
+            if (version == 0)
+                return;
 
-            Vector<String> object_store_names;
-            for (auto const& object_store : database->object_stores())
-                object_store_names.append(object_store->name().to_utf8());
-
-            databases.append({ database->name().to_utf8(), database->version(), move(object_store_names) });
-        }
+            databases.append({ move(name), version, move(object_store_names) });
+        });
 
         hosts.append({ entry.url, move(databases) });
     }
     return hosts;
 }
 
-static InspectionObjectStore inspect_object_store(ObjectStore& object_store)
+static void append_database_rows(Vector<InspectionObject>& rows, DOM::Document& document)
 {
-    Vector<InspectionIndex> indexes;
-    for (auto const& entry : object_store.index_set()) {
-        auto const& index = *entry.value;
-        indexes.append({ index.name().to_utf8(), serialize_key_path(index.key_path()), index.unique(), index.multi_entry() });
-    }
+    for_each_database(document, [&](String name, u64 version, Vector<String> object_store_names) {
+        if (version == 0)
+            return;
 
-    Optional<String> key_path;
-    if (auto value = object_store.key_path(); value.has_value())
-        key_path = serialize_key_path(*value);
-
-    return { object_store.name().to_utf8(), move(key_path), object_store.uses_a_key_generator(), move(indexes) };
+        rows.append(InspectionDatabaseRow { move(name), version, object_store_names.size() });
+    });
 }
 
-static void append_database_rows(Vector<InspectionObject>& rows, StorageAPI::StorageKey const& storage_key)
+static void append_object_store_rows(Vector<InspectionObject>& rows, DOM::Document& document, String const& database_name)
 {
-    for (auto& database : Database::for_key(storage_key)) {
-        if (!database || database->version() == 0)
-            continue;
-
-        rows.append(InspectionDatabaseRow { database->name().to_utf8(), database->version(), database->object_stores().size() });
-    }
+    auto name = Utf16String::from_utf8(database_name);
+    web_rust_indexed_db_inspect_object_stores(
+        &HTML::relevant_realm(document), name.raw_identity(), &rows,
+        [](void* ctx, FlatPtr name, KeyPathAbi const* key_path, bool auto_increment) {
+            Optional<String> serialized_key_path;
+            if (key_path->kind != 0)
+                serialized_key_path = serialize_key_path(*key_path);
+            static_cast<Vector<InspectionObject>*>(ctx)->append(InspectionObjectStore { Utf16String::from_raw(name).to_utf8(), move(serialized_key_path), auto_increment, {} });
+        },
+        [](void* ctx, FlatPtr name, KeyPathAbi const* key_path, bool unique, bool multi_entry) {
+            auto& object_store = static_cast<Vector<InspectionObject>*>(ctx)->last().get<InspectionObjectStore>();
+            object_store.indexes.append({ Utf16String::from_raw(name).to_utf8(), serialize_key_path(*key_path), unique, multi_entry });
+        });
 }
 
-static void append_object_store_rows(Vector<InspectionObject>& rows, StorageAPI::StorageKey const& storage_key, String const& database_name)
-{
-    auto database = Database::for_key_and_name(storage_key, Utf16String::from_utf8(database_name));
-    if (!database.has_value())
-        return;
+struct RecordVisitor {
+    Vector<InspectionObject>& rows;
+    InspectionPath const& path;
+    Optional<JsonValue> record_key;
+};
 
-    for (auto const& object_store : database->object_stores())
-        rows.append(inspect_object_store(*object_store));
-}
-
-static void append_record_rows(Vector<InspectionObject>& rows, DOM::Document& document, StorageAPI::StorageKey const& storage_key, InspectionPath const& path)
+static void append_record_rows(Vector<InspectionObject>& rows, DOM::Document& document, InspectionPath const& path)
 {
     if (!path.object_store_name.has_value())
         return;
 
-    auto database = Database::for_key_and_name(storage_key, Utf16String::from_utf8(path.database_name));
-    if (!database.has_value())
-        return;
-
-    auto object_store = database->object_store_with_name(Utf16String::from_utf8(*path.object_store_name));
-    if (!object_store)
-        return;
-
-    for (auto const& record : object_store->records()) {
-        auto serialized_record_key = serialize_key_for_inspection(*record.key);
-        if (path.key.has_value() && serialized_record_key.serialized() != path.key->serialized())
-            continue;
-        rows.append(InspectionRecord { serialized_record_key, serialize_record_value(HTML::relevant_realm(document), *record.value) });
-    }
+    auto database_name = Utf16String::from_utf8(path.database_name);
+    auto object_store_name = Utf16String::from_utf8(*path.object_store_name);
+    RecordVisitor visitor { rows, path, {} };
+    web_rust_indexed_db_inspect_records(
+        &HTML::relevant_realm(document), database_name.raw_identity(), object_store_name.raw_identity(), &visitor,
+        [](void* ctx, JsonValue* key) {
+            auto& visitor = *static_cast<RecordVisitor*>(ctx);
+            auto serialized_record_key = move(*key);
+            delete key;
+            if (visitor.path.key.has_value() && serialized_record_key.serialized() != visitor.path.key->serialized())
+                return false;
+            visitor.record_key = move(serialized_record_key);
+            return true;
+        },
+        [](void* ctx, ReadonlyBytes value) {
+            auto& visitor = *static_cast<RecordVisitor*>(ctx);
+            visitor.rows.append(InspectionRecord { visitor.record_key.release_value(), MUST(String::from_utf8(value)) });
+        });
 }
 
 Vector<InspectionObject> inspect_indexed_database_objects(DOM::Document& document, Function<bool(URL::URL const&)> const& document_matches, Optional<Vector<InspectionPath>> const& paths)
@@ -207,15 +201,15 @@ Vector<InspectionObject> inspect_indexed_database_objects(DOM::Document& documen
             continue;
 
         if (!paths.has_value()) {
-            append_database_rows(rows, entry.storage_key);
+            append_database_rows(rows, entry.document);
             continue;
         }
 
         for (auto const& path : *paths) {
             if (!path.object_store_name.has_value())
-                append_object_store_rows(rows, entry.storage_key, path.database_name);
+                append_object_store_rows(rows, entry.document, path.database_name);
             else
-                append_record_rows(rows, entry.document, entry.storage_key, path);
+                append_record_rows(rows, entry.document, path);
         }
     }
 
@@ -228,12 +222,30 @@ ErrorOr<bool> delete_indexed_database_for_inspection(DOM::Document& document, Fu
     if (!entry.has_value())
         return Error::from_string_literal("Unable to find IndexedDB host");
 
-    auto database = Database::for_key_and_name(entry->storage_key, Utf16String::from_utf8(database_name));
-    if (database.has_value() && !database->associated_connections_as_root_vector().is_empty())
-        return true;
+    auto name = Utf16String::from_utf8(database_name);
+    auto status = web_rust_indexed_db_delete_database_for_inspection(&HTML::relevant_realm(entry->document), name.raw_identity());
+    if (status == InspectionStatus::Failed)
+        return Error::from_string_literal("Unable to delete the IndexedDB database from the profile");
+    return status == InspectionStatus::Blocked;
+}
 
-    TRY(Database::delete_for_key_and_name(entry->storage_key, Utf16String::from_utf8(database_name)));
-    return false;
+static ErrorOr<void> error_for_status(InspectionStatus status)
+{
+    switch (status) {
+    case InspectionStatus::Done:
+        return {};
+    case InspectionStatus::NoDatabase:
+        return Error::from_string_literal("Unable to find IndexedDB database");
+    case InspectionStatus::NoObjectStore:
+        return Error::from_string_literal("Unable to find IndexedDB object store");
+    case InspectionStatus::NoRecord:
+        return Error::from_string_literal("Unable to find IndexedDB record");
+    case InspectionStatus::Failed:
+        return Error::from_string_literal("Unable to change the IndexedDB database in the profile");
+    case InspectionStatus::Blocked:
+        return Error::from_string_literal("The IndexedDB object store is in use by a transaction");
+    }
+    VERIFY_NOT_REACHED();
 }
 
 ErrorOr<void> clear_indexed_database_object_store_for_inspection(DOM::Document& document, Function<bool(URL::URL const&)> const& document_matches, String const& database_name, String const& object_store_name)
@@ -242,16 +254,10 @@ ErrorOr<void> clear_indexed_database_object_store_for_inspection(DOM::Document& 
     if (!entry.has_value())
         return Error::from_string_literal("Unable to find IndexedDB host");
 
-    auto database = Database::for_key_and_name(entry->storage_key, Utf16String::from_utf8(database_name));
-    if (!database.has_value())
-        return Error::from_string_literal("Unable to find IndexedDB database");
-
-    auto object_store = database->object_store_with_name(Utf16String::from_utf8(object_store_name));
-    if (!object_store)
-        return Error::from_string_literal("Unable to find IndexedDB object store");
-
-    clear_an_object_store(*object_store);
-    return {};
+    auto database = Utf16String::from_utf8(database_name);
+    auto object_store = Utf16String::from_utf8(object_store_name);
+    auto status = web_rust_indexed_db_clear_object_store_for_inspection(&HTML::relevant_realm(entry->document), database.raw_identity(), object_store.raw_identity());
+    return error_for_status(status);
 }
 
 ErrorOr<void> delete_indexed_database_record_for_inspection(DOM::Document& document, Function<bool(URL::URL const&)> const& document_matches, String const& database_name, String const& object_store_name, JsonValue const& key)
@@ -260,24 +266,15 @@ ErrorOr<void> delete_indexed_database_record_for_inspection(DOM::Document& docum
     if (!entry.has_value())
         return Error::from_string_literal("Unable to find IndexedDB host");
 
-    auto database = Database::for_key_and_name(entry->storage_key, Utf16String::from_utf8(database_name));
-    if (!database.has_value())
-        return Error::from_string_literal("Unable to find IndexedDB database");
-
-    auto object_store = database->object_store_with_name(Utf16String::from_utf8(object_store_name));
-    if (!object_store)
-        return Error::from_string_literal("Unable to find IndexedDB object store");
-
-    for (auto const& record : object_store->records()) {
-        if (serialize_key_for_inspection(*record.key).serialized() != key.serialized())
-            continue;
-
-        auto range = IDBKeyRange::create(record.key, record.key, IDBKeyRange::LowerOpen::No, IDBKeyRange::UpperOpen::No);
-        delete_records_from_an_object_store(*object_store, range);
-        return {};
-    }
-
-    return Error::from_string_literal("Unable to find IndexedDB record");
+    auto database = Utf16String::from_utf8(database_name);
+    auto object_store = Utf16String::from_utf8(object_store_name);
+    auto serialized_key = key.serialized();
+    auto status = web_rust_indexed_db_delete_record_for_inspection(&HTML::relevant_realm(entry->document), database.raw_identity(), object_store.raw_identity(), &serialized_key, [](void* ctx, JsonValue* record_key) {
+        auto serialized_record_key = move(*record_key);
+        delete record_key;
+        return serialized_record_key.serialized() == *static_cast<String*>(ctx);
+    });
+    return error_for_status(status);
 }
 
 }

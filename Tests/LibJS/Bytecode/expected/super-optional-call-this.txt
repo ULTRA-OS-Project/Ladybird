@@ -1,84 +1,85 @@
-$1f56e90a super-optional-call-this.js:1:1
-  Registers: 8
+$d25d1936 super-optional-call-this.js:1:1
+  Registers: 11
   Blocks:    1
   Constants:
-    [0] = String("method")
-    [1] = Undefined
+    [0] = Undefined
+    [1] = String("method")
 
 block0:
-  [   0] GetLexicalEnvironment dst:reg4
-  [   8] CreateLexicalEnvironment dst:reg5, parent:reg4, capacity:0, is_catch_environment:false
-  [  20] CreateVariable `Base`, is_immutable:true, is_global:false, is_strict:true
-  [  30] SetLexicalEnvironment environment:reg4
-  [  38] NewClass dst:reg6, class_environment:reg5, class_blueprint_index:0, element_keys:[element_keys:String("method")]
-  [  60] DynamicInitializeLexicalBinding `Base`, src:reg6
-  [  70] CreateLexicalEnvironment dst:reg6, parent:reg4, capacity:0, is_catch_environment:false
-  [  88] CreateVariable `Foo`, is_immutable:true, is_global:false, is_strict:true
-  [  98] GetGlobal dst:reg5, `Base`
-  [  a8] SetLexicalEnvironment environment:reg4
-  [  b0] NewClass dst:reg7, super_class:reg5, class_environment:reg6, class_blueprint_index:1, element_keys:[element_keys:String("method")]
-  [  d8] DynamicInitializeLexicalBinding `Foo`, src:reg7
-  [  e8] GetGlobal dst:reg5, `Foo`
-  [  f8] CallConstruct dst:reg6, callee:reg5, Foo
-  [ 110] GetById dst:reg5, base:reg6, `method`
-  [ 128] Call dst:reg7, callee:reg5, this_value:reg6, <object>.method
-  [ 148] End value:reg7
+  [   0] Enter
+  [   1] GetLexicalEnvironment dst:reg4
+  [   3] Mov dst:reg5, src:Undefined
+  [   6] CreateLexicalEnvironment dst:reg7, parent:reg4, capacity:1, is_catch_environment:false
+  [  12] CreateVariable `Base`, is_immutable:true, is_global:false, is_strict:true
+  [  19] SetLexicalEnvironment environment:reg4
+  [  1b] NewClass dst:reg6, class_environment:reg7, class_blueprint_index:0, element_keys_are_in_array:false, element_keys:[element_keys:String("method")]
+  [  2a] DynamicInitializeLexicalBinding `Base`, src:reg6
+  [  30] CreateLexicalEnvironment dst:reg7, parent:reg4, capacity:1, is_catch_environment:false
+  [  3c] CreateVariable `Foo`, is_immutable:true, is_global:false, is_strict:true
+  [  43] GetGlobal value_feedback:0, dst:reg9, `Base`
+  [  4b] GetClassProtoParent dst:reg10, super_class:reg9
+  [  4e] SetLexicalEnvironment environment:reg4
+  [  50] NewClass dst:reg6, super_class:reg9, proto_parent:reg10, class_environment:reg7, class_blueprint_index:1, element_keys_are_in_array:false, element_keys:[element_keys:String("method")]
+  [  5f] DynamicInitializeLexicalBinding `Foo`, src:reg6
+  [  65] GetGlobal value_feedback:1, dst:reg6, `Foo`
+  [  6d] CallConstruct call_feedback:0, dst:reg6, callee:reg6
+  [  73] GetById dst:reg7, base:reg6, `method`
+  [  7a] Call call_feedback:1, dst:reg5, callee:reg7, this_value:reg6
+  [  81] End value:reg5
 
 
-Foo$fbafd3fe super-optional-call-this.js:4:1
-  Registers: 8
+Foo$c8d28d0a super-optional-call-this.js:4:1
+  Registers: 7
   Blocks:    1
 
 block0:
-  [   0] CreateVariable `args`, is_immutable:false, is_global:false, is_strict:false
-  [  10] CreateRestParams dst:arg0, rest_index:0
-  [  20] InitializeLexicalBinding `args`, src:arg0
-  [  38] GetSuperConstructor dst:reg5
-  [  40] GetBinding dst:reg6, `args`
-  [  58] SuperCallWithArgumentArray dst:reg7, super_constructor:reg5, arguments:reg6, is_synthetic:true
-  [  70] Return value:reg7
+  [   0] Enter
+  [   1] GetSuperConstructor dst:reg5
+  [   3] SuperCallWithForwardedArguments call_feedback:0, dst:reg6, super_constructor:reg5
+  [   8] BindThisFromSuperCall result:reg6
+  [   a] Return value:reg6
 
 
-Base$a461b108
+Base$138475b3
   Registers: 5
   Blocks:    1
   Constants:
     [0] = Undefined
 
 block0:
-  [   0] End value:Undefined
+  [   0] Enter
+  [   1] End value:Undefined
 
 
-method$a9e5e24d super-optional-call-this.js:6:9
-  Registers: 9
-  Blocks:    3
+method$1facecab super-optional-call-this.js:6:9
+  Registers: 7
+  Blocks:    4
   Constants:
     [0] = Undefined
 
 block0:
-  [   0] MovSrcUndefined dst:reg5
-  [   8] ResolveThisBinding
-  [  10] ResolveSuperBase dst:reg7
-  [  18] GetByIdWithThis dst:reg8, base:reg7, `method`, this_value:this
-  [  30] Mov2 c0_dst:reg5, c0_src:this, c1_dst:reg6, c1_src:reg8
-  [  48] JumpNullish condition:reg6, true_target:block1, false_target:block2
+  [   0] Enter
+  [   1] ResolveSuperBase dst:reg5
+  [   3] GetByIdWithThis dst:reg6, base:reg5, `method`, this_value:this
+  [   b] JumpNullish condition:reg6, true_target:block2, false_target:block1
 
 block1:
-  [  58] MovSrcUndefined dst:reg6
-  [  60] Return value:reg6
+  [  15] Call call_feedback:0, dst:reg5, callee:reg6, this_value:this
+  [  1c] Jump target:block3
 
 block2:
-  [  68] NewArray dst:reg7
-  [  78] CallWithArgumentArray dst:reg6, callee:reg6, this_value:reg5, arguments:reg7
-  [  90] MovSrcUndefined dst:reg5
-  [  98] Return value:reg6
+  [  21] Mov dst:reg5, src:Undefined
+
+block3:
+  [  24] Return value:reg5
 
 
-method$6c22ae6a
+method$9a9476d1
   Registers: 5
   Blocks:    1
   Constants:
     [0] = Undefined
 
 block0:
-  [   0] End value:Undefined
+  [   0] Enter
+  [   1] End value:Undefined

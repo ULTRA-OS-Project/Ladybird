@@ -61,6 +61,7 @@ constexpr u32 TRACK_AUDIO_ID = 0xE1;
 
 // Video
 constexpr u32 PIXEL_WIDTH_ID = 0xB0;
+constexpr u32 ALPHA_MODE_ID = 0x53C0;
 constexpr u32 PIXEL_HEIGHT_ID = 0xBA;
 constexpr u32 COLOR_ENTRY_ID = 0x55B0;
 constexpr u32 PRIMARIES_ID = 0x55BB;
@@ -68,10 +69,24 @@ constexpr u32 TRANSFER_CHARACTERISTICS_ID = 0x55BA;
 constexpr u32 MATRIX_COEFFICIENTS_ID = 0x55B1;
 constexpr u32 RANGE_ID = 0x55B9;
 constexpr u32 BITS_PER_CHANNEL_ID = 0x55B2;
+constexpr u32 MAX_CLL_ID = 0x55BC;
+constexpr u32 MAX_FALL_ID = 0x55BD;
+constexpr u32 MASTERING_METADATA_ID = 0x55D0;
+constexpr u32 PRIMARY_R_CHROMATICITY_X_ID = 0x55D1;
+constexpr u32 PRIMARY_R_CHROMATICITY_Y_ID = 0x55D2;
+constexpr u32 PRIMARY_G_CHROMATICITY_X_ID = 0x55D3;
+constexpr u32 PRIMARY_G_CHROMATICITY_Y_ID = 0x55D4;
+constexpr u32 PRIMARY_B_CHROMATICITY_X_ID = 0x55D5;
+constexpr u32 PRIMARY_B_CHROMATICITY_Y_ID = 0x55D6;
+constexpr u32 WHITE_POINT_CHROMATICITY_X_ID = 0x55D7;
+constexpr u32 WHITE_POINT_CHROMATICITY_Y_ID = 0x55D8;
+constexpr u32 LUMINANCE_MAX_ID = 0x55D9;
+constexpr u32 LUMINANCE_MIN_ID = 0x55DA;
 
 // Audio
 constexpr u32 CHANNELS_ID = 0x9F;
 constexpr u32 SAMPLING_FREQUENCY_ID = 0xB5;
+constexpr u32 OUTPUT_SAMPLING_FREQUENCY_ID = 0x78B5;
 constexpr u32 BIT_DEPTH_ID = 0x6264;
 
 // Clusters
@@ -81,6 +96,11 @@ constexpr u32 TIMESTAMP_ID = 0xE7;
 constexpr u32 BLOCK_GROUP_ID = 0xA0;
 constexpr u32 BLOCK_ID = 0xA1;
 constexpr u32 BLOCK_DURATION_ID = 0x9B;
+constexpr u32 REFERENCE_BLOCK_ID = 0xFB;
+constexpr u32 BLOCK_ADDITIONS_ID = 0x75A1;
+constexpr u32 BLOCK_MORE_ID = 0xA6;
+constexpr u32 BLOCK_ADD_ID_ID = 0xEE;
+constexpr u32 BLOCK_ADDITIONAL_ID = 0xA5;
 
 // Cues
 constexpr u32 CUES_ID = 0x1C53BB6B;

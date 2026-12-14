@@ -9,6 +9,7 @@
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/Optional.h>
+#include <AK/ThreadSafeWeakable.h>
 #include <LibIPC/ConnectionToServer.h>
 #include <LibMedia/Export.h>
 #include <LibMedia/Producers/RemoteVideoProducer.h>
@@ -16,7 +17,6 @@
 #include <LibMedia/VideoPresentation/VideoPresentationClientEndpoint.h>
 #include <LibMedia/VideoPresentation/VideoPresentationServerEndpoint.h>
 #include <LibMedia/VideoSinkHandle.h>
-#include <LibSync/Weakable.h>
 
 namespace Media {
 
@@ -27,28 +27,30 @@ namespace Media {
 class MEDIA_API VideoPresentationClientConnection final
     : public IPC::ConnectionToServer<VideoPresentationClientEndpoint, VideoPresentationServerEndpoint>
     , public VideoPresentationClientEndpoint
-    , public Sync::Weakable<VideoPresentationClientConnection> {
+    , public ThreadSafeWeakable<VideoPresentationClientConnection> {
     C_OBJECT_ABSTRACT(VideoPresentationClientConnection);
 
 public:
+    static constexpr size_t MAX_EDGE_COUNT = 64;
+
     explicit VideoPresentationClientConnection(NonnullOwnPtr<IPC::Transport>);
     virtual ~VideoPresentationClientConnection() override;
 
     // Asks the producer-server to create an edge for the given sink, then invokes on_ready with the built
     // DisplayingVideoSink once it arrives. The edge id correlating the request and reply is allocated and kept here.
-    void create_edge(VideoSinkHandle, Function<void(NonnullRefPtr<DisplayingVideoSink>)> on_ready);
+    ErrorOr<void> create_edge(VideoSinkHandle, Function<void(NonnullRefPtr<DisplayingVideoSink>)> on_ready);
     void release_edge(VideoSinkHandle);
-    void set_sink_ticking(VideoSinkHandle, bool ticking);
 
 private:
     virtual void die() override;
 
-    virtual void video_edge_ready(u64 edge_id, Media::VideoEdgeQueue edge, Media::PresentedFramePage presented_frame_page, Media::MediaTimeReader time_reader) override;
+    virtual void video_edge_ready(u64 edge_id, Media::MediaTimeReader time_reader) override;
     virtual void update_edge_time_reader(u64 edge_id, Media::MediaTimeReader time_reader) override;
-    virtual void announce_video_frame_slot(u64 edge_id, Media::VideoFramePoolID pool_id, u32 slot_index, Core::AnonymousBuffer slot_buffer) override;
-    virtual void retire_video_frame_pool(u64 edge_id, Media::VideoFramePoolID pool_id) override;
-    virtual void notify_data_available(u64 edge_id) override;
-    virtual void seek_sink(u64 edge_id, u32 requested_seek_id) override;
+    virtual void lend_frame(u64 edge_id, u64 lend_id, u32 seek_id, Media::VideoFrameMetadata metadata, Media::VideoFramePixels pixels, Optional<Media::VideoFramePixels> attached_alpha_pixels) override;
+    virtual void edge_status_changed(u64 edge_id, Media::PipelineStatus status, u32 seek_id, Media::PipelineCheckpoint checkpoint) override;
+    virtual void notify_clock_resumed(u64 edge_id) override;
+    virtual void seek_sink(u64 edge_id, u32 requested_seek_id, InvalidateHeldData) override;
+    virtual void set_sink_ticking(u64 edge_id, bool ticking) override;
 
     struct EdgeState {
         VideoSinkHandle handle;
@@ -56,8 +58,10 @@ private:
         RefPtr<RemoteVideoProducer> consumer;
         RefPtr<DisplayingVideoSink> sink;
         Optional<MediaTimeReader> time_reader;
-        NonnullRefPtr<VideoFrameSlotDirectory> slot_directory { VideoFrameSlotDirectory::create() };
+        u64 sender_id { 0 };
         u32 expected_requested_seek_id { 0 };
+        // Ticking that arrived before the sink did.
+        Optional<bool> ticking;
     };
 
     HashMap<u64, EdgeState> m_edge_states;

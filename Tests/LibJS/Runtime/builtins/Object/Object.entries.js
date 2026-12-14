@@ -37,6 +37,24 @@ describe("basic functionality", () => {
         ]);
     });
 
+    test("result arrays ignore inherited indexed setters", () => {
+        Object.defineProperty(Array.prototype, "0", {
+            configurable: true,
+            set() {
+                throw new Error("Inherited setter must not be called");
+            },
+        });
+
+        let entries;
+        try {
+            entries = Object.entries({ foo: 1 });
+        } finally {
+            delete Array.prototype[0];
+        }
+
+        expect(entries).toEqual([["foo", 1]]);
+    });
+
     test("ignores non-enumerable properties", () => {
         let obj = { foo: 1 };
         Object.defineProperty(obj, "getFoo", {
@@ -58,6 +76,32 @@ describe("basic functionality", () => {
         };
 
         expect(Object.entries(obj)).toEqual([["a", 1]]);
+    });
+
+    test("indexed property changed by a getter", () => {
+        const deleted = {};
+        Object.defineProperty(deleted, 0, {
+            get() {
+                delete deleted[1];
+                return "a";
+            },
+            enumerable: true,
+            configurable: true,
+        });
+        deleted[1] = "b";
+        expect(Object.entries(deleted)).toEqual([["0", "a"]]);
+
+        const hidden = {};
+        Object.defineProperty(hidden, 0, {
+            get() {
+                Object.defineProperty(hidden, 1, { enumerable: false });
+                return "a";
+            },
+            enumerable: true,
+            configurable: true,
+        });
+        hidden[1] = "b";
+        expect(Object.entries(hidden)).toEqual([["0", "a"]]);
     });
 });
 

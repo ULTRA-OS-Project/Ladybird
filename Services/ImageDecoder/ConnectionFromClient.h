@@ -9,6 +9,9 @@
 #include <AK/Atomic.h>
 #include <AK/AtomicRefCounted.h>
 #include <AK/HashMap.h>
+#include <AK/HashTable.h>
+#include <AK/Mutex.h>
+#include <AK/RefCounted.h>
 #include <ImageDecoder/Forward.h>
 #include <ImageDecoder/ImageDecoderClientEndpoint.h>
 #include <ImageDecoder/ImageDecoderServerEndpoint.h>
@@ -17,7 +20,6 @@
 #include <LibGfx/ColorSpace.h>
 #include <LibGfx/ImageFormats/ImageDecoder.h>
 #include <LibIPC/ConnectionFromClient.h>
-#include <LibSync/Mutex.h>
 
 namespace ImageDecoder {
 
@@ -30,6 +32,13 @@ public:
 
     virtual void die() override;
 
+    // The decoder exits once the Browser has let go of it and the last of the clients the Browser connected is gone.
+    enum class IsHeldOpenByBrowser : u8 {
+        No,
+        Yes,
+    };
+    static void set_is_held_open_by_browser(IsHeldOpenByBrowser);
+
     struct DecodeResult {
         bool is_animated = false;
         u32 loop_count = 0;
@@ -38,6 +47,10 @@ public:
         Gfx::BitmapSequence bitmaps;
         Vector<u32> durations;
         Gfx::ColorSpace color_profile;
+        Optional<Gfx::GainMap> gain_map;
+        // The size of the image, which its frames have unless it can be decoded at reduced sizes.
+        Gfx::IntSize natural_size;
+        bool can_decode_at_reduced_sizes = false;
 
         // Non-null for streaming animated sessions:
         RefPtr<Gfx::ImageDecoder> decoder;
@@ -48,7 +61,14 @@ public:
         Core::AnonymousBuffer encoded_data;
         RefPtr<Gfx::ImageDecoder> decoder;
         u32 frame_count { 0 };
-        Sync::Mutex decoder_mutex;
+        Mutex decoder_mutex;
+    };
+
+    // A client and the further clients it connects, which share its animation sessions. Nothing here reaches the
+    // clients of other groups, and the sessions go once the last client of the group is gone.
+    struct ClientGroup : public RefCounted<ClientGroup> {
+        HashTable<ConnectionFromClient*> clients;
+        HashMap<i64, NonnullRefPtr<AnimationSession>> animation_sessions;
     };
 
 private:
@@ -62,23 +82,26 @@ private:
 
     using FrameDecodeResult = Vector<Gfx::ImageFrameDescriptor>;
 
-    explicit ConnectionFromClient(NonnullOwnPtr<IPC::Transport>);
+    explicit ConnectionFromClient(NonnullOwnPtr<IPC::Transport>, RefPtr<ClientGroup> = nullptr);
 
-    virtual void decode_image(Core::AnonymousBuffer, Optional<Gfx::IntSize> ideal_size, Optional<ByteString> mime_type, i64 request_id) override;
-    virtual void cancel_decoding(i64 request_id) override;
+    virtual void decode_image(IPC::BufferCopiedOnReceipt, Optional<Gfx::IntSize> ideal_size, Optional<ByteString> mime_type, i64 request_id) override;
+    virtual Messages::ImageDecoderServer::DecodeFirstFrameSynchronouslyResponse decode_first_frame_synchronously(IPC::BufferCopiedOnReceipt, Optional<Gfx::IntSize> ideal_size, Optional<ByteString> mime_type) override;
     virtual void request_animation_frames(i64 session_id, u32 start_frame_index, u32 count) override;
     virtual void stop_animation_decode(i64 session_id) override;
-    virtual Messages::ImageDecoderServer::ConnectNewClientsResponse connect_new_clients(size_t count) override;
-    virtual Messages::ImageDecoderServer::InitTransportResponse init_transport(int peer_pid) override;
-
-    ErrorOr<IPC::TransportHandle> connect_new_client();
+    virtual void connect_frame_client(IPC::TransportHandle) override;
 
     NonnullRefPtr<PendingJob> start_decode_image_job(i64 request_id, Core::AnonymousBuffer, Optional<Gfx::IntSize> ideal_size, Optional<ByteString> mime_type);
     NonnullRefPtr<PendingJob> start_frame_decode_job(i64 session_id, NonnullRefPtr<AnimationSession>, u32 start_frame_index, u32 end_index);
 
-    i64 m_next_session_id { 1 };
+    // A frame client only plays the animations of the client that connected it, so it does not keep the decoder running.
+    enum class IsFrameClient : u8 {
+        No,
+        Yes,
+    };
+    IsFrameClient m_is_frame_client { IsFrameClient::No };
+
+    NonnullRefPtr<ClientGroup> m_group;
     HashMap<i64, NonnullRefPtr<PendingJob>> m_pending_jobs;
-    HashMap<i64, NonnullRefPtr<AnimationSession>> m_animation_sessions;
     HashMap<i64, NonnullRefPtr<PendingJob>> m_pending_frame_jobs;
 };
 

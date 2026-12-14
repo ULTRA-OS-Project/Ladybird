@@ -11,13 +11,13 @@ namespace {
 
 constexpr i64 now_seconds = 2'000'000;
 
-WebView::HistoryEntry entry(StringView url, Optional<StringView> title, u64 visit_count, i64 age_in_days = 0, u64 direct_visit_count = 2)
+WebView::HistoryEntry entry(StringView url, Optional<StringView> title, i64 visit_count, i64 age_in_days = 0, i64 direct_visit_count = 2)
 {
     auto last_visited_time = UnixDateTime::from_seconds_since_epoch(now_seconds - age_in_days * 86'400);
     return {
         .url = MUST(String::from_utf8(url)),
         .title = title.map([](auto value) { return MUST(String::from_utf8(value)); }),
-        .favicon_base64_png = {},
+        .favicon_png = {},
         .visit_count = visit_count,
         .direct_visit_count = direct_visit_count,
         .last_visited_time = last_visited_time,
@@ -40,11 +40,11 @@ WebView::AutocompleteBookmark bookmark(StringView url, Optional<StringView> titl
         .url = MUST(String::from_utf8(url)),
         .title = title.map([](auto value) { return MUST(String::from_utf8(value)); }),
         .folder = folder.map([](auto value) { return MUST(String::from_utf8(value)); }),
-        .favicon_base64_png = {},
+        .favicon_png = {},
     };
 }
 
-WebView::StoredOmniboxEngagement engagement(StringView input, WebView::OmniboxDestinationKind kind, StringView destination, u64 explicit_use_count, u64 default_use_count = 0)
+WebView::StoredOmniboxEngagement engagement(StringView input, WebView::OmniboxDestinationKind kind, StringView destination, i64 explicit_use_count, i64 default_use_count = 0)
 {
     return {
         .normalized_input = MUST(String::from_utf8(input)),
@@ -164,15 +164,63 @@ TEST_CASE(distinct_deep_pages_can_establish_origin_intent)
 TEST_CASE(aggregated_origin_uses_a_page_favicon)
 {
     auto deep_page = entry("https://example.com/page"sv, "Page"sv, 1);
-    deep_page.favicon_base64_png = "favicon"_string;
+    deep_page.favicon_png = MUST(ByteBuffer::copy("favicon"sv.bytes()));
     auto suggestions = rank("exa"sv, { move(deep_page) });
 
     auto origin = suggestions.find_if([](auto const& suggestion) {
         return suggestion.text == "https://example.com/"sv;
     });
     VERIFY(origin != suggestions.end());
-    VERIFY(origin->favicon_base64_png.has_value());
-    EXPECT_EQ(*origin->favicon_base64_png, "favicon"sv);
+    VERIFY(origin->favicon_png.has_value());
+    EXPECT(origin->favicon_png->bytes() == "favicon"sv.bytes());
+}
+
+TEST_CASE(aggregated_origin_keeps_a_page_favicon_when_the_origin_has_none)
+{
+    auto origin_entry = entry("https://example.com/"sv, "Origin"sv, 1);
+    auto deep_page = entry("https://example.com/page"sv, "Page"sv, 1);
+    deep_page.favicon_png = MUST(ByteBuffer::copy("page favicon"sv.bytes()));
+
+    auto suggestions = rank("exa"sv, { move(origin_entry), move(deep_page) });
+    auto origin = suggestions.find_if([](auto const& suggestion) {
+        return suggestion.text == "https://example.com/"sv;
+    });
+    VERIFY(origin != suggestions.end());
+    VERIFY(origin->favicon_png.has_value());
+    EXPECT(origin->favicon_png->bytes() == "page favicon"sv.bytes());
+}
+
+TEST_CASE(aggregated_origin_keeps_a_newer_page_favicon)
+{
+    auto origin_entry = entry("https://example.com/"sv, "Origin"sv, 1, 1);
+    origin_entry.favicon_png = MUST(ByteBuffer::copy("origin favicon"sv.bytes()));
+    auto deep_page = entry("https://example.com/page"sv, "Page"sv, 1);
+    deep_page.favicon_png = MUST(ByteBuffer::copy("page favicon"sv.bytes()));
+
+    auto suggestions = rank("exa"sv, { move(origin_entry), move(deep_page) });
+    auto origin = suggestions.find_if([](auto const& suggestion) {
+        return suggestion.text == "https://example.com/"sv;
+    });
+    VERIFY(origin != suggestions.end());
+    VERIFY(origin->favicon_png.has_value());
+    EXPECT(origin->favicon_png->bytes() == "page favicon"sv.bytes());
+}
+
+TEST_CASE(aggregated_origin_uses_the_newest_available_favicon)
+{
+    auto oldest_page = entry("https://example.com/oldest"sv, "Oldest"sv, 1, 2);
+    oldest_page.favicon_png = MUST(ByteBuffer::copy("oldest favicon"sv.bytes()));
+    auto newest_page = entry("https://example.com/newest"sv, "Newest"sv, 1);
+    auto middle_page = entry("https://example.com/middle"sv, "Middle"sv, 1, 1);
+    middle_page.favicon_png = MUST(ByteBuffer::copy("middle favicon"sv.bytes()));
+
+    auto suggestions = rank("exa"sv, { move(oldest_page), move(newest_page), move(middle_page) });
+    auto origin = suggestions.find_if([](auto const& suggestion) {
+        return suggestion.text == "https://example.com/"sv;
+    });
+    VERIFY(origin != suggestions.end());
+    VERIFY(origin->favicon_png.has_value());
+    EXPECT(origin->favicon_png->bytes() == "middle favicon"sv.bytes());
 }
 
 TEST_CASE(short_queries_return_origins_instead_of_deep_pages)
@@ -384,6 +432,26 @@ TEST_CASE(exact_search_like_adaptive_url_requires_one_explicit_use)
     EXPECT_EQ(suggestions.size(), 1u);
     EXPECT(suggestions[0].can_be_automatically_selected);
     EXPECT(!suggestions[0].can_be_inline_completed);
+}
+
+TEST_CASE(deep_adaptive_page_is_the_default_only_when_it_completes)
+{
+    auto rank = [](i64 explicit_use_count, i64 default_use_count) {
+        return WebView::rank_engagement_suggestions("ama"sv, {
+                                                                 engagement("ama"sv, WebView::OmniboxDestinationKind::URL, "https://www.amazon.example/book/dp/123/"sv, explicit_use_count, default_use_count),
+                                                             },
+            8, UnixDateTime::from_seconds_since_epoch(now_seconds));
+    };
+
+    auto picked_once = rank(1, 2);
+    EXPECT_EQ(picked_once.size(), 1u);
+    EXPECT(!picked_once[0].can_be_automatically_selected);
+    EXPECT(!picked_once[0].can_be_inline_completed);
+
+    auto picked_twice = rank(2, 0);
+    EXPECT_EQ(picked_twice.size(), 1u);
+    EXPECT(picked_twice[0].can_be_automatically_selected);
+    EXPECT(picked_twice[0].can_be_inline_completed);
 }
 
 TEST_CASE(previous_searches_never_become_automatic_completions)

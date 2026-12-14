@@ -1,0 +1,5 @@
+geolocation: prompt
+microphone: prompt
+camera: prompt
+notifications: prompt
+frame without the features: geolocation denied, microphone denied

@@ -17,21 +17,17 @@ struct QuotaExceededErrorOptions;
 
 namespace Web::WebIDL {
 
-using QuotaExceededErrorOptions = Bindings::QuotaExceededErrorOptions;
-
 // https://webidl.spec.whatwg.org/#quotaexceedederror
+// NB: The Rust bindings run its constructor, see Bindings/Rust/src/webidl/quota_exceeded_error.rs.
 class WEB_API QuotaExceededError final : public DOMException {
     WEB_WRAPPABLE(QuotaExceededError, DOMException);
     GC_DECLARE_ALLOCATOR(QuotaExceededError);
 
 public:
     static GC::Ref<QuotaExceededError> create(Utf16String const& message);
-    static GC::Ref<QuotaExceededError> create();
 
-    static ExceptionOr<GC::Ref<QuotaExceededError>> create(JS::VM&, Utf16String const& message, QuotaExceededErrorOptions const&);
-
-    virtual WebIDL::ExceptionOr<void> serialization_steps(HTML::StructuredSerializeWriter&, bool for_storage, HTML::SerializationMemory&) override;
-    virtual WebIDL::ExceptionOr<void> deserialization_steps(JS::Realm&, HTML::StructuredSerializeReader&, HTML::DeserializationMemory&) override;
+    // A QuotaExceededError with the fields that its deserialization steps read.
+    static GC::Ref<QuotaExceededError> create(Utf16FlyString name, Utf16String const& message, Optional<double> quota, Optional<double> requested);
 
     // https://webidl.spec.whatwg.org/#dom-quotaexceedederror-quota
     Optional<double> const& quota() const { return m_quota; }
@@ -41,7 +37,7 @@ public:
 
 protected:
     explicit QuotaExceededError(Utf16String const& message);
-    QuotaExceededError();
+    QuotaExceededError(Utf16FlyString name, Utf16String const& message, Optional<double> quota, Optional<double> requested);
 
 private:
     // https://webidl.spec.whatwg.org/#quotaexceedederror-quota

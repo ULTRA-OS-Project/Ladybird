@@ -4,18 +4,18 @@ interface HTMLMarqueeElement : HTMLElement {
 
     [HTMLConstructor] constructor();
 
-    [CEReactions, Reflect] attribute Utf16DOMString behavior;
-    [CEReactions, Reflect=bgcolor] attribute Utf16DOMString bgColor;
-    [CEReactions, Reflect] attribute Utf16DOMString direction;
-    [CEReactions, Reflect] attribute Utf16DOMString height;
+    [CEReactions, Reflect] attribute DOMString behavior;
+    [CEReactions, Reflect=bgcolor] attribute DOMString bgColor;
+    [CEReactions, Reflect] attribute DOMString direction;
+    [CEReactions, Reflect] attribute DOMString height;
     [CEReactions, Reflect] attribute unsigned long hspace;
-    [FIXME, CEReactions] attribute long loop;
-    [CEReactions] attribute unsigned long scrollAmount;
-    [CEReactions] attribute unsigned long scrollDelay;
+    [CEReactions, ImplementedIn=Rust] attribute long loop;
+    [CEReactions, Reflect, ReflectDefault=6] attribute unsigned long scrollAmount;
+    [CEReactions, Reflect, ReflectDefault=85] attribute unsigned long scrollDelay;
     [CEReactions, Reflect=truespeed] attribute boolean trueSpeed;
     [CEReactions, Reflect] attribute unsigned long vspace;
-    [CEReactions, Reflect] attribute Utf16DOMString width;
+    [CEReactions, Reflect] attribute DOMString width;
 
-    [FIXME] undefined start();
-    [FIXME] undefined stop();
+    [ImplementedIn=Rust] undefined start();
+    [ImplementedIn=Rust] undefined stop();
 };

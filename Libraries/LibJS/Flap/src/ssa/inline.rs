@@ -6,7 +6,7 @@
 
 //! SSA inline expansion.
 
-use super::optimize::{InstructionOrder, rebuild_instruction_arena, rewrite_function_uses};
+use super::optimize::{InstructionOrder, rebuild_instruction_arena, rewrite_function_uses, terminator_edges_mut};
 #[cfg(test)]
 use super::{BinaryOperation, IntegerBinaryOperation};
 use super::{
@@ -222,9 +222,55 @@ fn inline_calls_with_budget(
     if !eliminated.is_empty() {
         rebuild_instruction_arena(function, &eliminated, InstructionOrder::ByBlock);
     }
+    bypass_indirect_jump_trampolines(function);
     function.recompute_machine_state_dependencies();
     function.validate().map_err(|message| inline_error(function, message))?;
     Ok(count)
+}
+
+/// Sends edges that pass a block reference to a trampoline straight to the
+/// referenced block.
+///
+/// A function leaves through a label parameter by jumping to a trampoline: a
+/// block that takes the label as its only parameter and jumps to it
+/// indirectly. Once the function is inlined, the label is a block reference,
+/// for example to a closure that is passed as the `else` label of a checked
+/// call. The control flow graph cannot follow the indirect jump, so without
+/// this the referenced block (and every block only it leads to) is not
+/// reachable in the graph, and values that flow into it from the block making
+/// the reference do not dominate their uses there.
+fn bypass_indirect_jump_trampolines(function: &mut Function) {
+    let is_trampoline = function
+        .blocks
+        .iter()
+        .map(|block| {
+            block.instructions.is_empty()
+                && matches!(
+                    (block.parameters.as_slice(), &block.terminator),
+                    ([parameter], Some(Terminator::IndirectJump { target })) if parameter == target
+                )
+        })
+        .collect::<Vec<_>>();
+    if !is_trampoline.contains(&true) {
+        return;
+    }
+    for block_index in 0..function.blocks.len() {
+        let mut terminator = function.blocks[block_index].terminator.take().unwrap();
+        // NB: A checked operation's failure edge has a fixed shape of its own.
+        if !matches!(terminator, Terminator::CheckedOperation { .. }) {
+            for edge in terminator_edges_mut(&mut terminator) {
+                if !is_trampoline[edge.block.0] {
+                    continue;
+                }
+                if let [label] = edge.arguments.as_slice()
+                    && let Some(target) = block_reference(function, *label)
+                {
+                    *edge = target;
+                }
+            }
+        }
+        function.blocks[block_index].terminator = Some(terminator);
+    }
 }
 
 fn ensure_expansion_budget(
@@ -674,6 +720,7 @@ fn can_bridge_representation(source: &Type, destination: &Type) -> bool {
             | (Type::U8, Type::U16)
             | (Type::U8 | Type::U16, Type::U32)
             | (Type::I8 | Type::I16 | Type::U8 | Type::U16, Type::I32)
+            | (Type::ProfiledPropertyLookupCacheIndex, Type::PropertyLookupCacheIndex)
     )
 }
 
@@ -736,7 +783,7 @@ inline fn identity(value: i32) -> i32 {
 
 handler Identity(value: i32) {
     let result = identity(value);
-    assert_nonzero(result);
+    assert(result != 0);
     dispatch_next;
 }
 "#,
@@ -759,7 +806,7 @@ inline fn double(value: i32) -> i32 {
 
 handler Double(value: i32) {
     let doubled = double(value);
-    assert_nonzero(doubled);
+    assert(doubled != 0);
     dispatch_next;
 }
 "#,
@@ -796,7 +843,7 @@ inline fn increment(value: i32) -> i32 {
 handler IncrementTwice(value: i32) {
     let first = increment(value);
     let second = increment(first);
-    assert_nonzero(second);
+    assert(second != 0);
     dispatch_next;
 }
 "#,
@@ -863,6 +910,89 @@ handler Store(dst: out Operand, value: Value) = store_and_finish(dst, value);
     }
 
     #[test]
+    fn inlines_calls_in_closures_that_no_path_reaches() {
+        let (mut handler, callees) = lower(
+            r#"
+inline fn note() {
+}
+
+handler Unused(dst: out Operand) {
+    let unused = |raw: i32| {
+        note();
+        store(dst, box_i32(raw));
+        dispatch_next;
+    };
+    dispatch_next;
+}
+"#,
+        );
+        assert_eq!(inline_calls(&mut handler, &callees).unwrap(), 1);
+    }
+
+    #[test]
+    fn jumps_directly_to_closures_passed_as_the_failure_label_of_a_checked_call() {
+        let (mut handler, callees) = lower(
+            r#"
+inline fn check(value: i32, else fail: Label) -> i32 {
+    guard value != 0 else fail;
+    value
+}
+
+handler Checked(dst: out Operand, src: in Operand) {
+    let slow = || @cold {
+        exit;
+    };
+    let fallback = |raw: i32| {
+        guard let checked = check(raw) else slow;
+        store(dst, box_i32(checked));
+        dispatch_next;
+    };
+    guard let Value<i32>(value) = load(src) else slow;
+    guard let checked = check(value) else fallback(value);
+    store(dst, box_i32(checked));
+    dispatch_next;
+}
+"#,
+        );
+        assert_eq!(inline_calls(&mut handler, &callees).unwrap(), 2);
+        let cfg = super::super::analysis::ControlFlowGraph::compute(&handler);
+        let fallback = handler
+            .blocks
+            .iter()
+            .position(|block| block.name.as_deref().is_some_and(|name| name.contains("fallback")))
+            .unwrap();
+        assert!(cfg.is_reachable(BlockId(fallback)));
+    }
+
+    #[test]
+    fn inlines_calls_in_closures_reached_through_indirect_jumps() {
+        let (mut handler, callees) = lower(
+            r#"
+inline fn note() {
+}
+
+inline fn choose(condition: u32, yes: Label, no: Label) {
+    guard condition != 0 else no;
+    goto yes;
+}
+
+handler Choose(condition: u32, target: BytecodeOffset) {
+    let yes = || {
+        note();
+        jump(target);
+    };
+    let no = || @cold {
+        exit;
+    };
+    choose(condition, yes, no);
+}
+"#,
+        );
+        // NB: Inlining note() splits the closure, whose rest uses the target the closure captured.
+        assert_eq!(inline_calls(&mut handler, &callees).unwrap(), 2);
+    }
+
+    #[test]
     fn resolves_inlined_indirect_jumps_to_closure_blocks() {
         let (mut handler, callees) = lower(
             r#"
@@ -893,10 +1023,8 @@ handler Choose(condition: u32) {
         let jump_targets = handler
             .blocks
             .iter()
-            .filter_map(|block| match &block.terminator {
-                Some(Terminator::Jump(edge)) => Some(edge.block),
-                _ => None,
-            })
+            .flat_map(|block| block.terminator.as_ref().unwrap().successors())
+            .map(|edge| edge.block)
             .collect::<Vec<_>>();
         assert!(
             jump_targets
@@ -924,7 +1052,7 @@ inline fn select(condition: u32, lhs: i32, rhs: i32) -> i32 {
 
 handler Select(condition: u32, lhs: i32, rhs: i32) {
     let selected = select(condition, lhs, rhs);
-    assert_nonzero(selected);
+    assert(selected != 0);
     dispatch_next;
 }
 "#,
@@ -958,7 +1086,7 @@ inline fn add_or_dispatch(lhs: i32, rhs: i32) -> i32 {
 
 handler Add(lhs: i32, rhs: i32) {
     let sum = add_or_dispatch(lhs, rhs);
-    assert_nonzero(sum);
+    assert(sum != 0);
     dispatch_next;
 }
 "#,
@@ -986,11 +1114,11 @@ inline fn apply(
     value: i32,
     operation: CheckedBinaryOperation<i32>
 ) {
-    let result = value;
+    let mut result = value;
     operation(result, 1) else @cold {
         dispatch_next;
     };
-    assert_nonzero(result);
+    assert(result != 0);
     dispatch_next;
 }
 
@@ -1075,7 +1203,7 @@ inline fn identity(value: u8) -> u8 {
 
 handler Widen(value: u8) {
     let widened: i32 = alias(identity(value));
-    assert_nonzero(widened);
+    assert(widened != 0);
     dispatch_next;
 }
 "#,

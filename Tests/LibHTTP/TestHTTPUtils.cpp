@@ -12,6 +12,7 @@
 #include <LibHTTP/HTTP.h>
 #include <LibHTTP/Header.h>
 #include <LibHTTP/Method.h>
+#include <LibHTTP/Port.h>
 
 TEST_CASE(collect_an_http_quoted_string)
 {
@@ -144,6 +145,18 @@ TEST_CASE(token_validation)
     EXPECT(!HTTP::is_header_name("Content:Type"sv));
 }
 
+TEST_CASE(bad_port)
+{
+    EXPECT(HTTP::is_bad_port(0));
+    EXPECT(HTTP::is_bad_port(1));
+    EXPECT(HTTP::is_bad_port(25));
+    EXPECT(HTTP::is_bad_port(6667));
+    EXPECT(HTTP::is_bad_port(10080));
+    EXPECT(!HTTP::is_bad_port(80));
+    EXPECT(!HTTP::is_bad_port(443));
+    EXPECT(!HTTP::is_bad_port(8080));
+}
+
 TEST_CASE(extract_header_values)
 {
     struct TestHeader {
@@ -240,6 +253,16 @@ TEST_CASE(extract_header_values)
         // Whitespace-only item is ignored.
         result = HTTP::Header { header, "bb-8,  ,no"sv }.extract_header_values();
         EXPECT_EQ(result, (Vector<ByteString> { "bb-8", "no" }));
+    }
+
+    for (auto header : { "Content-Security-Policy"sv, "Content-Security-Policy-Report-Only"sv }) {
+        // One policy per list element, ASCII whitespace trimmed.
+        auto result = HTTP::Header { header, "default-src 'self'; img-src *, script-src 'nonce-abc' ,\fobject-src 'none'"sv }.extract_header_values();
+        EXPECT_EQ(result, (Vector<ByteString> { "default-src 'self'; img-src *", "script-src 'nonce-abc'", "object-src 'none'" }));
+
+        // Empty list elements are ignored, and a list of nothing else is not a failure.
+        result = HTTP::Header { header, ", ,"sv }.extract_header_values();
+        EXPECT_EQ(result, (Vector<ByteString> {}));
     }
 
     // Other headers: returned as a single-element list regardless of content.

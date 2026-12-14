@@ -9,11 +9,10 @@
 #include <LibGC/Cell.h>
 #include <LibGC/Function.h>
 #include <LibGC/Ptr.h>
-#include <LibJS/Forward.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/DocumentReadyState.h>
-#include <LibWeb/HTML/VisibilityState.h>
+#include <LibWebCommon/HTML/VisibilityState.h>
 
 namespace Web::DOM {
 
@@ -22,27 +21,24 @@ class WEB_API DocumentObserver final : public GC::Cell {
     GC_DECLARE_ALLOCATOR(DocumentObserver);
 
 public:
-    static constexpr bool OVERRIDES_FINALIZE = true;
-
     static GC::Ref<DocumentObserver> create(Document&);
 
     [[nodiscard]] GC::Ptr<GC::Function<void()>> document_became_active() const { return m_document_became_active; }
-    void set_document_became_active(Function<void()>);
+    void set_document_became_active(GC::Ptr<GC::Function<void()>>);
 
     [[nodiscard]] GC::Ptr<GC::Function<void()>> document_became_inactive() const { return m_document_became_inactive; }
-    void set_document_became_inactive(Function<void()>);
+    void set_document_became_inactive(GC::Ptr<GC::Function<void()>>);
 
     [[nodiscard]] GC::Ptr<GC::Function<void()>> document_completely_loaded() const { return m_document_completely_loaded; }
-    void set_document_completely_loaded(Function<void()>);
+    void set_document_completely_loaded(GC::Ptr<GC::Function<void()>>);
 
     [[nodiscard]] GC::Ptr<GC::Function<void(HTML::DocumentReadyState)>> document_readiness_observer() const { return m_document_readiness_observer; }
-    void set_document_readiness_observer(Function<void(HTML::DocumentReadyState)>);
+    void set_document_readiness_observer(GC::Ptr<GC::Function<void(HTML::DocumentReadyState)>>);
 
     [[nodiscard]] GC::Ptr<GC::Function<void(HTML::VisibilityState)>> document_visibility_state_observer() const { return m_document_visibility_state_observer; }
-    void set_document_visibility_state_observer(Function<void(HTML::VisibilityState)>);
+    void set_document_visibility_state_observer(GC::Ptr<GC::Function<void(HTML::VisibilityState)>>);
 
     [[nodiscard]] GC::Ptr<GC::Function<void(bool)>> document_page_showing_observer() const { return m_document_page_showing_observer; }
-    void set_document_page_showing_observer(Function<void(bool)>);
 
     GC::Ref<Document> document() { return m_document; }
     void set_document(GC::Ref<Document>);
@@ -55,7 +51,6 @@ private:
     explicit DocumentObserver(Document&);
 
     virtual void visit_edges(GC::Cell::Visitor&) override;
-    virtual void finalize() override;
 
     GC::Ref<Document> m_document;
     GC::Ptr<GC::Function<void()>> m_document_became_active;

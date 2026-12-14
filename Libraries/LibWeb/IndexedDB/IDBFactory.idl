@@ -1,5 +1,10 @@
+// https://w3c.github.io/IndexedDB/#factory-interface
+partial interface mixin WindowOrWorkerGlobalScope {
+    [SameObject, ImplementedIn=Rust, ReturnsJSValue] readonly attribute IDBFactory indexedDB;
+};
+
 // https://w3c.github.io/IndexedDB/#idbfactory
-[Exposed=(Window,Worker)]
+[Exposed=(Window,Worker), ImplementedIn=Rust]
 interface IDBFactory {
     [NewObject] IDBOpenDBRequest open(DOMString name, optional [EnforceRange] unsigned long long version);
     [NewObject] IDBOpenDBRequest deleteDatabase(DOMString name);
@@ -10,6 +15,6 @@ interface IDBFactory {
 };
 
 dictionary IDBDatabaseInfo {
-    Utf16DOMString name;
+    DOMString name;
     unsigned long long version;
 };

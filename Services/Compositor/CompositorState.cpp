@@ -5,57 +5,190 @@
  */
 
 #include <AK/Math.h>
+#include <AK/Random.h>
 #include <AK/StdLibExtras.h>
+#include <AK/TemporaryChange.h>
+#include <Compositor/BackingStoreFactory.h>
+#include <Compositor/Canvas2DCommandPlayer.h>
+#include <Compositor/CanvasHost.h>
 #include <Compositor/CompositorState.h>
+#include <Compositor/ConnectionFromPresentation.h>
+#include <Compositor/ConnectionFromWebContent.h>
+#include <Compositor/OpenGLContext.h>
+#include <Compositor/SkiaUtils.h>
+#include <Compositor/VideoFrameSkia.h>
+#include <LibCompositing/CanvasColorSpace.h>
+#include <LibCompositing/DisplayList/DisplayListCommand.h>
+#include <LibCompositing/DisplayList/RegisteredImageFrames.h>
+#include <LibCompositing/RustFFI.h>
+#include <LibCore/AnonymousBuffer.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/StatsLog.h>
 #include <LibCore/Timer.h>
+#include <LibGfx/Bitmap.h>
+#include <LibGfx/ExportFormat.h>
+#include <LibIPC/Message.h>
+#include <LibIPC/RawAttachment.h>
 #include <LibMedia/Sinks/DisplayingVideoSink.h>
+#include <LibMediaCodecs/VideoFrame.h>
+#include <LibMediaCodecs/VideoSurface.h>
+#include <core/SkCanvas.h>
+#include <core/SkImage.h>
+
+#ifdef USE_DIRECTX
+#    include <LibGfx/Direct3DContext.h>
+#    include <gpu/ganesh/GrDirectContext.h>
+#endif
 
 namespace Compositor {
 
 static constexpr int gpu_completion_check_interval_ms = 1;
 
-NonnullRefPtr<CompositorState> CompositorState::create(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, bool async_scrolling_enabled)
+static_assert(IsTriviallyCopyable<Gfx::IntRect>);
+static_assert(IsTriviallyCopyable<Gfx::IntSize>);
+static_assert(IsTriviallyCopyable<Gfx::FloatPoint>);
+static_assert(IsTriviallyCopyable<Gfx::FloatRect>);
+static_assert(IsTriviallyCopyable<Gfx::Color>);
+static_assert(IsTriviallyCopyable<ReadonlyBytes>);
+
+static i64 now_nanoseconds()
 {
-    return adopt_ref(*new CompositorState(move(skia_backend_context), async_scrolling_enabled));
+    return MonotonicTime::now().nanoseconds();
 }
 
-CompositorState::CompositorState(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, bool async_scrolling_enabled)
+NonnullRefPtr<CompositorState> CompositorState::create(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, bool scrollbars_always_shown)
+{
+    return adopt_ref(*new CompositorState(move(skia_backend_context), scrollbars_always_shown));
+}
+
+CompositorState::CompositorState(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, bool scrollbars_always_shown)
     : m_skia_backend_context(move(skia_backend_context))
-    , m_display_list_player(make<Web::Painting::DisplayListPlayerSkia>(m_skia_backend_context))
-    , m_async_scrolling_enabled(async_scrolling_enabled)
+    , m_core(RustFFI::compositor_core_create(core_host(*this), raster_host(*this), scrollbars_always_shown, gpu_backend(m_skia_backend_context)))
+{
+#ifdef USE_DIRECTX
+    if (m_skia_backend_context) {
+        auto fence = Direct3DCompletionFence::create(m_skia_backend_context->direct3d_context(), [this] {
+            check_gpu_completions();
+        });
+        if (fence.is_error())
+            dbgln("Compositor: Polling for finished GPU work, as there is no fence to tell of it: {}", fence.error());
+        else
+            m_gpu_completion_fence = fence.release_value();
+    }
+#endif
+}
+
+RustFFI::GpuBackend CompositorState::gpu_backend([[maybe_unused]] RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
+{
+    RustFFI::GpuBackend backend {
+        .has_gpu = skia_backend_context != nullptr,
+        .shared_stores_need_the_same_adapter = false,
+        .adapter_luid = 0,
+    };
+#ifdef USE_DIRECTX
+    backend.shared_stores_need_the_same_adapter = true;
+    if (skia_backend_context)
+        backend.adapter_luid = skia_backend_context->direct3d_context().adapter_luid();
+#endif
+    return backend;
+}
+
+IPC::RawMessage::OutcomeInRust CompositorState::handle_message_from_web_content(WebContentClientId client_id, IPC::RawMessage& message)
+{
+    return message.hand_to_rust([&](IPC::FfiRawMessage raw_message) {
+        RustFFI::compositor_core_handle_web_content_message(m_core, client_id.value(), raw_message, now_nanoseconds());
+    });
+}
+
+IPC::RawMessage::OutcomeInRust CompositorState::handle_message_from_presentation(PresentationId presentation_id, IPC::RawMessage& message)
+{
+    return message.hand_to_rust([&](IPC::FfiRawMessage raw_message) {
+        RustFFI::compositor_core_handle_presentation_message(m_core, presentation_id.value(), raw_message, now_nanoseconds());
+    });
+}
+
+IPC::RawMessage::OutcomeInRust CompositorState::handle_message_from_control(IPC::RawMessage& message)
+{
+    return message.hand_to_rust([&](IPC::FfiRawMessage raw_message) {
+        RustFFI::compositor_core_handle_control_message(m_core, raw_message, now_nanoseconds());
+    });
+}
+
+IPC::RawMessage::OutcomeInRust CompositorState::handle_message_from_render_clock(WebContentClientId client_id, IPC::RawMessage& message)
+{
+    return message.hand_to_rust([&](IPC::FfiRawMessage raw_message) {
+        RustFFI::compositor_core_handle_render_clock_message(m_core, client_id.value(), raw_message, now_nanoseconds());
+    });
+}
+
+CompositorState::PresentedContext::PresentedContext(ConnectionFromWebContent& web_content_client, OwnedCanvasSurfaces canvas_surfaces)
+    : web_content_client(web_content_client)
+    , raster_targets(canvas_surfaces)
 {
 }
 
 CompositorState::~CompositorState()
 {
-    if (!m_gpu_completion_timer)
-        return;
-    m_gpu_completion_timer->on_timeout = {};
-    m_gpu_completion_timer->stop();
+#ifdef USE_DIRECTX
+    m_gpu_completion_fence = nullptr;
+#endif
+    if (m_gpu_completion_timer) {
+        m_gpu_completion_timer->on_timeout = {};
+        m_gpu_completion_timer->stop();
+    }
+    RustFFI::compositor_core_destroy(m_core);
 }
 
-void CompositorState::set_client(CompositorStateClient& client)
+WebContentClientId CompositorState::register_web_content_client(ConnectionFromWebContent& client)
 {
-    m_client = &client;
+    WebContentClientId client_id { m_next_web_content_client_id++ };
+    m_web_content_clients.set(client_id, &client);
+    return client_id;
 }
 
-CompositorState::ContextOwnerCheckResult CompositorState::check_context_owner(Web::Compositor::CompositorContextId context_id, CompositorStateWebContentClient& client)
+ConnectionFromWebContent* CompositorState::web_content_client_if_present(WebContentClientId client_id) const
 {
-    auto* context = context_if_present(context_id);
-    if (!context)
-        return ContextOwnerCheckResult::ContextUnavailable;
-    if (!context->is_owned_by(client))
-        return ContextOwnerCheckResult::ConflictingOwner;
-
-    return ContextOwnerCheckResult::OwnedByClient;
+    return m_web_content_clients.get(client_id).value_or(nullptr);
 }
 
-void CompositorState::destroy_contexts_for_web_content_client(CompositorStateWebContentClient& client)
+ConnectionFromPresentation* CompositorState::presentation_if_present(PresentationId presentation_id) const
 {
-    Vector<Web::Compositor::CompositorContextId> context_ids;
-    for (auto& context : m_contexts) {
-        if (context.value->is_owned_by(client))
+    return m_presentations_by_id.get(presentation_id).value_or(nullptr);
+}
+
+PresentationId CompositorState::register_presentation(ConnectionFromPresentation& presentation, RustFFI::FfiPresentationCapabilities const& capabilities)
+{
+    PresentationId presentation_id { m_next_presentation_id++ };
+    m_presentations_by_id.set(presentation_id, &presentation);
+    RustFFI::compositor_core_register_presentation(m_core, presentation_id.value(), &capabilities);
+    return presentation_id;
+}
+
+void CompositorState::unregister_presentation(ConnectionFromPresentation& presentation)
+{
+    RustFFI::compositor_core_unregister_presentation(m_core, presentation.presentation_id().value(), now_nanoseconds());
+    m_presentations_by_id.remove(presentation.presentation_id());
+}
+
+ConnectionFromPresentation* CompositorState::presentation_for_context(Web::CompositorContextId context_id) const
+{
+    u64 presentation_id = 0;
+    if (!RustFFI::compositor_core_bound_presentation(m_core, context_id.value(), &presentation_id))
+        return nullptr;
+    return presentation_if_present(PresentationId { presentation_id });
+}
+
+CompositorState::ContextOwnerCheckResult CompositorState::check_context_owner(Web::CompositorContextId context_id, WebContentClientId client)
+{
+    return RustFFI::compositor_core_check_context_owner(m_core, context_id.value(), client.value());
+}
+
+void CompositorState::destroy_contexts_for_web_content_client(ConnectionFromWebContent& client)
+{
+    RustFFI::compositor_core_forget_web_content_client(m_core, client.web_content_client_id().value());
+    Vector<Web::CompositorContextId> context_ids;
+    for (auto& context : m_presented_contexts) {
+        if (context.value->web_content_client.web_content_client_id() == client.web_content_client_id())
             context_ids.append(context.key);
     }
 
@@ -64,118 +197,114 @@ void CompositorState::destroy_contexts_for_web_content_client(CompositorStateWeb
     }
 
     m_video_sink_states.remove(&client);
-}
+    m_animated_images.remove(&client);
+    m_staged_rasterizations.remove(client.web_content_client_id());
 
-void CompositorState::create_context(Web::Compositor::CompositorContextId context_id, Optional<u64> page_id, CompositorStateWebContentClient& web_content_client)
-{
-    VERIFY(!m_contexts.contains(context_id));
-    if (page_id.has_value())
-        VERIFY(context_id == Web::Compositor::compositor_context_id_for_page(*page_id));
-
-    auto& context = *m_contexts.ensure(context_id, [&] {
-        return make<ContextState>(page_id, web_content_client, m_canvas_surface_registry, m_async_scrolling_enabled);
+    m_placeholder_canvases.remove_all_matching([&](auto canvas_id, auto const& placeholder) {
+        if (placeholder.owner != &client)
+            return false;
+        m_canvas_surface_registry.remove_canvas_surface(canvas_id);
+        return true;
     });
-    resize_backing_stores_if_needed(context_id, context);
-}
 
-void CompositorState::destroy_context(Web::Compositor::CompositorContextId context_id)
-{
-    auto* context = context_if_present(context_id);
-    VERIFY(context);
-
-    cancel_pending_async_presents_for_context(context_id);
-    clear_parent_context(*context);
-    for (auto& context_entry : m_contexts) {
-        if (context_entry.key == context_id)
-            continue;
-        auto& possible_child_context = *context_entry.value;
-        auto parent_context_id = possible_child_context.parent_context_id();
-        if (parent_context_id.has_value() && *parent_context_id == context_id)
-            possible_child_context.set_parent_context({});
+    // A process that goes away paints nothing more, and is told of nothing.
+    m_screenshot_preparations.remove_all_matching([&](auto, auto const& preparation) {
+        return preparation.requester == client.web_content_client_id();
+    });
+    m_pending_screenshots.remove_all_matching([&](auto, auto const& screenshot) {
+        return screenshot.requester == client.web_content_client_id();
+    });
+    Vector<u64> preparations_awaiting_client;
+    for (auto& [preparation_id, preparation] : m_screenshot_preparations) {
+        if (preparation.awaited_painters.remove(client.web_content_client_id()))
+            preparations_awaiting_client.append(preparation_id);
     }
-    m_contexts.remove(context_id);
-    update_video_sink_ticking_states();
+    m_web_content_clients.remove(client.web_content_client_id());
+    for (auto preparation_id : preparations_awaiting_client)
+        finish_screenshot_preparation_if_done(preparation_id);
+    paint_screenshots_whose_sinks_have_caught_up();
 }
 
-void CompositorState::set_parent_context(Web::Compositor::CompositorContextId context_id, Optional<Web::Compositor::CompositorContextId> parent_context_id)
+CompositorState::PlaceholderCanvasAllocation CompositorState::allocate_placeholder_canvas(ConnectionFromWebContent& client)
 {
-    auto* context = context_if_present(context_id);
-    VERIFY(context);
+    auto canvas_id = m_canvas_surface_registry.allocate_canvas_id();
+    auto secret = get_random<u64>();
+    m_placeholder_canvases.set(canvas_id, { .owner = &client, .secret = secret, .presented_surfaces = {}, .surface = nullptr, .size = {}, .origin_clean = true });
+    return { canvas_id, secret };
+}
 
-    if (parent_context_id.has_value()) {
-        VERIFY(!context->presents_to_client());
-        VERIFY(*parent_context_id != context_id);
-        VERIFY(context_if_present(*parent_context_id));
+void CompositorState::release_placeholder_canvas(ConnectionFromWebContent& client, Compositing::CanvasId canvas_id)
+{
+    auto it = m_placeholder_canvases.find(canvas_id);
+    if (it == m_placeholder_canvases.end() || it->value.owner != &client)
+        return;
+    m_placeholder_canvases.remove(it);
+    m_canvas_surface_registry.remove_canvas_surface(canvas_id);
+}
+
+void CompositorState::commit_placeholder_canvas(Compositing::CanvasId canvas_id, u64 secret, RefPtr<Gfx::PaintingSurface> source_surface, Gfx::IntSize size, bool origin_clean)
+{
+    auto it = m_placeholder_canvases.find(canvas_id);
+    if (it == m_placeholder_canvases.end() || it->value.secret != secret)
+        return;
+
+    auto& placeholder = it->value;
+    if (source_surface) {
+        auto presented_surface_or_error = placeholder.presented_surfaces.surface_for_next_content(source_surface->size(), m_skia_backend_context);
+        if (presented_surface_or_error.is_error()) {
+            dbgln("Unable to commit a placeholder canvas: {}", presented_surface_or_error.error());
+            return;
+        }
+        auto presented_surface = presented_surface_or_error.release_value();
+        presented_surface->painting_surface().copy_from_surface(*source_surface);
+        placeholder.surface = presented_surface->painting_surface();
+        m_canvas_surface_registry.set_canvas_surface(placeholder.owner->canvas_surface_owner_id(), canvas_id, *presented_surface);
+    } else {
+        placeholder.surface = nullptr;
+        m_canvas_surface_registry.remove_canvas_surface(canvas_id);
     }
+    RustFFI::compositor_core_canvas_content_changed(m_core, placeholder.owner->web_content_client_id().value(), canvas_id.value(), now_nanoseconds());
 
-    auto current_parent_context_id = context->parent_context_id();
-    if (current_parent_context_id.has_value() == parent_context_id.has_value()
-        && (!current_parent_context_id.has_value() || *current_parent_context_id == *parent_context_id))
+    if (placeholder.size == size && placeholder.origin_clean == origin_clean)
         return;
-
-    clear_parent_context(*context);
-    context->set_parent_context(parent_context_id);
-
-    if (!parent_context_id.has_value())
-        return;
-
-    if (!context->latest_rendered_surface() && !context->needs_rasterization())
-        return;
-
-    auto* parent_context = context_if_present(*parent_context_id);
-    VERIFY(parent_context);
-    present_current_frame(*parent_context_id, *parent_context);
+    placeholder.size = size;
+    placeholder.origin_clean = origin_clean;
+    placeholder.owner->async_placeholder_canvas_committed(canvas_id, size, origin_clean);
 }
 
-void CompositorState::stop_presenting_to_client(Web::Compositor::CompositorContextId context_id)
+CompositorState::PlaceholderCanvasPixels CompositorState::read_placeholder_canvas_pixels(ConnectionFromWebContent& client, Compositing::CanvasId canvas_id, Gfx::IntRect rect)
 {
-    auto* context = context_if_present(context_id);
-    VERIFY(context);
-    context->stop_presenting_to_client();
+    auto it = m_placeholder_canvases.find(canvas_id);
+    if (it == m_placeholder_canvases.end() || it->value.owner != &client)
+        return {};
+    auto& placeholder = it->value;
+    if (!placeholder.surface)
+        return { .pixels = {}, .origin_clean = placeholder.origin_clean };
+    return { .pixels = CanvasHost::read_back_surface(*placeholder.surface, rect), .origin_clean = placeholder.origin_clean };
 }
 
-void CompositorState::update_display_list(Web::Compositor::CompositorContextId context_id, NonnullRefPtr<Web::Painting::DisplayList> display_list, Web::Painting::AccumulatedVisualContextTree visual_context_tree, Web::Painting::DisplayListResourceTransaction&& resource_transaction, Web::Painting::ScrollStateSnapshot&& scroll_state_snapshot)
+void CompositorState::create_context(Web::CompositorContextId context_id, Optional<u64> page_id, ConnectionFromWebContent& web_content_client)
 {
-    auto* context = context_if_present(context_id);
-    VERIFY(context);
-
-    if (display_list->compatible_visual_context_tree_version() != visual_context_tree.version()) {
-        dbgln("Compositor: Dropping inconsistent display list update (display list version {}, tree version {})",
-            display_list->compatible_visual_context_tree_version(),
-            visual_context_tree.version());
-        return;
-    }
-
-    context->apply_display_list_resource_transaction(move(resource_transaction));
-    context->install_display_list_update(move(display_list), move(visual_context_tree), move(scroll_state_snapshot));
-    resolve_video_sinks(*context);
-    update_video_sink_ticking_states();
+    m_presented_contexts.ensure(context_id, [&] {
+        return make<PresentedContext>(web_content_client, OwnedCanvasSurfaces { m_canvas_surface_registry, web_content_client.canvas_surface_owner_id() });
+    });
+    RustFFI::compositor_core_create_context(m_core, context_id.value(), page_id.has_value(), page_id.value_or(0), web_content_client.web_content_client_id().value(), now_nanoseconds());
 }
 
-void CompositorState::update_image_frame_resources(Web::Compositor::CompositorContextId context_id, Vector<Web::Painting::DisplayListImageFrameResource> image_frames)
+void CompositorState::destroy_context(Web::CompositorContextId context_id)
 {
-    auto* context = context_if_present(context_id);
-    VERIFY(context);
-    context->update_image_frame_resources(move(image_frames));
+    VERIFY(presented_context_if_present(context_id));
+    RustFFI::compositor_core_destroy_context(m_core, context_id.value(), now_nanoseconds());
+    m_presented_contexts.remove(context_id);
+    update_unpainted_video_update_scheduling();
 }
 
-void CompositorState::update_visual_context_tree(Web::Compositor::CompositorContextId context_id, Web::Painting::AccumulatedVisualContextTree visual_context_tree)
+bool CompositorState::describe_display_list_fonts(Web::CompositorContextId context_id, ReadonlySpan<Compositing::DisplayListFontDescription> fonts, Compositing::RegisteredTypefaces const& registered_typefaces)
 {
-    auto* context = context_if_present(context_id);
-    VERIFY(context);
-
-    context->update_visual_context_tree(move(visual_context_tree));
+    return presented_context(context_id).raster_targets.fonts().add_described_fonts_made_of_registered_typefaces(fonts, registered_typefaces);
 }
 
-void CompositorState::update_scroll_state(Web::Compositor::CompositorContextId context_id, Web::Painting::ScrollStateSnapshot&& scroll_state_snapshot)
-{
-    auto* context = context_if_present(context_id);
-    VERIFY(context);
-
-    context->update_scroll_state(move(scroll_state_snapshot));
-}
-
-CompositorState::VideoSinkState* CompositorState::video_sink_state(CompositorStateWebContentClient& client, Media::VideoSinkHandle handle)
+CompositorState::VideoSinkState* CompositorState::video_sink_state(ConnectionFromWebContent& client, Media::VideoSinkHandle handle)
 {
     auto client_sinks = m_video_sink_states.get(&client);
     if (!client_sinks.has_value())
@@ -186,129 +315,325 @@ CompositorState::VideoSinkState* CompositorState::video_sink_state(CompositorSta
     return &sink_state.value();
 }
 
-void CompositorState::add_video_sink(CompositorStateWebContentClient& client, Media::VideoSinkHandle handle)
+RefPtr<Media::VideoFrame> CompositorState::current_video_frame(ConnectionFromWebContent& client, Media::VideoSinkHandle handle)
+{
+    auto* sink_state = video_sink_state(client, handle);
+    if (!sink_state || !sink_state->sink)
+        return nullptr;
+    return sink_state->sink->current_frame();
+}
+
+void CompositorState::add_video_sink(ConnectionFromWebContent& client, Media::VideoSinkHandle handle)
 {
     auto& sinks = m_video_sink_states.ensure(&client, [] { return HashMap<Media::VideoSinkHandle, VideoSinkState> {}; });
     if (sinks.contains(handle))
         return;
-    sinks.set(handle, VideoSinkState {});
+    sinks.set(handle, VideoSinkState { .sink = nullptr, .requires_updates = false, .was_ticking = false, .published_frame_is_up_to_date = false, .up_to_date_request_token = {} });
     client.create_video_edge(handle);
 }
 
-void CompositorState::remove_video_sink(CompositorStateWebContentClient& client, Media::VideoSinkHandle handle)
+void CompositorState::create_video_edges(ConnectionFromWebContent& client)
 {
-    if (auto client_sinks = m_video_sink_states.get(&client); client_sinks.has_value())
-        client_sinks->remove(handle);
-    client.release_video_edge(handle);
+    auto client_sinks = m_video_sink_states.get(&client);
+    if (!client_sinks.has_value())
+        return;
+    for (auto& sink_entry : *client_sinks)
+        client.create_video_edge(sink_entry.key);
 }
 
-void CompositorState::set_video_update_flags(CompositorStateWebContentClient& client, Media::VideoSinkHandle handle, Web::Compositor::VideoUpdateFlags update_flags)
+void CompositorState::remove_video_sink(ConnectionFromWebContent& client, Media::VideoSinkHandle handle)
+{
+    if (auto client_sinks = m_video_sink_states.get(&client); client_sinks.has_value()) {
+        // The client gave up on the sink, so it isn't waiting for it either.
+        if (auto sink_state = client_sinks->get(handle); sink_state.has_value() && sink_state->up_to_date_request_token.has_value())
+            client.async_video_sink_is_up_to_date(*sink_state->up_to_date_request_token);
+        client_sinks->remove(handle);
+    }
+    client.release_video_edge(handle);
+    paint_screenshots_whose_sinks_have_caught_up();
+}
+
+void CompositorState::video_sink_freshness_changed(ConnectionFromWebContent& client, Media::VideoSinkHandle handle)
 {
     auto* sink_state = video_sink_state(client, handle);
-    if (!sink_state)
+    if (!sink_state || !sink_state->sink)
         return;
-    sink_state->update_flags = update_flags;
-    if (update_flags != Web::Compositor::VideoUpdateFlags::None && sink_state->sink)
-        present_contexts_drawing_video_sink(client, handle);
-    update_video_sink_ticking_states();
+    auto is_ticking = sink_state->sink->is_ticking();
+    if (is_ticking != exchange(sink_state->was_ticking, is_ticking)) {
+        if (is_ticking)
+            present_contexts_drawing_video_sink(client, handle);
+        update_unpainted_video_update_scheduling();
+    }
+    publish_video_sink_freshness(client, handle, *sink_state);
 }
 
-bool CompositorState::video_sink_updates_are_admitted(VideoSinkState const& sink_state, bool painted)
+void CompositorState::publish_video_sink_freshness(ConnectionFromWebContent& client, Media::VideoSinkHandle handle, VideoSinkState& sink_state)
 {
-    if (sink_state.sink == nullptr)
-        return false;
-    if (has_flag(sink_state.update_flags, Web::Compositor::VideoUpdateFlags::Captured))
-        return true;
-    return has_flag(sink_state.update_flags, Web::Compositor::VideoUpdateFlags::Visible) && painted;
+    // Whatever changed the sink's frame may also have finished a screenshot's wait for it.
+    paint_screenshots_whose_sinks_have_caught_up();
+
+    auto frame_is_up_to_date = sink_state.sink && sink_state.sink->frame_is_up_to_date();
+    if (frame_is_up_to_date != sink_state.published_frame_is_up_to_date) {
+        sink_state.published_frame_is_up_to_date = frame_is_up_to_date;
+        client.video_sink_frame_freshness_changed(handle, frame_is_up_to_date);
+    }
+    if (!frame_is_up_to_date)
+        return;
+    if (auto token = exchange(sink_state.up_to_date_request_token, {}); token.has_value())
+        client.async_video_sink_is_up_to_date(*token);
 }
 
-void CompositorState::on_video_sink_ready(CompositorStateWebContentClient& client, Media::VideoSinkHandle handle, NonnullRefPtr<Media::DisplayingVideoSink> const& sink)
+void CompositorState::bring_video_sink_up_to_date(ConnectionFromWebContent& client, Media::VideoSinkHandle handle, u64 token)
+{
+    auto* sink_state = video_sink_state(client, handle);
+    if (!sink_state || (sink_state->sink && sink_state->sink->frame_is_up_to_date())) {
+        client.async_video_sink_is_up_to_date(token);
+        return;
+    }
+    if (auto superseded_token = exchange(sink_state->up_to_date_request_token, token); superseded_token.has_value())
+        client.async_video_sink_is_up_to_date(*superseded_token);
+}
+
+// The sink's owner decides on ticking, and the sink hears of it across its edge. A sink with no edge yet cannot be
+// ticked, which can only delay ticking rather than stop it.
+bool CompositorState::video_sink_updates_are_needed(VideoSinkState const& sink_state)
+{
+    return sink_state.sink != nullptr && sink_state.sink->is_ticking();
+}
+
+void CompositorState::on_video_sink_ready(ConnectionFromWebContent& client, Media::VideoSinkHandle handle, NonnullRefPtr<Media::DisplayingVideoSink> const& sink)
 {
     auto* sink_state = video_sink_state(client, handle);
     if (!sink_state)
         return;
     sink_state->sink = sink;
     sink->set_on_present_needed([this, &client, handle] {
+        auto* sink_state = video_sink_state(client, handle);
+        if (sink_state && sink_state->sink)
+            client.video_sink_presented_frame(handle, sink_state->sink->current_frame(), sink_state->sink->take_frame_counts());
         present_contexts_drawing_video_sink(client, handle);
+        update_unpainted_video_update_scheduling();
+        if (sink_state)
+            publish_video_sink_freshness(client, handle, *sink_state);
     });
-    for (auto& context_entry : m_contexts) {
-        if (&context_entry.value->web_content_client() == &client)
-            resolve_video_sinks(*context_entry.value);
-    }
+    sink->set_on_freshness_changed([this, &client, handle] {
+        video_sink_freshness_changed(client, handle);
+    });
     present_contexts_drawing_video_sink(client, handle);
-    update_video_sink_ticking_states();
+    update_unpainted_video_update_scheduling();
+    publish_video_sink_freshness(client, handle, *sink_state);
 }
 
-void CompositorState::update_video_sink_ticking_states()
+void CompositorState::update_unpainted_video_update_scheduling()
 {
-    auto const& painted_by_client = painted_video_sink_handles_by_client();
-    auto any_unpainted_sink_admits_updates = false;
     for (auto& client_entry : m_video_sink_states) {
-        auto client_painted = painted_by_client.get(client_entry.key);
         for (auto& sink_entry : client_entry.value) {
             auto& sink_state = sink_entry.value;
-            auto is_painted = client_painted.has_value() && client_painted->contains(sink_entry.key);
-            auto ticking = video_sink_updates_are_admitted(sink_state, is_painted);
-            any_unpainted_sink_admits_updates |= ticking && !is_painted;
-            if (ticking == sink_state.ticking)
+            if (!video_sink_updates_are_needed(sink_state))
                 continue;
-            sink_state.ticking = ticking;
-            client_entry.key->set_video_sink_ticking(sink_entry.key, ticking);
-        }
-    }
-    if (any_unpainted_sink_admits_updates)
-        schedule_unpainted_video_updates();
-}
-
-void CompositorState::present_contexts_drawing_video_sink(CompositorStateWebContentClient& client, Media::VideoSinkHandle handle)
-{
-    for (auto& context_entry : m_contexts) {
-        auto& context = *context_entry.value;
-        if (&context.web_content_client() != &client)
-            continue;
-        for (auto const& resource_entry : context.video_sink_handles()) {
-            if (resource_entry.value == handle) {
-                if (auto rect = context.video_present_rect(); rect.has_value())
-                    schedule_present_frame(context_entry.key, context, *rect);
-                break;
+            if (!video_sink_is_painted_by_any_context(client_entry.key, sink_entry.key)) {
+                schedule_unpainted_video_updates();
+                return;
             }
         }
     }
 }
 
-void CompositorState::resolve_video_sinks(ContextState& context)
+void CompositorState::add_animated_image(ConnectionFromWebContent& client, Compositing::ImageFrameResourceId id, AnimatedImage::Description description)
 {
-    auto& client = context.web_content_client();
-    for (auto const& resource_entry : context.video_sink_handles()) {
-        auto* sink_state = video_sink_state(client, resource_entry.value);
-        context.set_video_sink(Web::Painting::VideoSinkResourceId { resource_entry.key }, sink_state ? sink_state->sink : nullptr);
+    m_animated_images.ensure(&client).set(id.value(), make<AnimatedImage>(move(description)));
+}
+
+void CompositorState::remove_animated_image(ConnectionFromWebContent& client, Compositing::ImageFrameResourceId id)
+{
+    if (auto images = m_animated_images.find(&client); images != m_animated_images.end())
+        images->value.remove(id.value());
+}
+
+AnimatedImage* CompositorState::animated_image_mutable(ConnectionFromWebContent& client, Compositing::ImageFrameResourceId id)
+{
+    auto images = m_animated_images.find(&client);
+    if (images == m_animated_images.end())
+        return nullptr;
+    auto image = images->value.find(id.value());
+    return image == images->value.end() ? nullptr : image->value.ptr();
+}
+
+AnimatedImage const* CompositorState::animated_image(ConnectionFromWebContent& client, Compositing::ImageFrameResourceId id) const
+{
+    return const_cast<CompositorState*>(this)->animated_image_mutable(client, id);
+}
+
+AnimatedImage* CompositorState::animated_image_with_session(ConnectionFromWebContent& client, i64 session_id)
+{
+    auto images = m_animated_images.find(&client);
+    if (images == m_animated_images.end())
+        return nullptr;
+    for (auto& image : images->value) {
+        if (image.value->session_id() == session_id)
+            return image.value.ptr();
+    }
+    return nullptr;
+}
+
+void CompositorState::start_animated_image(ConnectionFromWebContent& client, Compositing::ImageFrameResourceId id)
+{
+    if (auto* image = animated_image_mutable(client, id)) {
+        image->start(MonotonicTime::now());
+        schedule_animated_image_update({});
     }
 }
 
-HashMap<CompositorStateWebContentClient*, HashTable<Media::VideoSinkHandle>> const& CompositorState::painted_video_sink_handles_by_client() const
+void CompositorState::stop_animated_image(ConnectionFromWebContent& client, Compositing::ImageFrameResourceId id)
 {
-    m_painted_video_sink_handles_by_client.clear_with_capacity();
-    for (auto const& context_entry : m_contexts) {
-        auto& context = *context_entry.value;
-        auto& handles = m_painted_video_sink_handles_by_client.ensure(&context.web_content_client());
-        for (auto const& resource_entry : context.video_sink_handles())
-            handles.set(resource_entry.value);
+    if (auto* image = animated_image_mutable(client, id))
+        image->stop();
+}
+
+void CompositorState::animated_image_frames_decoded(ConnectionFromWebContent& client, i64 session_id, Vector<NonnullRefPtr<Gfx::Bitmap>> bitmaps)
+{
+    // NB: Frames that brought nothing new must wait for the next tick, or the same request would go out again at once.
+    if (auto* image = animated_image_with_session(client, session_id); image && image->receive_frames(move(bitmaps)))
+        update_animated_images();
+}
+
+void CompositorState::animated_image_decode_failed(ConnectionFromWebContent& client, i64 session_id)
+{
+    if (auto* image = animated_image_with_session(client, session_id))
+        image->decoding_failed();
+}
+
+void CompositorState::animated_image_decoder_lost(ConnectionFromWebContent& client)
+{
+    if (auto images = m_animated_images.find(&client); images != m_animated_images.end()) {
+        for (auto& image : images->value)
+            image.value->lose_decoder();
     }
-    return m_painted_video_sink_handles_by_client;
+}
+
+bool CompositorState::animated_image_is_drawn(ConnectionFromWebContent* client, Compositing::ImageFrameResourceId id)
+{
+    for (auto& [context_id, context] : m_presented_contexts) {
+        if (context->web_content_client.web_content_client_id() == client->web_content_client_id() && context->raster_targets.image_frames().contains(id) && RustFFI::compositor_core_context_is_effectively_visible(m_core, context_id.value()))
+            return true;
+    }
+    return false;
+}
+
+void CompositorState::show_animated_image_frame(ConnectionFromWebContent* client, Compositing::ImageFrameResourceId id, Gfx::DecodedImageFrame const& frame)
+{
+    for (auto& [context_id, context] : m_presented_contexts) {
+        auto& image_frames = context->raster_targets.image_frames();
+        if (context->web_content_client.web_content_client_id() != client->web_content_client_id() || !image_frames.contains(id))
+            continue;
+        // NB: Contexts that draw the image frame hold the same one, unless it was registered anew since one took it.
+        auto& image_frame = image_frames.image_frame(id);
+        if (!image_frame.frame().has_same_pixels_as(frame))
+            image_frame.replace_pixels(frame);
+        RustFFI::compositor_core_context_content_changed(m_core, context_id.value(), now_nanoseconds());
+    }
+}
+
+void CompositorState::show_animated_image_frames_in(PresentedContext& context)
+{
+    auto images = m_animated_images.find(&context.web_content_client);
+    if (images == m_animated_images.end())
+        return;
+    for (auto& image_entry : images->value) {
+        Compositing::ImageFrameResourceId id { image_entry.key };
+        auto const& frame = image_entry.value->shown_frame();
+        auto& image_frames = context.raster_targets.image_frames();
+        if (frame.has_value() && image_frames.contains(id) && !image_frames.image_frame(id).frame().has_same_pixels_as(*frame))
+            image_frames.image_frame(id).replace_pixels(*frame);
+    }
+    // An image that nothing drew has been waiting for a context to draw it.
+    if (!images->value.is_empty())
+        schedule_animated_image_update({});
+}
+
+void CompositorState::update_animated_images()
+{
+    auto now = MonotonicTime::now();
+    Optional<MonotonicTime> next_update;
+    for (auto& client_entry : m_animated_images) {
+        auto* client = client_entry.key;
+        for (auto& image_entry : client_entry.value) {
+            Compositing::ImageFrameResourceId id { image_entry.key };
+            auto& image = *image_entry.value;
+
+            // An image nothing shows costs nothing. It finds its place by the clock once something shows it again.
+            if (!animated_image_is_drawn(client, id))
+                continue;
+
+            if (image.advance_to(now))
+                show_animated_image_frame(client, id, *image.shown_frame());
+
+            auto is_animating = image.is_animating(now);
+            if (is_animating || image.shown_frame_index() != image.frame_index_at(now)) {
+                if (auto request = image.take_frame_request(now); request.has_value())
+                    client->request_animated_image_frames(*request);
+            }
+            if (is_animating) {
+                auto next_frame_time = image.next_frame_time_after(now);
+                if (!next_update.has_value() || next_frame_time < *next_update)
+                    next_update = next_frame_time;
+            }
+        }
+    }
+    if (next_update.has_value())
+        schedule_animated_image_update(*next_update - now);
+}
+
+void CompositorState::schedule_animated_image_update(AK::Duration delay)
+{
+    if (!m_animated_image_update_timer) {
+        m_animated_image_update_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(0), [this] {
+            update_animated_images();
+        });
+    }
+    m_animated_image_update_timer->restart(delay);
+}
+
+void CompositorState::present_contexts_drawing_video_sink(ConnectionFromWebContent& client, Media::VideoSinkHandle handle)
+{
+    for (auto& [context_id, context] : m_presented_contexts) {
+        if (context->web_content_client.web_content_client_id() != client.web_content_client_id() || !context->raster_targets.draws_video_sink(handle))
+            continue;
+        // NB: While the video sinks are updated for a display tick, the tick presents the contexts it is told about.
+        if (m_contexts_with_new_video_frames)
+            m_contexts_with_new_video_frames->append(context_id.value());
+        else
+            RustFFI::compositor_core_context_content_changed(m_core, context_id.value(), now_nanoseconds());
+    }
+}
+
+bool CompositorState::video_sink_is_painted_by_any_context(ConnectionFromWebContent* client, Media::VideoSinkHandle handle) const
+{
+    for (auto const& [_, context] : m_presented_contexts) {
+        if (context->web_content_client.web_content_client_id() == client->web_content_client_id() && context->raster_targets.draws_video_sink(handle))
+            return true;
+    }
+    return false;
 }
 
 int CompositorState::unpainted_video_update_interval_ms() const
 {
-    auto max_refresh_rate = 60.0;
-    for (auto const& context_entry : m_contexts)
-        max_refresh_rate = max(max_refresh_rate, context_entry.value->display_refresh_rate());
-    return max(1, static_cast<int>(1000.0 / max_refresh_rate));
+    return max(1, static_cast<int>(1000.0 / m_maximum_display_refresh_rate));
+}
+
+void CompositorState::set_maximum_display_refresh_rate(double refresh_rate)
+{
+    if (m_maximum_display_refresh_rate == refresh_rate)
+        return;
+    m_maximum_display_refresh_rate = refresh_rate;
+    if (m_unpainted_video_update_timer)
+        m_unpainted_video_update_timer->set_interval(AK::Duration::from_milliseconds(unpainted_video_update_interval_ms()));
 }
 
 void CompositorState::schedule_unpainted_video_updates()
 {
     if (!m_unpainted_video_update_timer) {
-        m_unpainted_video_update_timer = Core::Timer::create_repeating(unpainted_video_update_interval_ms(), [this] {
+        m_unpainted_video_update_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(unpainted_video_update_interval_ms()), [this] {
             update_unpainted_video_sinks();
         });
     }
@@ -325,15 +650,19 @@ void CompositorState::update_unpainted_video_sinks()
 CompositorState::VideoSinkUpdateResult CompositorState::update_all_video_sinks()
 {
     auto now = MonotonicTime::now();
-    auto const& painted_by_client = painted_video_sink_handles_by_client();
     auto result = VideoSinkUpdateResult::NoUnpaintedSinkRequiresUpdates;
     for (auto& client_entry : m_video_sink_states) {
-        auto client_painted = painted_by_client.get(client_entry.key);
         for (auto& sink_entry : client_entry.value) {
             auto& sink_state = sink_entry.value;
-            auto is_painted = client_painted.has_value() && client_painted->contains(sink_entry.key);
-            sink_state.requires_updates = video_sink_updates_are_admitted(sink_state, is_painted)
+            auto is_painted = video_sink_is_painted_by_any_context(client_entry.key, sink_entry.key);
+            sink_state.requires_updates = video_sink_updates_are_needed(sink_state)
                 && sink_state.sink->update(now).may_require_updates;
+            Media::DisplayingVideoSinkFrameCounts frame_counts;
+            if (sink_state.sink)
+                frame_counts = sink_state.sink->take_frame_counts();
+            if (!frame_counts.is_zero())
+                client_entry.key->video_sink_counted_frames(sink_entry.key, frame_counts);
+            publish_video_sink_freshness(*client_entry.key, sink_entry.key, sink_state);
             if (!is_painted && sink_state.requires_updates)
                 result = VideoSinkUpdateResult::UnpaintedSinkRequiresUpdates;
         }
@@ -341,387 +670,761 @@ CompositorState::VideoSinkUpdateResult CompositorState::update_all_video_sinks()
     return result;
 }
 
-void CompositorState::update_video_sinks_for_display(Optional<u64> display_id)
+bool CompositorState::context_video_sinks_require_updates(Web::CompositorContextId context_id)
 {
-    update_all_video_sinks();
+    auto* context = presented_context_if_present(context_id);
+    if (!context)
+        return false;
+    for (auto handle : context->raster_targets.drawn_video_sinks()) {
+        if (auto* sink_state = video_sink_state(context->web_content_client, handle); sink_state && sink_state->requires_updates)
+            return true;
+    }
+    return false;
+}
 
-    // Keep this display's vsync ticking while any sink painted on it may require updates.
-    for (auto& context_entry : m_contexts) {
-        auto& context = *context_entry.value;
-        if (context.display_id() != display_id)
+void CompositorState::set_context_visibility(Web::CompositorContextId context_id, Compositing::ContextVisibility visibility)
+{
+    if (!presented_context_if_present(context_id))
+        return;
+    dbgln_if(COMPOSITOR_DEBUG, "[Compositor] Context {} is {}", context_id, visibility == Compositing::ContextVisibility::Visible ? "visible" : "hidden");
+    // An image that was hidden finds its place by the clock again.
+    if (RustFFI::compositor_core_set_visibility(m_core, context_id.value(), visibility == Compositing::ContextVisibility::Visible, now_nanoseconds()))
+        schedule_animated_image_update({});
+}
+
+// How long a screenshot waits for the video sinks it draws to catch up to their clocks, after which it shows the frames
+// they have.
+static constexpr auto SCREENSHOT_VIDEO_SINK_LIMIT = AK::Duration::from_seconds(2);
+
+void CompositorState::request_screenshot(ConnectionFromWebContent& requester, Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap, Gfx::IntPoint origin)
+{
+    VERIFY(presented_context_if_present(context_id));
+
+    PendingScreenshot screenshot { requester.web_content_client_id(), context_id, request_id, move(target_bitmap), origin, {}, {} };
+    catch_up_newly_drawn_screenshot_sinks(screenshot);
+
+    auto screenshot_id = m_next_pending_screenshot_id++;
+    screenshot.deadline = Core::Timer::create_single_shot(SCREENSHOT_VIDEO_SINK_LIMIT, [this, screenshot_id] {
+        paint_pending_screenshot(screenshot_id);
+    });
+    screenshot.deadline->start();
+    m_pending_screenshots.set(screenshot_id, move(screenshot));
+    paint_screenshots_whose_sinks_have_caught_up();
+}
+
+// The screenshot draws the video sinks of its context and of the contexts nested in it, which can change while it waits.
+// Each sink is caught up once, as a sink that isn't ticking falls behind its clock again as soon as it plays on.
+void CompositorState::catch_up_newly_drawn_screenshot_sinks(PendingScreenshot& screenshot)
+{
+    for (auto& sink : screenshot.sinks)
+        sink.is_drawn = false;
+    HashMap<Web::CompositorContextId, Vector<Web::CompositorContextId>> children;
+    for (auto const& [child_id, _] : m_presented_contexts) {
+        if (u64 parent_context_id = 0; RustFFI::compositor_core_parent_context(m_core, child_id.value(), &parent_context_id))
+            children.ensure(Web::CompositorContextId { parent_context_id }).append(child_id);
+    }
+    HashTable<Web::CompositorContextId> visited;
+    Vector<Web::CompositorContextId> to_visit { screenshot.context_id };
+    while (!to_visit.is_empty()) {
+        auto id = to_visit.take_last();
+        if (visited.set(id) != HashSetResult::InsertedNewEntry)
             continue;
-        for (auto const& resource_entry : context.video_sink_handles()) {
-            auto* sink_state = video_sink_state(context.web_content_client(), resource_entry.value);
-            if (sink_state != nullptr && sink_state->requires_updates) {
-                vsync_scheduler_for_display(display_id).schedule(context.display_refresh_rate());
-                break;
+        auto* context = presented_context_if_present(id);
+        if (!context)
+            continue;
+        for (auto handle : context->raster_targets.drawn_video_sinks()) {
+            auto client_id = context->web_content_client.web_content_client_id();
+            auto* sink_state = video_sink_state(context->web_content_client, handle);
+            if (!sink_state)
+                continue;
+            auto index = screenshot.sinks.find_first_index_if([&](auto const& sink) { return sink.client == client_id && sink.handle == handle; });
+            if (!index.has_value()) {
+                index = screenshot.sinks.size();
+                screenshot.sinks.append({ client_id, handle });
             }
+            screenshot.sinks[*index].is_drawn = true;
+            auto& screenshot_sink = screenshot.sinks[*index];
+            // A sink found before its edge attached or its ticking was decided is caught up once it can be.
+            if (screenshot_sink.was_asked_to_catch_up || !sink_state->sink || !sink_state->sink->ticking_is_decided())
+                continue;
+            screenshot_sink.was_asked_to_catch_up = true;
+            if (!sink_state->sink->frame_is_up_to_date())
+                sink_state->sink->catch_up_to_clock();
+        }
+        if (auto child_ids = children.find(id); child_ids != children.end())
+            to_visit.extend(child_ids->value);
+    }
+}
+
+CompositorState::VideoSinkState* CompositorState::screenshot_sink_state(ScreenshotSink const& sink)
+{
+    auto* client = web_content_client_if_present(sink.client);
+    if (!client)
+        return nullptr;
+    return video_sink_state(*client, sink.handle);
+}
+
+bool CompositorState::screenshot_sinks_have_caught_up(PendingScreenshot const& screenshot)
+{
+    return all_of(screenshot.sinks, [&](auto const& sink) {
+        if (!sink.is_drawn)
+            return true;
+        // A sink without an edge, or one whose input has yet to start, has no frame to catch up.
+        auto* sink_state = screenshot_sink_state(sink);
+        return !sink_state || !sink_state->sink || !sink_state->sink->is_catching_up();
+    });
+}
+
+// Painting may update the sinks, so it waits until whatever found them caught up is done with them.
+void CompositorState::paint_screenshots_whose_sinks_have_caught_up()
+{
+    if (m_pending_screenshots.is_empty() || m_screenshot_check_is_scheduled)
+        return;
+    m_screenshot_check_is_scheduled = true;
+    Core::deferred_invoke([self = NonnullRefPtr(*this)] {
+        self->m_screenshot_check_is_scheduled = false;
+        Vector<u64> screenshots_to_paint;
+        for (auto& [screenshot_id, screenshot] : self->m_pending_screenshots) {
+            self->catch_up_newly_drawn_screenshot_sinks(screenshot);
+            if (self->screenshot_sinks_have_caught_up(screenshot))
+                screenshots_to_paint.append(screenshot_id);
+        }
+        for (auto screenshot_id : screenshots_to_paint)
+            self->paint_pending_screenshot(screenshot_id);
+    });
+}
+
+void CompositorState::paint_pending_screenshot(u64 screenshot_id)
+{
+    auto screenshot = m_pending_screenshots.take(screenshot_id);
+    if (!screenshot.has_value())
+        return;
+    screenshot->deadline->stop();
+
+    auto painted = false;
+    if (presented_context_if_present(screenshot->context_id) && screenshot->target_bitmap.is_valid() && screenshot->target_bitmap.bitmap()) {
+        auto target_surface = Gfx::PaintingSurface::wrap_bitmap(*screenshot->target_bitmap.bitmap());
+        painted = RustFFI::compositor_core_paint_screenshot(m_core, screenshot->context_id.value(), target_surface.ptr(), screenshot->origin.x(), screenshot->origin.y(), now_nanoseconds());
+    }
+
+    auto* requester = web_content_client_if_present(screenshot->requester);
+    if (!requester)
+        return;
+    if (painted)
+        requester->async_did_complete_screenshot(screenshot->request_id);
+    else
+        requester->async_did_fail_screenshot(screenshot->request_id);
+}
+
+// How long a screenshot waits for the processes that paint its context's descendants. One whose script never yields
+// keeps its connection open without answering, and the screenshot then goes ahead with the frames it last handed over.
+static constexpr auto SCREENSHOT_PREPARATION_LIMIT = AK::Duration::from_seconds(10);
+
+void CompositorState::prepare_remote_descendants_for_screenshot(ConnectionFromWebContent& requester, Web::CompositorContextId context_id, u64 request_id)
+{
+    HashMap<Web::CompositorContextId, Vector<Web::CompositorContextId>> children;
+    for (auto const& [child_id, _] : m_presented_contexts) {
+        if (u64 parent_context_id = 0; RustFFI::compositor_core_parent_context(m_core, child_id.value(), &parent_context_id))
+            children.ensure(Web::CompositorContextId { parent_context_id }).append(child_id);
+    }
+
+    // From the first context of a branch that another process owns on down, each process paints the contexts it owns
+    // there, the requester's included. Above that point, the requester paints its own as it takes the screenshot.
+    HashMap<WebContentClientId, Vector<Web::CompositorContextId>> contexts_by_painter;
+    HashTable<Web::CompositorContextId> visited;
+    Vector<Web::CompositorContextId> to_visit { context_id };
+    HashTable<Web::CompositorContextId> below_another_process;
+    while (!to_visit.is_empty()) {
+        auto id = to_visit.take_last();
+        if (visited.set(id) != HashSetResult::InsertedNewEntry)
+            continue;
+        auto context = m_presented_contexts.get(id);
+        if (!context.has_value())
+            continue;
+        auto owner = (*context)->web_content_client.web_content_client_id();
+        bool painted_by_owner = below_another_process.contains(id) || owner != requester.web_content_client_id();
+        if (painted_by_owner)
+            contexts_by_painter.ensure(owner).append(id);
+        auto child_ids = children.find(id);
+        if (child_ids == children.end())
+            continue;
+        for (auto child_id : child_ids->value) {
+            if (painted_by_owner)
+                below_another_process.set(child_id);
+            to_visit.append(child_id);
         }
     }
-}
 
-Optional<u64> CompositorState::display_id_for_context(ContextState const& context) const
-{
-    auto current_context = &context;
-    while (current_context) {
-        if (current_context->display_id().has_value())
-            return current_context->display_id();
-        auto parent_context_id = current_context->parent_context_id();
-        if (!parent_context_id.has_value())
-            break;
-        current_context = context_if_present(*parent_context_id);
+    if (contexts_by_painter.is_empty()) {
+        requester.async_remote_descendants_prepared_for_screenshot(request_id);
+        return;
     }
-    return {};
-}
 
-double CompositorState::display_refresh_rate_for_context(ContextState const& context) const
-{
-    auto current_context = &context;
-    while (current_context) {
-        if (current_context->display_id().has_value())
-            return current_context->display_refresh_rate();
-        auto parent_context_id = current_context->parent_context_id();
-        if (!parent_context_id.has_value())
-            break;
-        current_context = context_if_present(*parent_context_id);
+    auto preparation_id = m_next_screenshot_preparation_id++;
+    ScreenshotPreparation preparation { requester.web_content_client_id(), request_id, {}, {} };
+    for (auto const& [painter, _] : contexts_by_painter)
+        preparation.awaited_painters.set(painter);
+    preparation.deadline = Core::Timer::create_single_shot(SCREENSHOT_PREPARATION_LIMIT, [this, preparation_id] {
+        finish_screenshot_preparation(preparation_id);
+    });
+    preparation.deadline->start();
+    m_screenshot_preparations.set(preparation_id, move(preparation));
+    for (auto const& [painter, context_ids] : contexts_by_painter) {
+        if (auto* client = web_content_client_if_present(painter))
+            client->async_paint_contexts_for_screenshot(preparation_id, context_ids);
     }
-    return context.display_refresh_rate();
 }
 
-void CompositorState::invalidate_wheel_event_listener_state(Web::Compositor::CompositorContextId context_id, u64 generation)
+void CompositorState::did_paint_contexts_for_screenshot(ConnectionFromWebContent& painter, u64 preparation_id)
 {
-    auto* context = context_if_present(context_id);
+    auto preparation = m_screenshot_preparations.get(preparation_id);
+    if (!preparation.has_value() || !preparation->awaited_painters.remove(painter.web_content_client_id()))
+        return;
+    finish_screenshot_preparation_if_done(preparation_id);
+}
+
+void CompositorState::finish_screenshot_preparation_if_done(u64 preparation_id)
+{
+    auto preparation = m_screenshot_preparations.get(preparation_id);
+    if (!preparation.has_value() || !preparation->awaited_painters.is_empty())
+        return;
+    finish_screenshot_preparation(preparation_id);
+}
+
+void CompositorState::finish_screenshot_preparation(u64 preparation_id)
+{
+    auto finished = m_screenshot_preparations.take(preparation_id);
+    if (!finished.has_value())
+        return;
+    if (finished->deadline)
+        finished->deadline->stop();
+    if (auto* requester = web_content_client_if_present(finished->requester))
+        requester->async_remote_descendants_prepared_for_screenshot(finished->request_id);
+}
+
+Optional<Gfx::ShareableBitmap> CompositorState::take_frame_snapshot(Web::CompositorContextId context_id)
+{
+    if (!presented_context_if_present(context_id))
+        return {};
+    Gfx::IntSize frame_size;
+    auto const* presented_surface = RustFFI::compositor_core_presented_frame_for_snapshot(m_core, context_id.value(), now_nanoseconds(), &frame_size);
+    if (!presented_surface)
+        return {};
+    auto surface = adopt_ref(const_cast<Gfx::PaintingSurface&>(*presented_surface));
+
+    auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, frame_size);
+    if (bitmap_or_error.is_error())
+        return {};
+    auto bitmap = bitmap_or_error.release_value();
+    surface->read_into_bitmap(*bitmap);
+    return Gfx::ShareableBitmap { move(bitmap), Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap };
+}
+
+void CompositorState::presented_bitmap_ready_to_paint(Web::CompositorContextId context_id, i32 bitmap_id)
+{
+    if (!presented_context_if_present(context_id))
+        return;
+    RustFFI::compositor_core_presented_store_released(m_core, context_id.value(), bitmap_id, now_nanoseconds());
+}
+
+CompositorState::PresentedContext* CompositorState::presented_context_if_present(Web::CompositorContextId context_id)
+{
+    auto it = m_presented_contexts.find(context_id);
+    if (it == m_presented_contexts.end())
+        return nullptr;
+    return it->value.ptr();
+}
+
+CompositorState::PresentedContext& CompositorState::presented_context(Web::CompositorContextId context_id)
+{
+    auto* context = presented_context_if_present(context_id);
     VERIFY(context);
-    context->invalidate_wheel_event_listener_state(generation);
+    return *context;
 }
 
-bool CompositorState::handle_mouse_event(Web::Compositor::CompositorContextId context_id, Web::MouseEvent const& event)
+Compositing::RustFFI::FfiRasterPainter CompositorState::begin_painting(Web::CompositorContextId context_id, Gfx::PaintingSurface& surface, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom)
 {
-    auto* context = context_if_present(context_id);
-    if (!context)
-        return false;
-
-    return apply_context_update_result(context_id, *context, context->handle_mouse_event(event));
+    auto& context = presented_context(context_id);
+    auto& raster_targets = context.raster_targets;
+    if (m_painting_depth == m_display_list_players.size())
+        m_display_list_players.append(make<DisplayListPlayerSkia>(m_skia_backend_context));
+    auto& player = *m_display_list_players[m_painting_depth++];
+    switch (resources) {
+    case RustFFI::PaintingResources::Page:
+        return player.begin_painting(surface, raster_targets.fonts(), &raster_targets.image_frames(), raster_targets.raster_cache(), &raster_targets.canvas_surfaces(), [this, &client = context.web_content_client](Media::VideoSinkHandle handle) { return current_video_frame(client, handle); }, allows_lcd_text, gain_map_headroom);
+    case RustFFI::PaintingResources::Overlays:
+        return player.begin_painting(surface, raster_targets.overlay_fonts(), nullptr, raster_targets.overlay_raster_cache(), nullptr, nullptr);
+    }
+    VERIFY_NOT_REACHED();
 }
 
-bool CompositorState::dispatch_mouse_event_to_web_content(Web::Compositor::CompositorContextId context_id, Web::MouseEvent const& event)
+void CompositorState::end_painting()
 {
-    auto* context = context_if_present(context_id);
-    if (!context)
-        return false;
+    VERIFY(m_painting_depth > 0);
+    m_display_list_players[--m_painting_depth]->end_painting();
+}
 
-    context->dispatch_mouse_event_to_web_content(event);
+namespace {
+
+// An image of a store that the Rust core holds until it publishes the store.
+struct SharedImageToPublish {
+    AK_ALLOC_WITH_KMALLOC;
+
+    Gfx::SharedImage image;
+};
+
+}
+
+bool CompositorState::create_store(Web::CompositorContextId context_id, RustFFI::StoreKind kind, Gfx::IntSize size, RustFFI::FfiNewStore& new_store)
+{
+    auto store_or_error = create_backing_store(kind, size, m_skia_backend_context);
+    if (store_or_error.is_error()) {
+        if (kind == RustFFI::StoreKind::ShownByWindowServer)
+            dbgln("Compositor: Failed to allocate a store of context {} that a remote layer shows, which its presentation shows again: {}", context_id, store_or_error.error());
+        return false;
+    }
+    auto store = store_or_error.release_value();
+    new_store.surface = &store.surface.leak_ref();
+    if (store.window_server_surface)
+        new_store.window_server_surface = &store.window_server_surface.release_nonnull().leak_ref();
+    if (store.shared_image_buffer) {
+        new_store.shared_image_buffer = store.shared_image_buffer.leak_ptr();
+        new_store.shared_image_buffer_is_in_use = [](void* buffer) { return shared_image_buffer_is_in_use(*static_cast<Gfx::SharedImageBuffer const*>(buffer)); };
+        new_store.destroy_shared_image_buffer = [](void* buffer) { (void)adopt_own(*static_cast<Gfx::SharedImageBuffer*>(buffer)); };
+    }
+    if (store.shared_image.has_value()) {
+        new_store.shared_image = make<SharedImageToPublish>(store.shared_image.release_value()).leak_ptr();
+        new_store.destroy_shared_image = [](void* image) { (void)adopt_own(*static_cast<SharedImageToPublish*>(image)); };
+    }
     return true;
 }
 
-bool CompositorState::handle_pinch_event(Web::Compositor::CompositorContextId context_id, Web::PinchEvent const& event)
+void CompositorState::publish_stores(PresentationId presentation_id, Web::CompositorContextId context_id, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images)
 {
-    auto* context = context_if_present(context_id);
-    if (!context)
-        return false;
-
-    return apply_context_update_result(context_id, *context, context->handle_pinch_event(event));
-}
-
-Web::Compositor::AsyncScrollEnqueueResult CompositorState::async_scroll_by(Web::Compositor::CompositorContextId context_id, Web::UniqueNodeID expected_document_id, Gfx::FloatPoint position, Gfx::FloatPoint delta, Gfx::IntRect viewport_rect, Web::Compositor::AsyncScrollOperationTracking operation_tracking)
-{
-    if (!m_async_scrolling_enabled)
-        return {};
-
-    auto* context = context_if_present(context_id);
-    VERIFY(context);
-
-    auto result = context->async_scroll_by(expected_document_id, position, delta, viewport_rect, operation_tracking);
-    if (result.frame_to_present.has_value())
-        schedule_present_frame(context_id, *context, *result.frame_to_present);
-    return result.enqueue_result;
-}
-
-Web::Compositor::AsyncScrollEnqueueResult CompositorState::smooth_scroll_to(Web::Compositor::CompositorContextId context_id, Web::Compositor::AsyncScrollNodeStableID stable_node_id, Gfx::FloatPoint offset, Gfx::IntRect viewport_rect, double device_pixels_per_css_pixel)
-{
-    if (!m_async_scrolling_enabled)
-        return {};
-
-    auto* context = context_if_present(context_id);
-    VERIFY(context);
-
-    auto result = context->smooth_scroll_to(stable_node_id, offset, viewport_rect, device_pixels_per_css_pixel);
-    if (result.frame_to_present.has_value())
-        schedule_present_frame(context_id, *context, *result.frame_to_present);
-    return result.enqueue_result;
-}
-
-void CompositorState::cancel_smooth_scroll(Web::Compositor::CompositorContextId context_id, Web::Compositor::AsyncScrollNodeStableID stable_node_id)
-{
-    auto* context = context_if_present(context_id);
-    if (!context)
+    Vector<Gfx::SharedImage> shared_images;
+    shared_images.ensure_capacity(images.size());
+    for (auto* image : images) {
+        auto owned_image = adopt_own(*static_cast<SharedImageToPublish*>(image));
+        shared_images.unchecked_append(move(owned_image->image));
+    }
+    auto* presentation = presentation_if_present(presentation_id);
+    if (!presentation)
         return;
-    context->cancel_smooth_scroll(stable_node_id);
+    Vector<i32> ids { bitmap_ids };
+    if (added)
+        presentation->async_did_add_backing_stores(context_id, move(ids), move(shared_images));
+    else
+        presentation->async_did_allocate_backing_stores(context_id, move(ids), move(shared_images));
 }
 
-bool CompositorState::async_scroll_by(Web::Compositor::CompositorContextId context_id, Gfx::FloatPoint position, Gfx::FloatPoint delta)
+void CompositorState::retire_published_stores(PresentationId presentation_id, Web::CompositorContextId context_id, ReadonlySpan<i32> bitmap_ids)
 {
-    if (!m_async_scrolling_enabled)
+    if (auto* presentation = presentation_if_present(presentation_id))
+        presentation->async_did_retire_backing_stores(context_id, Vector<i32> { bitmap_ids });
+}
+
+bool CompositorState::take_registered_image_frames(Web::CompositorContextId context_id, ReadonlySpan<u64> image_frame_ids)
+{
+    auto& context = presented_context(context_id);
+    auto& image_frames = context.raster_targets.image_frames();
+    auto image_frame_count_before = image_frames.size();
+    bool holds_every_image_frame = image_frames.take_registered(image_frame_ids, context.web_content_client.registered_image_frames());
+    if (image_frames.size() != image_frame_count_before)
+        show_animated_image_frames_in(context);
+    return holds_every_image_frame;
+}
+
+void CompositorState::set_drawn_resources(Web::CompositorContextId context_id, RustFFI::FfiDrawnResources const& resources)
+{
+    auto& raster_targets = presented_context(context_id).raster_targets;
+    raster_targets.retain_only_fonts(resources.font_ids);
+    raster_targets.retain_only_image_frames(resources.image_frame_ids);
+    if (raster_targets.set_drawn_video_sinks(resources.video_sink_handles))
+        update_unpainted_video_update_scheduling();
+    raster_targets.raster_cache().forget_vector_images_other_than(resources.vector_image_ids);
+    raster_targets.raster_cache().keep_only_clip_paths(resources.clip_path_identities);
+    raster_targets.raster_cache().keep_only_layer_filters(resources.layer_filter_cache_keys);
+}
+
+bool CompositorState::context_holds_fonts(Web::CompositorContextId context_id, ReadonlySpan<u64> font_ids)
+{
+    auto const& fonts = presented_context(context_id).raster_targets.fonts();
+    for (auto id : font_ids) {
+        if (!fonts.contains(Compositing::FontResourceId { id }))
+            return false;
+    }
+    return true;
+}
+
+bool CompositorState::stage_rasterization(ConnectionFromWebContent& client, u64 token, ReadonlySpan<Compositing::DisplayListFontDescription> fonts, ReadonlySpan<Compositing::ImageFrameResourceId> image_frame_ids, Compositing::RegisteredTypefaces const& registered_typefaces, Gfx::ShareableBitmap target_bitmap)
+{
+    // WebContent waits for each rasterization it stages, so it has only the one in flight per thread that rasterizes.
+    static constexpr size_t maximum_staged_rasterizations_per_client = 16;
+    auto& staged = m_staged_rasterizations.ensure(client.web_content_client_id());
+    if (staged.contains(token) || staged.size() >= maximum_staged_rasterizations_per_client)
         return false;
-
-    auto* context = context_if_present(context_id);
-    if (!context)
+    auto rasterization = make<StagedRasterization>();
+    if (!rasterization->fonts.add_described_fonts_made_of_registered_typefaces(fonts, registered_typefaces))
         return false;
-
-    return apply_context_update_result(context_id, *context, context->async_scroll_by(position, delta));
+    Vector<u64> ids_of_image_frames;
+    ids_of_image_frames.ensure_capacity(image_frame_ids.size());
+    for (auto image_frame_id : image_frame_ids)
+        ids_of_image_frames.unchecked_append(image_frame_id.value());
+    if (!rasterization->image_frames.take_registered(ids_of_image_frames, client.registered_image_frames()))
+        return false;
+    rasterization->canvas_surfaces = OwnedCanvasSurfaces { m_canvas_surface_registry, client.canvas_surface_owner_id() };
+    rasterization->target_bitmap = move(target_bitmap);
+    staged.set(token, move(rasterization));
+    return true;
 }
 
-Web::Compositor::PendingAsyncScrollUpdates CompositorState::take_pending_async_scroll_updates(Web::Compositor::CompositorContextId context_id)
+CompositorState::StagedRasterization* CompositorState::staged_rasterization(WebContentClientId client, u64 token)
 {
-    auto* context = context_if_present(context_id);
-    VERIFY(context);
-
-    return context->take_pending_async_scroll_updates();
+    auto staged = m_staged_rasterizations.find(client);
+    if (staged == m_staged_rasterizations.end())
+        return nullptr;
+    auto rasterization = staged->value.find(token);
+    if (rasterization == staged->value.end())
+        return nullptr;
+    return rasterization->value.ptr();
 }
 
-void CompositorState::viewport_size_updated(Web::Compositor::CompositorContextId context_id, Gfx::IntSize viewport_size, Web::Compositor::WindowResizingInProgress window_resize_in_progress)
+bool CompositorState::staged_rasterization_has_resources(WebContentClientId client, u64 token, ReadonlySpan<u64> font_ids, ReadonlySpan<u64> image_frame_ids)
 {
-    auto* context = context_if_present(context_id);
-    if (!context)
+    auto* rasterization = staged_rasterization(client, token);
+    if (!rasterization)
+        return false;
+    for (auto id : font_ids) {
+        if (!rasterization->fonts.contains(Compositing::FontResourceId { id }))
+            return false;
+    }
+    for (auto id : image_frame_ids) {
+        if (!rasterization->image_frames.contains(Compositing::ImageFrameResourceId { id }))
+            return false;
+    }
+    return true;
+}
+
+// The largest frame WebContent rasterizes for an SVG image.
+static constexpr int max_rasterization_target_dimension = 16384;
+
+CanvasHost& CompositorState::canvas_host_of(WebContentClientId client_id)
+{
+    auto* client = web_content_client_if_present(client_id);
+    VERIFY(client);
+    return client->canvas_host();
+}
+
+void CompositorState::begin_canvas_2d_painting(WebContentClientId client_id, Compositing::CanvasId canvas_id, RustFFI::FfiCanvas2DPainter& painter)
+{
+    auto* client = web_content_client_if_present(client_id);
+    VERIFY(client);
+    VERIFY(!m_canvas_host_painting_2d_context);
+    m_canvas_host_painting_2d_context = &client->canvas_host();
+    auto& player = m_canvas_host_painting_2d_context->begin_2d_painting(canvas_id, client->registered_image_frames());
+    painter = {
+        .player = &player,
+        .play_command = [](void* player, Compositing::DisplayListCommandType command_type, ReadonlyBytes payload) { static_cast<Canvas2DCommandPlayer*>(player)->play_command(command_type, payload); },
+    };
+}
+
+bool CompositorState::end_canvas_2d_painting_reporting_whether_video_frames_were_sampled_on_gpu()
+{
+    return exchange(m_canvas_host_painting_2d_context, nullptr)->end_2d_painting_reporting_whether_video_frames_were_sampled_on_gpu();
+}
+
+bool CompositorState::begin_staged_rasterization(WebContentClientId client, u64 token, Compositing::RustFFI::FfiRasterPainter& painter)
+{
+    auto* rasterization = staged_rasterization(client, token);
+    if (!rasterization || !rasterization->target_bitmap.is_valid() || !rasterization->target_bitmap.bitmap())
+        return false;
+    auto& target = *rasterization->target_bitmap.bitmap();
+    if (target.format() != Gfx::BitmapFormat::BGRA8888 || target.alpha_type() != Gfx::AlphaType::Premultiplied) {
+        dbgln("Compositor: Not rasterizing display list from WebContent: Target bitmap is not BGRA8888 with premultiplied alpha");
+        return false;
+    }
+    if (target.width() > max_rasterization_target_dimension || target.height() > max_rasterization_target_dimension) {
+        dbgln("Compositor: Not rasterizing display list from WebContent: Target bitmap is too large");
+        return false;
+    }
+    __builtin_memset(target.scanline_u8(0), 0, target.size_in_bytes());
+    rasterization->target_surface = Gfx::PaintingSurface::wrap_bitmap(target);
+    rasterization->player = make<DisplayListPlayerSkia>(RefPtr<Gfx::SkiaBackendContext> {});
+    DisplayListPlayerSkia::CurrentVideoFrame current_video_frame;
+    if (auto web_content_client = m_web_content_clients.get(client); web_content_client.has_value()) {
+        current_video_frame = [this, &web_content_client = *web_content_client.value()](Media::VideoSinkHandle handle) {
+            return this->current_video_frame(web_content_client, handle);
+        };
+    }
+    painter = rasterization->player->begin_painting(*rasterization->target_surface, rasterization->fonts, &rasterization->image_frames, rasterization->raster_cache, &*rasterization->canvas_surfaces, move(current_video_frame));
+    return true;
+}
+
+void CompositorState::finish_staged_rasterization(WebContentClientId client, u64 token)
+{
+    auto staged = m_staged_rasterizations.find(client);
+    if (staged == m_staged_rasterizations.end())
         return;
-
-    context->viewport_size_updated(viewport_size, window_resize_in_progress);
-    resize_backing_stores_if_needed(context_id, *context);
-    if (context->should_shrink_backing_stores_after_resize())
-        schedule_backing_store_shrink(context_id, *context);
-}
-
-void CompositorState::set_display_metadata(Web::Compositor::CompositorContextId context_id, Optional<u64> display_id, double refresh_rate)
-{
-    auto* context = context_if_present(context_id);
-    if (!context)
+    auto rasterization = staged->value.take(token);
+    if (!rasterization.has_value())
         return;
-
-    VERIFY(refresh_rate == refresh_rate);
-    VERIFY(refresh_rate > 0);
-    VERIFY(refresh_rate < AK::Infinity<double>);
-
-    if (context->set_display_metadata(display_id, refresh_rate)) {
-        schedule_pending_present_frame(context_id, *context);
-        if (m_unpainted_video_update_timer)
-            m_unpainted_video_update_timer->set_interval(unpainted_video_update_interval_ms());
+    if (auto& player = (*rasterization)->player) {
+        player->end_painting();
+        DisplayListPlayerSkia::flush(*(*rasterization)->target_surface);
     }
 }
 
-void CompositorState::present_frame(Web::Compositor::CompositorContextId context_id, Gfx::IntRect viewport_rect, Gfx::IntRect damage_rect)
-{
-    auto* context = context_if_present(context_id);
-    VERIFY(context);
-    if (context->should_defer_main_thread_present_for_async_scroll()) {
-        dbgln_if(COMPOSITOR_DEBUG, "[Compositor] Main thread deferred present while async scroll is pending");
-        // NB: The in-flight compositor frame may have been rasterized before the
-        //     main thread installed its new display list. Preserve the present as
-        //     a full repaint so that it uses both the new list and the latest
-        //     compositor scroll state once presentation is unblocked.
-        schedule_present_frame(context_id, *context, viewport_rect);
-        return;
-    }
-    damage_rect.intersect({ {}, viewport_rect.size() });
-    schedule_present_frame(context_id, *context, ContextState::PendingFrame { viewport_rect, damage_rect });
+namespace {
+
+struct VideoFrameForRust {
+    AK_ALLOC_WITH_KMALLOC;
+
+    NonnullRefPtr<Media::VideoFrame> frame;
+};
+
 }
 
-void CompositorState::present_frame(Web::Compositor::CompositorContextId context_id, ContextState& context, ContextState::PendingFrame pending_frame)
+static RustFFI::FfiVideoColorMetadata ffi_video_color_metadata_of(Media::ColorMetadata const& color_metadata)
 {
-    auto composited_context_resolver = resolver_for(context_id);
-    auto prepared_frame = context.prepare_frame(*m_display_list_player, pending_frame, &composited_context_resolver);
-    if (!prepared_frame.has_value())
-        return;
+    auto const& cicp = color_metadata.cicp;
+    RustFFI::FfiVideoColorMetadata metadata {};
+    metadata.color_primaries = to_underlying(cicp.color_primaries());
+    metadata.transfer_characteristics = to_underlying(cicp.transfer_characteristics());
+    metadata.matrix_coefficients = to_underlying(cicp.matrix_coefficients());
+    if (auto const& volume = color_metadata.mastering_display_color_volume; volume.has_value()) {
+        metadata.has_mastering_display_color_volume = true;
+        metadata.mastering_display_color_volume = {
+            .red = { volume->red.x, volume->red.y },
+            .green = { volume->green.x, volume->green.y },
+            .blue = { volume->blue.x, volume->blue.y },
+            .white_point = { volume->white_point.x, volume->white_point.y },
+            .maximum_luminance = volume->maximum_luminance,
+            .minimum_luminance = volume->minimum_luminance,
+        };
+    }
+    if (auto const& information = color_metadata.content_light_level_information; information.has_value()) {
+        metadata.has_content_light_level_information = true;
+        metadata.content_light_level_information = {
+            .maximum_content_light_level = information->maximum_content_light_level,
+            .maximum_frame_average_light_level = information->maximum_frame_average_light_level,
+        };
+    }
+    return metadata;
+}
 
-    m_pending_async_presents.append(context_id, pending_frame.viewport_rect, pending_frame.damage_rect, prepared_frame->bitmap_id);
-    auto* pending_present = &m_pending_async_presents.last();
+void CompositorState::report_live_content(Web::CompositorContextId context_id, ReadonlySpan<u64> canvas_ids, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*))
+{
+    auto& context = presented_context(context_id);
+    auto& raster_targets = context.raster_targets;
 
-    auto& event_loop = Core::EventLoop::current();
-    auto self = NonnullRefPtr { *this };
-    m_display_list_player->flush_async(*prepared_frame->rendered_surface, [self = move(self), &event_loop, pending_present] {
-        event_loop.deferred_invoke([self = move(self), pending_present] {
-            self->did_finish_async_present(*pending_present);
+    // The surfaces are lent for the call.
+    Vector<RefPtr<PresentableSurface>> canvas_surfaces;
+    canvas_surfaces.ensure_capacity(canvas_ids.size());
+    Vector<RustFFI::FfiCanvasContent> canvases;
+    canvases.ensure_capacity(canvas_ids.size());
+    for (auto id : canvas_ids) {
+        Compositing::CanvasId canvas_id { id };
+        canvas_surfaces.unchecked_append(raster_targets.canvas_surfaces().presentable_canvas_surface(canvas_id));
+        canvases.unchecked_append({
+            .id = id,
+            .content_generation = raster_targets.canvas_surfaces().canvas_content_generation(canvas_id),
+            .presentable_surface = canvas_surfaces.last().ptr(),
         });
-    });
-    context.did_submit_prepared_frame(pending_frame.viewport_rect);
-    schedule_gpu_completion_check();
-}
-
-void CompositorState::schedule_present_frame(Web::Compositor::CompositorContextId context_id, ContextState& context, ContextState::PendingFrame pending_frame)
-{
-    context.queue_present_frame(pending_frame);
-    schedule_pending_present_frame(context_id, context);
-}
-
-void CompositorState::schedule_present_frame(Web::Compositor::CompositorContextId context_id, ContextState& context, Gfx::IntRect viewport_rect)
-{
-    schedule_present_frame(context_id, context, ContextState::PendingFrame {
-                                                    .viewport_rect = viewport_rect,
-                                                    .damage_rect = { {}, viewport_rect.size() },
-                                                });
-}
-
-void CompositorState::schedule_pending_present_frame(Web::Compositor::CompositorContextId context_id, ContextState& context)
-{
-    if (!context.presents_to_client()) {
-        schedule_containing_context_present(context);
-        // A nested context is presented through its containing context, but its
-        // own async animations still need a vsync source. The containing frame
-        // may already be up to date (and therefore not schedule a new present),
-        // so explicitly keep the effective display's scheduler ticking while
-        // a nested smooth scroll is active.
-        if (context.has_active_smooth_scroll_animations())
-            vsync_scheduler_for_display(display_id_for_context(context)).schedule(display_refresh_rate_for_context(context));
-        return;
     }
-
-    schedule_pending_present_frame_on_vsync(context_id, context);
-}
-
-void CompositorState::schedule_pending_present_frame_on_vsync(Web::Compositor::CompositorContextId, ContextState& context)
-{
-    context.mark_pending_present_frame_scheduled();
-    vsync_scheduler_for_display(context.display_id()).schedule(context.display_refresh_rate());
-}
-
-void CompositorState::schedule_containing_context_present(ContextState& context)
-{
-    auto parent_context_id = context.parent_context_id();
-    if (!parent_context_id.has_value())
-        return;
-
-    auto* parent_context = context_if_present(*parent_context_id);
-    VERIFY(parent_context);
-    present_current_frame(*parent_context_id, *parent_context);
-}
-
-void CompositorState::schedule_pending_present_frame_if_unblocked(Web::Compositor::CompositorContextId context_id, ContextState& context)
-{
-    if (!context.can_schedule_pending_present_frame_if_unblocked())
-        return;
-
-    schedule_pending_present_frame(context_id, context);
-}
-
-VSyncScheduler& CompositorState::vsync_scheduler_for_display(Optional<u64> display_id)
-{
-    return *m_vsync_schedulers_by_display.ensure(display_id, [this, display_id] {
-        return create_vsync_scheduler(display_id, [this, display_id] {
-            present_pending_frames_on_vsync(display_id);
+    Vector<RustFFI::FfiVideoSinkContent> video_sinks;
+    video_sinks.ensure_capacity(raster_targets.drawn_video_sinks().size());
+    for (auto handle : raster_targets.drawn_video_sinks()) {
+        auto frame = current_video_frame(context.web_content_client, handle);
+        RustFFI::FfiCppObject frame_object {};
+        void* frame_surface = nullptr;
+        RustFFI::FfiVideoColorMetadata frame_color {};
+        Optional<Gfx::AlphaType> frame_alpha_type;
+        // The window server shows one surface, so it cannot show a frame whose alpha is in another.
+        auto frame_has_surface = frame && frame->surface() && !frame->attached_alpha().has_value();
+        if (frame) {
+            frame_object.object = make<VideoFrameForRust>(*frame).leak_ptr();
+            frame_object.destroy = [](void* object) { delete static_cast<VideoFrameForRust*>(object); };
+#ifdef AK_OS_MACOS
+            // The frame holds its surface, so the IOSurface lives as long as the frame.
+            if (frame_has_surface)
+                frame_surface = frame->surface()->io_surface().core_foundation_pointer();
+#endif
+            frame_color = ffi_video_color_metadata_of(frame->color_metadata());
+            frame_alpha_type = frame->alpha_type();
+        }
+        video_sinks.unchecked_append({
+            .handle = handle.value(),
+            .frame_id = frame ? frame->id() : 0,
+            .frame_has_surface = frame_has_surface,
+            .frame = frame_object,
+            .frame_surface = frame_surface,
+            .frame_visible_size = frame ? frame->size().to_type<int>() : Gfx::IntSize {},
+            .frame_color = frame_color,
+            .frame_has_alpha = frame_alpha_type.has_value(),
+            .frame_alpha_is_premultiplied = frame_alpha_type == Gfx::AlphaType::Premultiplied,
         });
-    });
-}
-
-void CompositorState::present_pending_frames_on_vsync(Optional<u64> display_id)
-{
-    update_video_sinks_for_display(display_id);
-
-    auto now = MonotonicTime::now();
-    for (auto& context_entry : m_contexts) {
-        auto context_id = context_entry.key;
-        auto& context = *context_entry.value;
-        auto has_active_smooth_scroll_animation_on_display = context.has_active_smooth_scroll_animations() && display_id_for_context(context) == display_id;
-        if (!context.has_pending_present_frame_scheduled_on(display_id) && !has_active_smooth_scroll_animation_on_display)
-            continue;
-
-        if (auto animation_frame = context.advance_smooth_scroll_animations(now); animation_frame.has_value())
-            context.queue_present_frame({
-                .viewport_rect = *animation_frame,
-                .damage_rect = { {}, animation_frame->size() },
+    }
+    Vector<RustFFI::FfiImageFrameContent> image_frames;
+    raster_targets.image_frames().for_each([&](auto id, auto const& image_frame) {
+        auto pixel_generation = image_frame.generation_of_replaced_pixels();
+        auto const* gain_map = image_frame.frame().gain_map();
+        bool has_gain_map = gain_map && gain_map->metadata.base_hdr_headroom < gain_map->metadata.alternate_hdr_headroom;
+        if (pixel_generation.has_value() || has_gain_map) {
+            image_frames.append({
+                .id = id.value(),
+                .pixel_generation = pixel_generation.value_or(NumericLimits<u64>::max()),
+                .gain_map_headroom = has_gain_map ? AK::exp2(gain_map->metadata.alternate_hdr_headroom) : 1.f,
             });
-
-        auto pending_present_frame = context.take_pending_present_frame_if_unblocked();
-        if (!pending_present_frame.has_value()) {
-            has_active_smooth_scroll_animation_on_display = context.has_active_smooth_scroll_animations() && display_id_for_context(context) == display_id;
-            if (context.has_pending_present_frame_scheduled_on(display_id) || has_active_smooth_scroll_animation_on_display)
-                vsync_scheduler_for_display(display_id).schedule(display_refresh_rate_for_context(context));
-            continue;
         }
-        if (context.has_active_smooth_scroll_animations())
-            schedule_present_frame(context_id, context, pending_present_frame->viewport_rect);
-        present_frame(context_id, context, *pending_present_frame);
-    }
+    });
+
+    RustFFI::FfiLiveContent content {
+        .canvases = canvases.span(),
+        .video_sinks = video_sinks.span(),
+        .image_frames = image_frames.span(),
+    };
+    receive(receiver, &content);
 }
 
-bool CompositorState::request_screenshot(Web::Compositor::CompositorContextId context_id, Gfx::ShareableBitmap& target_bitmap)
+bool CompositorState::window_server_gpu_device([[maybe_unused]] RustFFI::FfiWindowServerGpuDevice& device)
 {
-    auto* context = context_if_present(context_id);
-    VERIFY(context);
-
-    if (!context->can_paint_screenshot(target_bitmap))
+#ifdef USE_DIRECTX
+    auto skia_backend_context = Gfx::SkiaBackendContext::the_main_thread_context();
+    if (!skia_backend_context || !skia_backend_context->sk_context() || skia_backend_context->sk_context()->backend() != GrBackendApi::kDirect3D)
         return false;
-
-    auto composited_context_resolver = resolver_for(context_id);
-    context->paint_screenshot(*m_display_list_player, target_bitmap, &composited_context_resolver);
+    auto& direct3d_context = skia_backend_context->direct3d_context();
+    device.adapter = direct3d_context.adapter();
+    device.queue = direct3d_context.queue();
+    device.backend_context = skia_backend_context.ptr();
     return true;
+#else
+    return false;
+#endif
 }
 
-void CompositorState::presented_bitmap_ready_to_paint(Web::Compositor::CompositorContextId context_id, i32 bitmap_id)
+Gfx::PaintingSurface const* CompositorState::wrap_d3d12_resource_as_surface([[maybe_unused]] void* resource, [[maybe_unused]] Gfx::IntSize size)
 {
-    auto* context = context_if_present(context_id);
-    if (!context)
-        return;
-
-    if (!context->acknowledge_presented_bitmap(bitmap_id))
-        return;
-
-    schedule_pending_present_frame_if_unblocked(context_id, *context);
-}
-
-void CompositorState::did_finish_async_present(PendingAsyncPresent& pending_present)
-{
-    auto pending_present_iterator = m_pending_async_presents.begin();
-    for (; pending_present_iterator != m_pending_async_presents.end(); ++pending_present_iterator) {
-        if (&*pending_present_iterator == &pending_present)
-            break;
+#ifdef USE_DIRECTX
+    auto skia_backend_context = Gfx::SkiaBackendContext::the_main_thread_context();
+    if (!skia_backend_context)
+        return nullptr;
+    auto surface = Gfx::PaintingSurface::create_over_swap_chain_buffer(skia_backend_context.release_nonnull(), resource, size);
+    if (surface.is_error()) {
+        dbgln("Compositor: {}", surface.error());
+        return nullptr;
     }
-    VERIFY(pending_present_iterator != m_pending_async_presents.end());
+    return &surface.release_value().leak_ref();
+#else
+    return nullptr;
+#endif
+}
 
-    auto context_id = pending_present.context_id;
-    auto viewport_rect = pending_present.viewport_rect;
-    auto damage_rect = pending_present.damage_rect;
-    auto bitmap_id = pending_present.bitmap_id;
-    auto was_cancelled = pending_present.was_cancelled;
-    (void)m_pending_async_presents.remove(pending_present_iterator);
-    if (m_pending_async_presents.is_empty() && m_gpu_completion_timer)
+static void flush_surface_for_presentation([[maybe_unused]] Gfx::PaintingSurface& surface)
+{
+#ifdef USE_DIRECTX
+    surface.flush_for_presentation();
+#endif
+}
+
+void CompositorState::finish_gpu_work()
+{
+#ifdef USE_DIRECTX
+    if (auto skia_backend_context = Gfx::SkiaBackendContext::the_main_thread_context(); skia_backend_context && skia_backend_context->sk_context())
+        skia_backend_context->sk_context()->flushAndSubmit(GrSyncCpu::kYes);
+#endif
+}
+
+u64 CompositorState::submit_frame(Gfx::PaintingSurface* surface)
+{
+    auto token = m_next_gpu_work_token++;
+    m_gpu_work_in_flight.set(token);
+    auto& event_loop = Core::EventLoop::current();
+    auto did_finish = [self = NonnullRefPtr { *this }, &event_loop, token] {
+        if (self->m_frame_being_submitted == token)
+            self->m_frame_submitted_with_no_gpu_work_in_flight = token;
+        event_loop.deferred_invoke([self, token] {
+            self->gpu_work_finished(token);
+        });
+    };
+    // A flush that finds no GPU work to submit, with none submitted before still in flight, finishes before it returns.
+    m_frame_being_submitted = token;
+    if (surface)
+        DisplayListPlayerSkia::flush_async(*surface, move(did_finish));
+    else if (m_skia_backend_context)
+        m_skia_backend_context->flush_and_submit_async(move(did_finish));
+    else
+        did_finish();
+    m_frame_being_submitted = {};
+    if (m_frame_submitted_with_no_gpu_work_in_flight != token)
+        schedule_gpu_completion_check();
+    return token;
+}
+
+void CompositorState::gpu_work_finished(u64 token)
+{
+    m_gpu_work_in_flight.remove(token);
+    if (m_gpu_work_in_flight.is_empty() && m_gpu_completion_timer)
         m_gpu_completion_timer->stop();
-
-    if (was_cancelled)
-        return;
-
-    auto* context = context_if_present(context_id);
-    VERIFY(context);
-
-    context->did_finish_gpu_present(bitmap_id);
-    if (context->presents_to_client()) {
-        VERIFY(m_client);
-        m_client->did_present_frame(context_id, viewport_rect, damage_rect, bitmap_id);
-    }
-    resize_backing_stores_if_needed(context_id, *context);
-    if (auto parent_context_id = context->parent_context_id(); parent_context_id.has_value()) {
-        auto* parent_context = context_if_present(*parent_context_id);
-        VERIFY(parent_context);
-        present_current_frame(*parent_context_id, *parent_context);
-    }
-
-    schedule_pending_present_frame_if_unblocked(context_id, *context);
+    RustFFI::compositor_core_gpu_work_finished(m_core, token, now_nanoseconds());
 }
 
-void CompositorState::cancel_pending_async_presents_for_context(Web::Compositor::CompositorContextId context_id)
+void CompositorState::hand_off_once_gpu_work_is_scheduled(u64 token)
 {
-    for (auto& pending_present : m_pending_async_presents) {
-        if (pending_present.context_id == context_id)
-            pending_present.was_cancelled = true;
-    }
+    // The frame waits for no GPU work, and is delivered as finished on the next turn of the event loop.
+    if (m_frame_submitted_with_no_gpu_work_in_flight == token)
+        return;
+#if defined(AK_OS_MACOS) || (defined(AK_OS_WINDOWS) && defined(USE_DIRECTX))
+    auto& event_loop = Core::EventLoop::current();
+    auto deliver = [self = NonnullRefPtr { *this }, &event_loop, token] {
+        event_loop.deferred_invoke([self, token] {
+            RustFFI::compositor_core_frame_ready_for_hand_off(self->m_core, token, now_nanoseconds());
+        });
+    };
+#endif
+#ifdef AK_OS_MACOS
+    // The window server's reads of an IOSurface wait for GPU work that is already scheduled to write it.
+    m_skia_backend_context->metal_context().when_committed_work_is_scheduled(move(deliver));
+#elif defined(AK_OS_WINDOWS) && defined(USE_DIRECTX)
+    deliver();
+#else
+    VERIFY_NOT_REACHED();
+#endif
+}
+
+void CompositorState::release_store_later(Web::CompositorContextId context_id, i32 bitmap_id)
+{
+    Core::deferred_invoke([self = NonnullRefPtr { *this }, context_id, bitmap_id] {
+        self->presented_bitmap_ready_to_paint(context_id, bitmap_id);
+    });
+}
+
+static void log_presented_frame(u64 page_id, Gfx::IntRect damage)
+{
+    auto* log = Core::StatsLog::the();
+    if (!log)
+        return;
+    JsonObject data;
+    data.set("page_id"sv, page_id);
+    data.set("changed"sv, !damage.is_empty());
+    data.set("damage_x"sv, damage.x());
+    data.set("damage_y"sv, damage.y());
+    data.set("damage_width"sv, damage.width());
+    data.set("damage_height"sv, damage.height());
+    log->event("frame"sv, move(data));
 }
 
 void CompositorState::schedule_gpu_completion_check()
 {
-    if (!m_skia_backend_context)
+    if (!m_skia_backend_context || m_gpu_work_in_flight.is_empty())
         return;
-    VERIFY(!m_pending_async_presents.is_empty());
-
+#ifdef USE_DIRECTX
+    if (m_gpu_completion_fence) {
+        m_gpu_completion_fence->signal_once_submitted_work_completes();
+        return;
+    }
+#endif
     if (!m_gpu_completion_timer) {
-        m_gpu_completion_timer = Core::Timer::create_repeating(gpu_completion_check_interval_ms, [this] {
+        m_gpu_completion_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(gpu_completion_check_interval_ms), [this] {
             check_gpu_completions();
         });
     }
@@ -731,7 +1434,7 @@ void CompositorState::schedule_gpu_completion_check()
 
 void CompositorState::check_gpu_completions()
 {
-    if (m_pending_async_presents.is_empty()) {
+    if (m_gpu_work_in_flight.is_empty()) {
         if (m_gpu_completion_timer)
             m_gpu_completion_timer->stop();
         return;
@@ -740,145 +1443,297 @@ void CompositorState::check_gpu_completions()
     if (m_skia_backend_context)
         m_skia_backend_context->check_async_work_completion();
 
-    if (m_pending_async_presents.is_empty() && m_gpu_completion_timer)
+    if (m_gpu_work_in_flight.is_empty() && m_gpu_completion_timer)
         m_gpu_completion_timer->stop();
 }
 
-ContextState* CompositorState::context_if_present(Web::Compositor::CompositorContextId context_id)
+VSyncScheduler& CompositorState::vsync_scheduler_for_display(Optional<u64> display_id)
 {
-    auto it = m_contexts.find(context_id);
-    if (it == m_contexts.end())
-        return nullptr;
-    return it->value.ptr();
-}
-
-ContextState const* CompositorState::context_if_present(Web::Compositor::CompositorContextId context_id) const
-{
-    auto it = m_contexts.find(context_id);
-    if (it == m_contexts.end())
-        return nullptr;
-    return it->value.ptr();
-}
-
-void CompositorState::clear_parent_context(ContextState& context)
-{
-    auto parent_context_id = context.parent_context_id();
-    if (!parent_context_id.has_value())
-        return;
-
-    context.set_parent_context({});
-    auto* parent_context = context_if_present(*parent_context_id);
-    if (!parent_context)
-        return;
-    present_current_frame(*parent_context_id, *parent_context);
-}
-
-CompositedContextResolver CompositorState::resolver_for(Web::Compositor::CompositorContextId parent_context_id)
-{
-    return [this, parent_context_id](Web::Compositor::CompositorContextId child_context_id) {
-        return resolve_composited_context(parent_context_id, child_context_id);
-    };
-}
-
-RefPtr<Gfx::PaintingSurface> CompositorState::resolve_composited_context(Web::Compositor::CompositorContextId parent_context_id, Web::Compositor::CompositorContextId child_context_id)
-{
-    auto* child_context = context_if_present(child_context_id);
-    if (!child_context)
-        return nullptr;
-    auto child_parent_context_id = child_context->parent_context_id();
-    if (!child_parent_context_id.has_value() || *child_parent_context_id != parent_context_id)
-        return nullptr;
-
-    if (child_context->needs_rasterization()) {
-        auto composited_context_resolver = resolver_for(child_context_id);
-        Web::Painting::DisplayListPlayerSkia display_list_player { m_skia_backend_context };
-        child_context->present_synchronously(display_list_player, &composited_context_resolver);
-    }
-
-    return child_context->latest_rendered_surface();
-}
-
-void CompositorState::resize_backing_stores_if_needed(Web::Compositor::CompositorContextId context_id, ContextState& context)
-{
-    if (auto publication = context.resize_backing_stores_if_needed(m_skia_backend_context, gpu_sharing_for_client()); publication.has_value()) {
-        publish_backing_stores(context_id, context, publication.release_value());
-        present_current_frame(context_id, context);
-    }
-}
-
-BackingStoreManager::GpuSharing CompositorState::gpu_sharing_for_client() const
-{
-#ifdef USE_DIRECTX
-    // Shared Direct3D textures can only be opened by the client if it presents on the same adapter.
-    if (!m_skia_backend_context || m_client_gpu_presentation_adapter_luid != m_skia_backend_context->direct3d_context().adapter_luid())
-        return BackingStoreManager::GpuSharing::Disallowed;
-#endif
-    return BackingStoreManager::GpuSharing::Allowed;
-}
-
-void CompositorState::set_client_gpu_presentation_capability(bool supported, u64 adapter_luid)
-{
-    Optional<u64> new_adapter_luid;
-    if (supported)
-        new_adapter_luid = adapter_luid;
-    if (m_client_gpu_presentation_adapter_luid == new_adapter_luid)
-        return;
-    m_client_gpu_presentation_adapter_luid = new_adapter_luid;
-
-    // Reallocate the backing stores of every presenting context so they match the new capability.
-    for (auto& context_entry : m_contexts) {
-        auto& context = *context_entry.value;
-        if (!context.presents_to_client())
-            continue;
-        context.invalidate_backing_stores();
-        resize_backing_stores_if_needed(context_entry.key, context);
-    }
-}
-
-void CompositorState::schedule_backing_store_shrink(Web::Compositor::CompositorContextId context_id, ContextState& context)
-{
-    context.schedule_backing_store_shrink([this, context_id] {
-        shrink_backing_stores_after_resize(context_id);
+    return *m_vsync_schedulers_by_display.ensure(display_id, [this, display_id] {
+        return create_vsync_scheduler(display_id, [this, display_id](MonotonicTime frame_time) {
+            RustFFI::compositor_core_vsync(m_core, display_id.has_value(), display_id.value_or(0), frame_time.nanoseconds(), now_nanoseconds());
+        });
     });
 }
 
-void CompositorState::shrink_backing_stores_after_resize(Web::Compositor::CompositorContextId context_id)
-{
-    auto* context = context_if_present(context_id);
-    if (!context)
-        return;
+namespace {
 
-    context->finish_window_resize();
-    resize_backing_stores_if_needed(context_id, *context);
+struct VideoFrameImageForRust {
+    AK_ALLOC_WITH_KMALLOC;
+
+    sk_sp<SkImage> image;
+};
+
+struct ConvertedPixelsForRust {
+    AK_ALLOC_WITH_KMALLOC;
+
+    ByteBuffer buffer;
+};
+
+// NB: `ExportFormat` of libcompositing_rust lists the formats in this order.
+static_assert(to_underlying(Gfx::ExportFormat::Luminance8) == 0);
+static_assert(to_underlying(Gfx::ExportFormat::Red8) == 3);
+static_assert(to_underlying(Gfx::ExportFormat::RGBA8888) == 9);
+static_assert(to_underlying(Gfx::ExportFormat::RGBA32F) == 16);
+
+struct SharedMemoryMapping {
+    AK_ALLOC_WITH_KMALLOC;
+
+    explicit SharedMemoryMapping(Core::AnonymousBuffer buffer)
+        : buffer(move(buffer))
+    {
+    }
+
+    Core::AnonymousBuffer buffer;
+};
+
 }
 
-void CompositorState::present_current_frame(Web::Compositor::CompositorContextId context_id, ContextState& context)
+static CompositorState& state_of(void* host)
 {
-    // A queued frame already captures the newest viewport rect and will pick up
-    // the updated resource when the outstanding bitmap is acknowledged.
-    auto frame_to_present = context.current_frame_rect_to_present();
-    if (frame_to_present.has_value())
-        schedule_present_frame(context_id, context, *frame_to_present);
+    return *static_cast<CompositorState*>(host);
 }
 
-bool CompositorState::apply_context_update_result(
-    Web::Compositor::CompositorContextId context_id,
-    ContextState& context,
-    ContextState::ContextUpdateResult const& result)
+static SkCanvas& canvas_of(Gfx::PaintingSurface const* surface)
 {
-    if (result.frame_to_present.has_value())
-        schedule_present_frame(context_id, context, *result.frame_to_present);
-    if (result.should_request_rendering_update)
-        context.request_rendering_update();
-    return result.accepted;
+    return surface->canvas();
 }
 
-void CompositorState::publish_backing_stores(Web::Compositor::CompositorContextId context_id, ContextState& context, BackingStoreManager::Publication&& publication)
+static Gfx::PaintingSurface& mutable_surface(Gfx::PaintingSurface const* surface)
 {
-    VERIFY(m_client);
-    VERIFY(context.presents_to_client());
+    return const_cast<Gfx::PaintingSurface&>(*surface);
+}
 
-    m_client->did_allocate_backing_stores(context_id, move(publication.bitmap_ids), move(publication.shared_images));
+static Optional<u64> display_of(bool has_display_id, u64 display_id)
+{
+    if (!has_display_id)
+        return {};
+    return display_id;
+}
+
+static MonotonicTime time_of(i64 nanoseconds)
+{
+    return MonotonicTime {} + AK::Duration::from_nanoseconds(nanoseconds);
+}
+
+RustFFI::FfiCompositorCoreHost CompositorState::core_host(CompositorState& state)
+{
+    return {
+        .host = &state,
+        .post_message_to_web_content = [](void* host, u64 client_id, ReadonlyBytes bytes, ReadonlySpan<IPC::RawAttachment> attachments) {
+            auto buffer = IPC::adopt_encoded_message(bytes, attachments);
+            if (auto* client = state_of(host).web_content_client_if_present(WebContentClientId { client_id }))
+                (void)client->post_message(buffer); },
+        .post_message_to_render_clock_of_web_content = [](void* host, u64 client_id, ReadonlyBytes bytes, ReadonlySpan<IPC::RawAttachment> attachments) {
+            auto buffer = IPC::adopt_encoded_message(bytes, attachments);
+            if (auto* client = state_of(host).web_content_client_if_present(WebContentClientId { client_id }))
+                client->post_message_to_render_clock(buffer); },
+        .post_message_to_presentation = [](void* host, u64 presentation_id, ReadonlyBytes bytes, ReadonlySpan<IPC::RawAttachment> attachments) {
+            auto buffer = IPC::adopt_encoded_message(bytes, attachments);
+            if (auto* presentation = state_of(host).presentation_if_present(PresentationId { presentation_id }))
+                (void)presentation->post_message(buffer); },
+        .set_timer = [](void* host, u64 timer_number, i64 delay_nanoseconds) {
+            auto& state = state_of(host);
+            auto delay = AK::Duration::from_nanoseconds(delay_nanoseconds);
+            auto& timer = state.m_timers.ensure(timer_number, [&] {
+                return Core::Timer::create_single_shot(delay, [&state, timer_number] {
+                    RustFFI::compositor_core_timer_fired(state.m_core, timer_number, now_nanoseconds());
+                });
+            });
+            timer->restart(delay); },
+        .cancel_timer = [](void* host, u64 timer_number) {
+            if (auto timer = state_of(host).m_timers.get(timer_number); timer.has_value())
+                (*timer)->stop(); },
+        .destroy_timer = [](void* host, u64 timer_number) {
+            auto timer = state_of(host).m_timers.take(timer_number);
+            if (!timer.has_value())
+                return;
+            (*timer)->stop();
+            // NB: The timer may be the one whose callback is running.
+            Core::deferred_invoke([timer = timer.release_value()] { }); },
+        .shape_overlay_label = [](void* host, u64 context_id, bool has_font_family, ReadonlyBytes font_family, float font_size_in_points, double device_pixel_ratio, ReadonlyBytes text, void* receiver, void (*receive)(void*, RustFFI::FfiOverlayLabel const*)) {
+            auto* context = state_of(host).presented_context_if_present(Web::CompositorContextId { context_id });
+            if (!context)
+                return;
+            Optional<StringView> font_family_view;
+            if (has_font_family)
+                font_family_view = StringView { font_family };
+            context->raster_targets.shape_overlay_label(font_family_view, font_size_in_points, device_pixel_ratio, StringView { text }, receiver, receive); },
+    };
+}
+
+RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
+{
+    using Context = Web::CompositorContextId;
+    return {
+        .host = &state,
+        .create_surface = [](void* host, Gfx::IntSize size, Gfx::PaintingSurface const* like, bool inherits_lcd_text, RustFFI::PixelRange pixel_range) -> Gfx::PaintingSurface const* {
+            auto skia_backend_context = like ? like->skia_backend_context() : state_of(host).m_skia_backend_context;
+            auto text_antialiasing = Gfx::PaintingSurface::TextAntialiasing::Grayscale;
+            if (inherits_lcd_text && like && canvas_of(like).getBaseProps().pixelGeometry() != kUnknown_SkPixelGeometry)
+                text_antialiasing = Gfx::PaintingSurface::TextAntialiasing::LCD;
+            auto surface = Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context, {}, text_antialiasing, static_cast<Gfx::PixelRange>(pixel_range));
+            if (surface.is_error())
+                return nullptr;
+            return &surface.release_value().leak_ref();
+        },
+        .surface_save = [](Gfx::PaintingSurface const* surface) { return canvas_of(surface).save(); },
+        .surface_restore_to_count = [](Gfx::PaintingSurface const* surface, i32 count) { canvas_of(surface).restoreToCount(count); },
+        .surface_translate = [](Gfx::PaintingSurface const* surface, float x, float y) { canvas_of(surface).translate(x, y); },
+        .surface_scale = [](Gfx::PaintingSurface const* surface, float x, float y) { canvas_of(surface).scale(x, y); },
+        .surface_clip_rect = [](Gfx::PaintingSurface const* surface, Gfx::IntRect rect) { canvas_of(surface).clipIRect(SkIRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height())); },
+        .surface_clear = [](Gfx::PaintingSurface const* surface, Gfx::Color color) { canvas_of(surface).clear(Gfx::to_skia_color(color)); },
+        .surface_draw_surface = [](Gfx::PaintingSurface const* target, Gfx::PaintingSurface const* source, Gfx::IntRect source_rect, Gfx::IntRect target_rect, RustFFI::SurfaceBlend blend, RustFFI::SurfaceSampling sampling) {
+            auto image = source->sk_image_snapshot<sk_sp<SkImage>>();
+            if (!image)
+                return false;
+            SkPaint paint;
+            paint.setBlendMode(blend == RustFFI::SurfaceBlend::Source ? SkBlendMode::kSrc : SkBlendMode::kSrcOver);
+            // Only tiles are drawn filtered.
+            Gfx::draw_tile_image_rect(canvas_of(target), *image, Gfx::to_skia_rect(source_rect), Gfx::to_skia_rect(target_rect), sampling == RustFFI::SurfaceSampling::Linear, paint);
+            return true; },
+        .flush_surface = [](Gfx::PaintingSurface const* surface) { DisplayListPlayerSkia::flush(mutable_surface(surface)); },
+        .begin_painting = [](void* host, u64 context_id, Gfx::PaintingSurface const* surface, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom, Compositing::RustFFI::FfiRasterPainter* painter) { *painter = state_of(host).begin_painting(Context { context_id }, mutable_surface(surface), resources, allows_lcd_text, gain_map_headroom); },
+        .end_painting = [](void* host) { state_of(host).end_painting(); },
+        .create_store = [](void* host, u64 context_id, RustFFI::StoreKind kind, Gfx::IntSize size, RustFFI::FfiNewStore* new_store) { return state_of(host).create_store(Context { context_id }, kind, size, *new_store); },
+        .publish_stores = [](void* host, u64 presentation_id, u64 context_id, bool added, ReadonlySpan<i32> bitmap_ids, ReadonlySpan<void*> images) { state_of(host).publish_stores(PresentationId { presentation_id }, Context { context_id }, added, bitmap_ids, images); },
+        .retire_published_stores = [](void* host, u64 presentation_id, u64 context_id, ReadonlySpan<i32> bitmap_ids) { state_of(host).retire_published_stores(PresentationId { presentation_id }, Context { context_id }, bitmap_ids); },
+        .create_presentable_surface = [](void*, Gfx::IntSize size, Gfx::PaintingSurface const* like, RustFFI::PixelRange pixel_range) -> PresentableSurface const* {
+            auto surface = PresentableSurfacePool::create_surface(size, like->skia_backend_context(), static_cast<Gfx::PixelRange>(pixel_range));
+            if (surface.is_error())
+                return nullptr;
+            return &surface.release_value().leak_ref();
+        },
+        .set_iosurface_content_headroom = []([[maybe_unused]] void* iosurface, [[maybe_unused]] float headroom) {
+#ifdef AK_OS_MACOS
+            Core::IOSurfaceHandle::from_ref(iosurface).set_content_headroom(headroom);
+#endif
+        },
+        .live_content = [](void* host, u64 context_id, ReadonlySpan<u64> canvas_ids, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*)) { state_of(host).report_live_content(Context { context_id }, canvas_ids, receiver, receive); },
+        .submit_frame = [](void* host, u64, Gfx::PaintingSurface const* surface) { return state_of(host).submit_frame(const_cast<Gfx::PaintingSurface*>(surface)); },
+        .hand_off_once_gpu_work_is_scheduled = [](void* host, u64 token) { state_of(host).hand_off_once_gpu_work_is_scheduled(token); },
+        .window_server_gpu_device = [](void* host, RustFFI::FfiWindowServerGpuDevice* device) { return state_of(host).window_server_gpu_device(*device); },
+        .wrap_d3d12_resource_as_surface = [](void* host, void* resource, Gfx::IntSize size) { return state_of(host).wrap_d3d12_resource_as_surface(resource, size); },
+        .flush_surface_for_presentation = [](Gfx::PaintingSurface const* surface) { flush_surface_for_presentation(mutable_surface(surface)); },
+        .finish_gpu_work = [](void* host) { state_of(host).finish_gpu_work(); },
+        .log_presented_frame = [](void*, u64 page_id, Gfx::IntRect damage_rect) { log_presented_frame(page_id, damage_rect); },
+        .release_store_later = [](void* host, u64 context_id, i32 bitmap_id) { state_of(host).release_store_later(Context { context_id }, bitmap_id); },
+        .request_vsync = [](void* host, bool has_display_id, u64 display_id, double refresh_rate) { state_of(host).vsync_scheduler_for_display(display_of(has_display_id, display_id)).schedule(refresh_rate); },
+        .most_recent_tick_time = [](void* host, bool has_display_id, u64 display_id, i64 now_nanoseconds, double refresh_rate, i64* tick_time_nanoseconds) {
+            auto tick_time = state_of(host).vsync_scheduler_for_display(display_of(has_display_id, display_id)).most_recent_tick_time(time_of(now_nanoseconds), refresh_rate);
+            if (!tick_time.has_value())
+                return false;
+            *tick_time_nanoseconds = tick_time->nanoseconds();
+            return true; },
+        .did_receive_input_that_next_frame_shows = [](void* host, bool has_display_id, u64 display_id) { state_of(host).vsync_scheduler_for_display(display_of(has_display_id, display_id)).did_receive_input_that_next_frame_shows(); },
+        .update_video_sinks = [](void* host, void* receiver, void (*receive)(void*, ReadonlySpan<u64>)) {
+            auto& state = state_of(host);
+            Vector<u64> contexts_with_new_video_frames;
+            {
+                TemporaryChange collecting { state.m_contexts_with_new_video_frames, &contexts_with_new_video_frames };
+                (void)state.update_all_video_sinks();
+            }
+            receive(receiver, contexts_with_new_video_frames.span()); },
+        .context_video_sinks_require_updates = [](void* host, u64 context_id) { return state_of(host).context_video_sinks_require_updates(Context { context_id }); },
+        .set_maximum_display_refresh_rate = [](void* host, double refresh_rate) { state_of(host).set_maximum_display_refresh_rate(refresh_rate); },
+        .map_shared_memory = [](void*, Core::Handle::NativeType descriptor, u64 size, u8** data, size_t* data_size) -> void* {
+            auto buffer = Core::AnonymousBuffer::create_from_handle(Core::Handle::adopt(descriptor), size);
+            if (buffer.is_error()) {
+                dbgln("Compositor: Could not map shared memory from WebContent: {}", buffer.error());
+                return nullptr;
+            }
+            if (auto validation = buffer.value().validate_backing_size(); validation.is_error()) {
+                dbgln("Compositor: Could not map shared memory from WebContent: {}", validation.error());
+                return nullptr;
+            }
+            auto mapping = make<SharedMemoryMapping>(buffer.release_value());
+            *data = mapping->buffer.data<u8>();
+            *data_size = mapping->buffer.bytes().size();
+            return mapping.leak_ptr();
+        },
+        .unmap_shared_memory = [](void* mapping) { delete static_cast<SharedMemoryMapping*>(mapping); },
+        .take_registered_image_frames = [](void* host, u64 context_id, ReadonlySpan<u64> image_frame_ids) { return state_of(host).take_registered_image_frames(Context { context_id }, image_frame_ids); },
+        .set_drawn_resources = [](void* host, u64 context_id, RustFFI::FfiDrawnResources const* resources) { state_of(host).set_drawn_resources(Context { context_id }, *resources); },
+        .context_holds_fonts = [](void* host, u64 context_id, ReadonlySpan<u64> font_ids) { return state_of(host).context_holds_fonts(Context { context_id }, font_ids); },
+        .staged_rasterization_has_resources = [](void* host, u64 client, u64 token, ReadonlySpan<u64> font_ids, ReadonlySpan<u64> image_frame_ids) { return state_of(host).staged_rasterization_has_resources(WebContentClientId { client }, token, font_ids, image_frame_ids); },
+        .begin_staged_rasterization = [](void* host, u64 client, u64 token, Compositing::RustFFI::FfiRasterPainter* painter) { return state_of(host).begin_staged_rasterization(WebContentClientId { client }, token, *painter); },
+        .finish_staged_rasterization = [](void* host, u64 client, u64 token) { state_of(host).finish_staged_rasterization(WebContentClientId { client }, token); },
+        .reserve_canvas_ids = [](void* host, u64 count) { return state_of(host).m_canvas_surface_registry.reserve_canvas_ids(count).value(); },
+        .create_canvas_2d_context = [](void* host, u64 client, Compositing::CanvasId canvas_id, Gfx::IntSize size, bool alpha, bool will_read_frequently, Web::Bindings::PredefinedColorSpace color_space) { return state_of(host).canvas_host_of(WebContentClientId { client }).create_2d_context(canvas_id, size, alpha, will_read_frequently, Compositing::gfx_color_space_for(color_space)); },
+        .destroy_canvas_2d_context = [](void* host, u64 client, Compositing::CanvasId canvas_id) { state_of(host).canvas_host_of(WebContentClientId { client }).destroy_2d_context(canvas_id); },
+        .read_back_canvas_2d_pixels = [](void* host, u64 client, Compositing::CanvasId canvas_id, Gfx::IntRect rect, u8 alpha_type, Web::Bindings::PredefinedColorSpace color_space, u8* pixels, size_t pixels_size, Gfx::IntSize* size) {
+            VERIFY(Gfx::is_valid_alpha_type(alpha_type));
+            auto read_size = state_of(host).canvas_host_of(WebContentClientId { client }).read_back_canvas_2d_pixels(canvas_id, rect, static_cast<Gfx::AlphaType>(alpha_type), Compositing::gfx_color_space_for(color_space), { pixels, pixels_size });
+            if (!read_size.has_value())
+                return false;
+            *size = *read_size;
+            return true; },
+        .begin_canvas_2d_painting = [](void* host, u64 client, Compositing::CanvasId canvas_id, RustFFI::FfiCanvas2DPainter* painter) { state_of(host).begin_canvas_2d_painting(WebContentClientId { client }, canvas_id, *painter); },
+        .end_canvas_2d_painting = [](void* host) { return state_of(host).end_canvas_2d_painting_reporting_whether_video_frames_were_sampled_on_gpu(); },
+        .present_canvas_2d_context = [](void* host, u64 client, Compositing::CanvasId canvas_id) { return state_of(host).canvas_host_of(WebContentClientId { client }).try_present_2d_context(canvas_id); },
+        .flush_canvas_2d_contexts = [](void* host, u64 client, ReadonlySpan<Compositing::CanvasId> canvas_ids) { state_of(host).canvas_host_of(WebContentClientId { client }).flush_2d_contexts(canvas_ids); },
+        .gl_proc_address = [](void*, char const* name) { return OpenGLContext::address_of_function(name); },
+        .create_webgl_context = [](void* host, u64 client, Compositing::CanvasId canvas_id, RustFFI::ContextOptions options) {
+            auto version = options.webgl2 ? Compositing::WebGL::WebGLVersion::WebGL2 : Compositing::WebGL::WebGLVersion::WebGL1;
+            return state_of(host).canvas_host_of(WebContentClientId { client }).create_webgl_context(canvas_id, version, { .depth = options.depth, .stencil = options.stencil, .antialias = options.antialias, .premultiplied_alpha = options.premultiplied_alpha || !options.alpha }, options.size); },
+        .destroy_webgl_context = [](void* host, u64 client, Compositing::CanvasId canvas_id) { state_of(host).canvas_host_of(WebContentClientId { client }).destroy_webgl_context(canvas_id); },
+        .make_webgl_context_current = [](void* host, u64 client, Compositing::CanvasId canvas_id, RustFFI::DefaultBuffers* defaults) {
+            auto& gl_context = state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id);
+            gl_context.make_current();
+            *defaults = { .framebuffer = gl_context.default_framebuffer(), .renderbuffer = gl_context.default_renderbuffer() }; },
+        .set_webgl_drawing_buffer_size = [](void* host, u64 client, Compositing::CanvasId canvas_id, Gfx::IntSize size) { state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id).set_size(size); },
+        .present_webgl_context = [](void* host, u64 client, Compositing::CanvasId canvas_id, bool preserve_drawing_buffer, bool show_presented_frame) { return state_of(host).canvas_host_of(WebContentClientId { client }).present_webgl_context(canvas_id, preserve_drawing_buffer, show_presented_frame); },
+        .read_back_webgl_drawing_buffer = [](void* host, u64 client, Compositing::CanvasId canvas_id, bool from_presented_frame, Gfx::IntRect rect, u8* pixels, size_t pixels_size, Gfx::IntSize* size) {
+            auto read_size = state_of(host).canvas_host_of(WebContentClientId { client }).read_back_webgl_drawing_buffer(canvas_id, from_presented_frame, rect, { pixels, pixels_size });
+            if (!read_size.has_value())
+                return false;
+            *size = *read_size;
+            return true; },
+        .webgl_can_copy_images_into_textures = [](void* host, u64 client, Compositing::CanvasId canvas_id) { return state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id).can_copy_images_into_textures(); },
+        .held_video_frame = [](void* host, u64 client, u64 sink_handle, u64 generation, RustFFI::FfiCppObject* frame, Gfx::IntSize* size) {
+            auto held_frame = state_of(host).canvas_host_of(WebContentClientId { client }).held_video_frame(Media::VideoSinkHandle { sink_handle }, generation);
+            if (!held_frame)
+                return false;
+            *size = held_frame->size().to_type<int>();
+            frame->object = make<VideoFrameForRust>(held_frame.release_nonnull()).leak_ptr();
+            frame->destroy = [](void* object) { delete static_cast<VideoFrameForRust*>(object); };
+            return true; },
+        .video_frame_image = [](void* host, void* frame, RustFFI::FfiCppObject* image) {
+            auto sk_image = sk_image_from_video_frame(*static_cast<VideoFrameForRust*>(frame)->frame, state_of(host).m_skia_backend_context);
+            if (!sk_image)
+                return;
+            image->object = make<VideoFrameImageForRust>(move(sk_image)).leak_ptr();
+            image->destroy = [](void* object) { delete static_cast<VideoFrameImageForRust*>(object); }; },
+        .copy_video_frame_image_into_bound_texture = [](void* host, u64 client, Compositing::CanvasId canvas_id, void* image, RustFFI::VideoFrameCopy copy) {
+            auto& gl_context = state_of(host).canvas_host_of(WebContentClientId { client }).webgl_context(canvas_id);
+            return gl_context.copy_image_into_bound_texture(*static_cast<VideoFrameImageForRust*>(image)->image, copy.source_size, copy.size, copy.target, copy.level, copy.xoffset, copy.yoffset, copy.flip_y, copy.premultiply_alpha); },
+        .convert_image_source_for_webgl = [](void* host, u64 client_id, RustFFI::FfiImageSource source, RustFFI::FfiImageConversion conversion, RustFFI::FfiConvertedPixels* converted) {
+            auto* client = state_of(host).web_content_client_if_present(WebContentClientId { client_id });
+            VERIFY(client);
+            VERIFY(conversion.export_format <= to_underlying(Gfx::ExportFormat::RGBA32F));
+            int export_flags = 0;
+            if (conversion.flip_y)
+                export_flags |= Gfx::ExportFlags::FlipY;
+            if (conversion.premultiply_alpha)
+                export_flags |= Gfx::ExportFlags::PremultiplyAlpha;
+            Optional<Gfx::IntSize> target_size;
+            if (conversion.has_target_size)
+                target_size = conversion.target_size;
+            Gfx::BitmapExportResult pixels;
+            auto outcome = client->canvas_host().convert_image_for_webgl_upload(source, client->registered_image_frames(), static_cast<Gfx::ExportFormat>(conversion.export_format), export_flags, target_size, pixels);
+            if (outcome != RustFFI::FfiImageConversionOutcome::Converted)
+                return outcome;
+            auto owned_pixels = make<ConvertedPixelsForRust>(move(pixels.buffer));
+            *converted = {
+                .pixels = { .object = owned_pixels.ptr(), .destroy = [](void* object) { delete static_cast<ConvertedPixelsForRust*>(object); } },
+                .data = owned_pixels->buffer.data(),
+                .size = owned_pixels->buffer.size(),
+                .width = pixels.width,
+                .height = pixels.height,
+            };
+            (void)owned_pixels.leak_ptr();
+            return RustFFI::FfiImageConversionOutcome::Converted; },
+    };
 }
 
 }

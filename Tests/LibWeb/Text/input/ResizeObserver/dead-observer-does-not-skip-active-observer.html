@@ -9,9 +9,10 @@
 <div id="active-box"></div>
 <script>
     let deadBox = null;
+    let deadObserver = null;
 
-    asyncTest(async done => {
-        let deadObserver = new ResizeObserver(() => {
+    function observeDeadBox() {
+        deadObserver = new ResizeObserver(() => {
             println("dead observer callback");
         });
 
@@ -21,6 +22,11 @@
         document.body.appendChild(deadBox);
         deadObserver.observe(deadBox);
         deadBox.remove();
+    }
+
+    promiseTest(async () => {
+        observeDeadBox();
+        // Only the box is collected. The observer stays reachable, so the next gather prunes its dead observation.
         internals.markAsGarbage("deadBox");
         internals.gc();
 
@@ -39,7 +45,5 @@
         await animationFrame();
         await timeout(0);
         println(`active callbacks after second rendering opportunity: ${activeCallbackCount}`);
-
-        done();
     });
 </script>

@@ -3,23 +3,16 @@ enum CanvasFillRule { "nonzero", "evenodd" };
 
 // https://html.spec.whatwg.org/multipage/canvas.html#canvasdrawpath
 interface mixin CanvasDrawPath {
+    // path API (see also CanvasPath)
     undefined beginPath();
-    // FIXME: `Utf16DOMString` should be `CanvasFillRule`
-    undefined fill(optional [Utf16FlyString] Utf16DOMString fillRule = "nonzero");
-    // FIXME: `Utf16DOMString` should be `CanvasFillRule`
-    undefined fill(Path2D path, optional [Utf16FlyString] Utf16DOMString fillRule = "nonzero");
-    undefined stroke();
-    undefined stroke(Path2D path);
-
-    // FIXME: `Utf16DOMString` should be `CanvasFillRule`
-    undefined clip(optional [Utf16FlyString] Utf16DOMString fillRule = "nonzero");
-    // FIXME: `Utf16DOMString` should be `CanvasFillRule`
-    undefined clip(Path2D path, optional [Utf16FlyString] Utf16DOMString fillRule = "nonzero");
-
-    // FIXME: `Utf16DOMString` should be `CanvasFillRule`
-    boolean isPointInPath(unrestricted double x, unrestricted double y, optional [Utf16FlyString] Utf16DOMString fillRule = "nonzero");
-    // FIXME: `Utf16DOMString` should be `CanvasFillRule`
-    boolean isPointInPath(Path2D path, unrestricted double x, unrestricted double y, optional [Utf16FlyString] Utf16DOMString fillRule = "nonzero");
-    [FIXME] boolean isPointInStroke(unrestricted double x, unrestricted double y);
-    [FIXME] boolean isPointInStroke(Path2D path, unrestricted double x, unrestricted double y);
+    [ImplementedAs=fill] undefined fill(optional CanvasFillRule fillRule = "nonzero");
+    [ImplementedAs=fill_path2d] undefined fill(Path2D path, optional CanvasFillRule fillRule = "nonzero");
+    [ImplementedAs=stroke] undefined stroke();
+    [ImplementedAs=stroke_path2d] undefined stroke(Path2D path);
+    [ImplementedAs=clip] undefined clip(optional CanvasFillRule fillRule = "nonzero");
+    [ImplementedAs=clip_path2d] undefined clip(Path2D path, optional CanvasFillRule fillRule = "nonzero");
+    [ImplementedAs=is_point_in_path] boolean isPointInPath(unrestricted double x, unrestricted double y, optional CanvasFillRule fillRule = "nonzero");
+    [ImplementedAs=is_point_in_path2d] boolean isPointInPath(Path2D path, unrestricted double x, unrestricted double y, optional CanvasFillRule fillRule = "nonzero");
+    [ImplementedAs=is_point_in_stroke] boolean isPointInStroke(unrestricted double x, unrestricted double y);
+    [ImplementedAs=is_point_in_stroke_path2d] boolean isPointInStroke(Path2D path, unrestricted double x, unrestricted double y);
 };

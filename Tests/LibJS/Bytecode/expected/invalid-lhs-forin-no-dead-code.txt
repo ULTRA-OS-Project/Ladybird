@@ -1,30 +1,28 @@
-$95b394cd invalid-lhs-forin-no-dead-code.js:6:6
-  Registers: 11
-  Blocks:    6
+$8b2efa77 invalid-lhs-forin-no-dead-code.js:6:6
+  Registers: 12
+  Blocks:    4
   Constants:
     [0] = Undefined
+    [1] = Int32(0)
 
 block0:
-  [   0] NewArray dst:reg5
-  [  10] JumpNullish condition:reg5, true_target:block3, false_target:block4
+  [   0] Enter
+  [   1] Mov dst:reg5, src:Undefined
+  [   4] NewArray dst:reg6
+  [   7] Mov dst:reg5, src:Undefined
+  [   a] JumpNullish condition:reg6, true_target:block3, false_target:block1
 
 block1:
-  [  20] End value:reg5
+  [  14] GetObjectPropertyIterator dst_keys:reg8, dst_receiver:reg7, object:reg6
+  [  1c] Mov dst:reg9, src:Int32(0)
+  [  1f] ObjectPropertyIteratorNext dst_value:reg6, dst_done:reg10, receiver:reg7, keys:reg8, cursor:reg9
+  [  25] JumpTrue condition:reg10, target:block3
 
 block2:
-  [  28] ObjectPropertyIteratorNext dst_value:reg7, dst_done:reg8, iterator_object:reg6
-  [  38] JumpIf condition:reg8, true_target:block1, false_target:block5
+  [  2b] GetGlobal value_feedback:0, dst:reg11, `f`
+  [  33] Call call_feedback:0, dst:reg11, callee:reg11, this_value:Undefined
+  [  3a] NewReferenceError dst:reg11, Invalid left-hand side in assignment
+  [  3e] Throw src:reg11
 
 block3:
-  [  48] End value:reg5
-
-block4:
-  [  50] GetObjectPropertyIterator dst_iterator:reg6, object:reg5
-  [  60] MovSrcUndefined dst:reg5
-  [  68] Jump target:block2
-
-block5:
-  [  70] GetGlobal dst:reg10, `f`
-  [  80] Call dst:reg9, callee:reg10, this_value:Undefined, f
-  [  a0] NewReferenceError dst:reg9, Invalid left-hand side in assignment
-  [  b0] Throw src:reg9
+  [  40] End value:reg5

@@ -20,15 +20,10 @@ class WEB_API NavigationObserver final : public GC::Cell {
     GC_DECLARE_ALLOCATOR(NavigationObserver);
 
 public:
-    static constexpr bool OVERRIDES_FINALIZE = true;
-
     [[nodiscard]] static GC::Ref<NavigationObserver> create(LocalNavigable&);
 
     [[nodiscard]] GC::Ptr<GC::Function<void()>> navigation_complete() const { return m_navigation_complete; }
-    void set_navigation_complete(Function<void()>);
-
-    [[nodiscard]] GC::Ptr<GC::Function<void()>> ongoing_navigation_changed() const { return m_ongoing_navigation_changed; }
-    void set_ongoing_navigation_changed(Function<void()>);
+    void set_navigation_complete(GC::Ptr<GC::Function<void()>>);
 
 private:
     explicit NavigationObserver(LocalNavigable&);
@@ -39,7 +34,6 @@ private:
     IntrusiveListNode<NavigationObserver> m_list_node;
     GC::Ref<LocalNavigable> m_navigable;
     GC::Ptr<GC::Function<void()>> m_navigation_complete;
-    GC::Ptr<GC::Function<void()>> m_ongoing_navigation_changed;
 
 public:
     using NavigationObserversList = IntrusiveList<&NavigationObserver::m_list_node>;

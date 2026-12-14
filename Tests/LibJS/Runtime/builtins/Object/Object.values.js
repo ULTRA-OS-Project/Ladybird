@@ -34,6 +34,40 @@ describe("correct behavior", () => {
         let values = Object.values(obj);
         expect(values).toEqual([1]);
     });
+
+    test("rechecks dictionary properties after getter side effects", () => {
+        const exposesProtectedValue = paddingCount => {
+            const object = {};
+            for (let i = 0; i < paddingCount; ++i) object[`padding${i}`] = i;
+            Object.defineProperty(object, "trigger", {
+                enumerable: true,
+                get() {
+                    Object.defineProperty(object, "secret", { enumerable: false });
+                    return "triggered";
+                },
+            });
+            object.secret = "protected";
+            return Object.values(object).includes("protected");
+        };
+
+        expect(exposesProtectedValue(63)).toBeFalse();
+        expect(exposesProtectedValue(62)).toBeFalse();
+    });
+
+    test("rechecks indexed properties after getter side effects", () => {
+        const array = [];
+        Object.defineProperty(array, 0, {
+            get() {
+                Object.defineProperty(array, 1, { enumerable: false });
+                return "a";
+            },
+            enumerable: true,
+            configurable: true,
+        });
+        array[1] = "b";
+        array[2] = "c";
+        expect(Object.values(array)).toEqual(["a", "c"]);
+    });
 });
 
 describe("errors", () => {

@@ -8,6 +8,8 @@
 #include <AK/ByteString.h>
 #include <AK/LexicalPath.h>
 #include <AK/NeverDestroyed.h>
+#include <AK/Random.h>
+#include <AK/ScopeGuard.h>
 #include <LibCore/ConfigFile.h>
 #include <LibCore/Directory.h>
 #include <LibCore/Environment.h>
@@ -15,6 +17,10 @@
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
 #include <LibDevTools/FirefoxClient.h>
+
+#if defined(AK_OS_MACOS)
+#    include <LibDevTools/LaunchApplicationMacOS.h>
+#endif
 #include <LibFileSystem/FileSystem.h>
 
 #if !defined(AK_OS_WINDOWS)
@@ -30,10 +36,13 @@ static constexpr auto PROFILE_NAME = "LadybirdDevTools"sv;
 static constexpr auto PROFILE_PREFS = R"~~~(
 user_pref("app.update.auto", false);
 user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.newtabpage.activity-stream.asrouter.providers.messaging-experiments", "{\"id\":\"messaging-experiments\",\"enabled\":false}");
+user_pref("browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features", false);
 user_pref("browser.sessionstore.resume_from_crash", false);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.couldRestoreSession.count", -1);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("browser.startup.upgradeDialog.enabled", false);
 user_pref("browser.tabs.inTitlebar", 0);
 user_pref("browser.warnOnQuit", false);
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
@@ -44,6 +53,16 @@ user_pref("devtools.debugger.remote-enabled", true);
 user_pref("termsofuse.bypassNotification", true);
 user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
 user_pref("toolkit.startup.max_resumed_crashes", -1);
+)~~~"sv;
+
+static constexpr auto CUSTOM_KEYS_JSON = R"~~~(
+{
+    "key_newNavigator": {},
+    "key_newNavigatorTab": {},
+    "key_privatebrowsing": {},
+    "key_restoreLastClosedTabOrWindowOrSession": {},
+    "key_undoCloseWindow": {}
+}
 )~~~"sv;
 
 static constexpr auto USER_CHROME_CSS = R"~~~(
@@ -60,23 +79,45 @@ static LexicalPath const& profile_directory()
     return *path;
 }
 
+static ErrorOr<void> write_profile_file(Core::Directory const& directory, StringView filename, StringView contents)
+{
+    // Avoid following symbolic links in any existing profile, so entries such as "user.js" cannot redirect writes
+    // outside the profile.
+    auto mode = Core::File::OpenMode::Read | Core::File::OpenMode::NoFollow;
+#if !defined(AK_OS_WINDOWS)
+    mode |= Core::File::OpenMode::Nonblocking;
+#endif
+
+    if (auto existing_file = directory.open(filename, mode); !existing_file.is_error()) {
+        if (!S_ISREG(TRY(existing_file.value()->stat()).st_mode))
+            return Error::from_errno(EINVAL);
+    } else if (!existing_file.error().is_errno() || existing_file.error().code() != ENOENT) {
+        return existing_file.release_error();
+    }
+
+    auto temporary_filename = ByteString::formatted("{}-{:016x}.tmp", filename, get_random<u64>());
+    auto temporary_path = directory.path().append(temporary_filename);
+
+    auto temporary_file = TRY(directory.open(temporary_filename, Core::File::OpenMode::Write | Core::File::OpenMode::MustBeNew, 0600));
+    ArmedScopeGuard cleanup = [&]() { (void)FileSystem::remove(temporary_path.string(), FileSystem::RecursionMode::Disallowed); };
+    {
+        auto file = move(temporary_file);
+        TRY(file->write_until_depleted(contents));
+    }
+
+    auto destination = directory.path().append(filename);
+    TRY(FileSystem::move_file(destination.string(), temporary_path.string()));
+
+    cleanup.disarm();
+    return {};
+}
+
 static ErrorOr<void> prepare_firefox_profile(LexicalPath const& profile)
 {
-    auto open_regular_file = [](Core::Directory const& directory, StringView filename) -> ErrorOr<NonnullOwnPtr<Core::File>> {
-        auto file = TRY(directory.open(filename, Core::File::OpenMode::ReadWrite | Core::File::OpenMode::NoFollow));
-        if (!S_ISREG(TRY(file->stat()).st_mode))
-            return Error::from_errno(EINVAL);
-
-        TRY(file->truncate(0));
-        return file;
-    };
-
-    // Below we go out of our way to avoid following symbolic links in any existing profile. So entries such as
-    // "user.js" cannot redirect writes outside the profile.
     auto profile_directory = TRY(Core::Directory::create(profile, Core::Directory::CreateDirectories::Yes));
 
-    auto prefs = TRY(open_regular_file(profile_directory, "user.js"sv));
-    TRY(prefs->write_until_depleted(PROFILE_PREFS.bytes()));
+    TRY(write_profile_file(profile_directory, "user.js"sv, PROFILE_PREFS));
+    TRY(write_profile_file(profile_directory, "customKeys.json"sv, CUSTOM_KEYS_JSON));
 
     auto chrome = profile.append("chrome"sv);
     TRY(Core::Directory::create(chrome, Core::Directory::CreateDirectories::Yes));
@@ -84,12 +125,9 @@ static ErrorOr<void> prepare_firefox_profile(LexicalPath const& profile)
     auto chrome_file = TRY(profile_directory.open("chrome"sv, Core::File::OpenMode::Read | Core::File::OpenMode::NoFollow));
     if (!S_ISDIR(TRY(chrome_file->stat()).st_mode))
         return Error::from_errno(ENOTDIR);
-    auto chrome_directory = TRY(Core::Directory::adopt_fd(chrome_file->leak_fd(), move(chrome)));
+    auto chrome_directory = TRY(Core::Directory::adopt_handle(chrome_file->leak_handle(), move(chrome)));
 
-    auto user_chrome = TRY(open_regular_file(chrome_directory, "userChrome.css"sv));
-    TRY(user_chrome->write_until_depleted(USER_CHROME_CSS.bytes()));
-
-    return {};
+    return write_profile_file(chrome_directory, "userChrome.css"sv, USER_CHROME_CSS);
 }
 
 struct FirefoxInstallation {
@@ -105,20 +143,35 @@ static bool flatpak_firefox_is_installed(LexicalPath const& flatpak)
         .name = "find-firefox-flatpak"sv,
         .executable = flatpak.string(),
         .die_with_parent = true,
-        .arguments = {
+        .arguments = Vector<ByteString> {
             "info"sv,
             "org.mozilla.firefox"sv,
         },
-        .file_actions = {
-            Core::FileAction::OpenFile { "/dev/null", Core::File::OpenMode::Write, STDOUT_FILENO },
-            Core::FileAction::OpenFile { "/dev/null", Core::File::OpenMode::Write, STDERR_FILENO },
-        },
+        .standard_output = Core::StandardStream::null_device(),
+        .standard_error = Core::StandardStream::null_device(),
     });
     if (process.is_error())
         return false;
 
     auto exit_code = process.value().wait_for_termination();
     return !exit_code.is_error() && exit_code.value() == 0;
+}
+
+static bool is_snap_firefox_wrapper(StringView path)
+{
+    if (auto snap = FileSystem::real_path("/usr/bin/snap"sv); !snap.is_error() && snap.value() == path)
+        return true;
+
+    auto file = Core::File::open(path, Core::File::OpenMode::Read);
+    if (file.is_error())
+        return false;
+
+    Array<u8, 2> header;
+    if (file.value()->read_until_filled(header).is_error() || StringView { header.span() } != "#!"sv)
+        return false;
+
+    auto contents = file.value()->read_until_eof();
+    return !contents.is_error() && StringView { contents.value() }.contains("\nexec /snap/bin/firefox "sv);
 }
 
 static ErrorOr<Optional<LexicalPath>> find_firefox_profile(LexicalPath const& profiles_ini, StringView profile_name)
@@ -204,7 +257,7 @@ static Optional<FirefoxInstallation> firefox_installation_from_binary(StringView
         };
     }
 
-    if (canonical_path.value() == "/usr/bin/snap"sv) {
+    if (is_snap_firefox_wrapper(canonical_path.value())) {
         return FirefoxInstallation {
             .executable = LexicalPath { candidate },
             .arguments = {},
@@ -230,16 +283,24 @@ static Optional<FirefoxInstallation> firefox_installation_from_binary(StringView
 static Optional<FirefoxInstallation> find_firefox_in_path()
 {
     static constexpr auto EXECUTABLE_NAMES = to_array<StringView>({
+#if defined(AK_OS_WINDOWS)
+        "firefox.exe"sv,
+#else
         "firefox"sv,
+#endif
 #if defined(AK_OS_LINUX)
         "flatpak"sv,
 #endif
     });
 
-    auto search_path = Core::Environment::get("PATH"sv).value_or(DEFAULT_PATH_SV);
+    auto search_path = Core::Environment::get("PATH"sv);
+    if (!search_path.has_value())
+        return {};
+
+    auto search_paths = search_path->split_view(Core::Environment::PATH_SEPARATOR);
 
     for (auto executable_name : EXECUTABLE_NAMES) {
-        for (auto directory : search_path.split_view(':')) {
+        for (auto directory : search_paths) {
             auto candidate = LexicalPath::join(directory, executable_name);
 
             if (auto installation = firefox_installation_from_binary(candidate.string()); installation.has_value())
@@ -258,11 +319,26 @@ static Optional<FirefoxInstallation> find_firefox_installation()
     auto candidate = LexicalPath::join("/Applications"sv, APPLICATION_NAME, "Contents"sv, "MacOS"sv, "firefox"sv);
     if (auto installation = firefox_installation_from_binary(candidate.string()); installation.has_value())
         return installation;
+#elif defined(AK_OS_WINDOWS)
+    static constexpr auto INSTALLATION_ROOTS = to_array<StringView>({
+        "ProgramW6432"sv,
+        "ProgramFiles"sv,
+        "ProgramFiles(x86)"sv,
+        "LOCALAPPDATA"sv,
+    });
+
+    for (auto variable : INSTALLATION_ROOTS) {
+        auto directory = Core::Environment::get(variable);
+        if (!directory.has_value())
+            continue;
+
+        auto candidate = LexicalPath::join(*directory, "Mozilla Firefox"sv, "firefox.exe"sv);
+        if (auto installation = firefox_installation_from_binary(candidate.string()); installation.has_value())
+            return installation;
+    }
+#endif
 
     return find_firefox_in_path();
-#else
-    return find_firefox_in_path();
-#endif
 }
 
 NonnullOwnPtr<FirefoxClient> FirefoxClient::create()
@@ -272,17 +348,24 @@ NonnullOwnPtr<FirefoxClient> FirefoxClient::create()
 
 FirefoxClient::~FirefoxClient()
 {
-    if (is_running())
-        (void)Core::Process::terminate_process(m_process->pid(), Core::Process::TerminationMode::Graceful);
+    if (!is_running())
+        return;
+    if (m_process.has_value()) {
+        (void)m_process->terminate(Core::Process::TerminationMode::Graceful);
+        return;
+    }
+#if defined(AK_OS_MACOS)
+    (void)Core::Process::terminate_process(*m_process_id, Core::Process::TerminationMode::Graceful);
+#endif
 }
 
 bool FirefoxClient::is_running() const
 {
 #if defined(AK_OS_WINDOWS)
     // FIXME: Implement actual live-process detection for this PID on Windows.
-    return m_process.has_value();
+    return m_process_id.has_value();
 #else
-    return m_process.has_value() && !Core::System::kill(m_process->pid(), 0).is_error();
+    return m_process_id.has_value() && !Core::System::kill(*m_process_id, 0).is_error();
 #endif
 }
 
@@ -339,13 +422,25 @@ ErrorOr<void> FirefoxClient::ensure_running(u16 port, u64 tab_id)
     }
 #endif
 
-    m_process = TRY(Core::Process::spawn({
+#if defined(AK_OS_MACOS)
+    // Firefox ships as an application bundle, and it has to come up through LaunchServices: exec'd straight from its
+    // binary, its helper processes fail their startup handshakes — and it gives up before it opens a profile at all.
+    if (auto bundle = installation->executable.parent().parent().parent(); bundle.basename().ends_with(".app"sv)) {
+        m_process_id = TRY(launch_macos_application(bundle.string(), arguments));
+        m_process.clear();
+        return {};
+    }
+#endif
+
+    auto process = TRY(Core::Process::spawn({
         .name = "devtools-client"sv,
         .executable = move(executable),
         .search_for_executable_in_path = search_for_executable_in_path,
         .die_with_parent = true,
         .arguments = arguments,
     }));
+    m_process_id = process.pid();
+    m_process = move(process);
 
     return {};
 }

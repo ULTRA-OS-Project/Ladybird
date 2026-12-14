@@ -1,5 +1,5 @@
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#submitevent
-[Exposed=Window]
+[Exposed=Window, ImplementedIn=Rust]
 interface SubmitEvent : Event {
     constructor(DOMString type, optional SubmitEventInit eventInitDict = {});
 

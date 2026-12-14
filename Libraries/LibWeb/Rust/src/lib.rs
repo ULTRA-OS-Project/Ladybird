@@ -4,38 +4,94 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-// Unconditional in every build flavor: the HTML tokenizer transfers allocation
-// ownership across the FFI boundary, so the crate-global allocator must stay
-// the Ladybird allocator for C++-side frees to stay balanced.
-#[path = "../../../RustAllocator.rs"]
-mod rust_allocator;
+// The browser transfers HTML buffers to C++, so both sides must use the same allocator.
+#[cfg(feature = "allocator")]
+extern crate ladybird_allocator;
 
-mod encoding_detection;
+#[path = "../../../RustDemangle.rs"]
+mod rust_demangle;
 
-pub mod css;
-pub mod layout;
+#[path = "../../../RustPanic.rs"]
+mod rust_panic;
 
-pub use libweb_html_tokenizer as html_tokenizer;
+pub(crate) mod cow_column;
+pub(crate) mod cow_map;
+pub mod encoding_detection;
+pub(crate) mod fork;
+pub(crate) mod fork_vec;
+#[cfg(test)]
+mod gc_test_stubs;
+#[cfg(test)]
+mod gfx_test_stubs;
+pub(crate) mod heap_size;
+#[cfg(test)]
+mod url_test_stubs;
+pub(crate) use libcompositing_rust::fast_hash;
 
-use std::panic::AssertUnwindSafe;
-use std::panic::catch_unwind;
+pub(crate) mod animations;
+pub(crate) mod css;
+pub mod dom;
+pub(crate) mod html;
+pub(crate) mod layout;
+pub(crate) mod mathml;
+pub(crate) mod paint_stage;
+pub(crate) mod painting;
+pub(crate) mod render_state;
+pub(crate) mod stage;
+pub(crate) mod stage_thread;
+pub(crate) mod style_layout_pool;
+pub(crate) mod svg;
+pub mod web_audio;
 
-fn abort_on_panic<F: FnOnce() -> R, R>(f: F) -> R {
-    match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(result) => result,
-        Err(payload) => {
-            let message = if let Some(message) = payload.downcast_ref::<&str>() {
-                (*message).to_string()
-            } else if let Some(message) = payload.downcast_ref::<String>() {
-                message.clone()
-            } else {
-                "unknown panic".to_string()
-            };
-            eprintln!("Rust panic at FFI boundary: {message}");
-            std::process::abort();
-        }
-    }
+// What libweb_bindings_rust, whose interfaces are implemented in Rust, uses of this crate.
+pub use animations::animation::AnimationRecordRef;
+pub use animations::bindings_api as web_animations;
+pub use css::font_feature_values::FontFeatureValuesRuleKind;
+pub use css::media_list::{MediaList as NativeMediaList, MediaListDeleteResult};
+pub use css::rule::cssom;
+pub use css::rule::{NativeRule, NativeRuleList, NativeRuleType, RuleInsertionResult, RuleRemovalResult};
+pub use css::style_sheet::NativeStyleSheetFlag;
+
+/// The names of the CSS properties and of their legacy aliases, which have an accessor on CSSStyleProperties.
+pub fn css_property_names() -> impl Iterator<Item = &'static str> {
+    css::property_metadata::PROPERTY_NAME_LOOKUP
+        .iter()
+        .map(|(name, _)| *name)
 }
+pub use css::serialize::TextSink;
+pub use css::typed_om;
+pub use painting::svg_filter::build_canvas_filter;
+pub use svg::{
+    TRANSFORM_MATRIX, TRANSFORM_ROTATE, TRANSFORM_SCALE, TRANSFORM_SKEW_X, TRANSFORM_SKEW_Y, TRANSFORM_TRANSLATE,
+    gfx_path_from_path_data, parse_svg_integer, parse_svg_number, parse_svg_number_optional_number,
+    parse_svg_number_percentage, parse_svg_points, parse_svg_preserve_aspect_ratio, parse_svg_table_values,
+    parse_svg_transform,
+};
+
+/// The red, green, blue and alpha of a CSS <color> in ASCII that needs nothing to be resolved against, or None for any
+/// other value, as the color cache of the 2D canvas contexts parses it.
+pub fn parse_simple_color_ascii(source: &[u8]) -> Option<[u8; 4]> {
+    css::parser::color_parser::parse_simple_color(source.into())
+}
+
+/// The red, green, blue and alpha of a CSS <color> in UTF-16 that needs nothing to be resolved against, or None for any
+/// other value, as the color cache of the 2D canvas contexts parses it.
+pub fn parse_simple_color_utf16(source: &[u16]) -> Option<[u8; 4]> {
+    css::parser::color_parser::parse_simple_color(source.into())
+}
+
+/// The red, green, blue and alpha of an 8-bit sRGB color converted to the predefined color space of a 2D canvas (the
+/// underlying value of a Web::Bindings::PredefinedColorSpace), and clipped to its gamut, as the 'relative-colorimetric'
+/// rendering intent does. https://html.spec.whatwg.org/multipage/canvas.html#predefinedcolorspace
+pub fn srgb_color_in_predefined_color_space(color: [u8; 4], predefined_color_space: u8) -> [u8; 4] {
+    css::color_resolution::srgb_color_in_predefined_color_space(color, predefined_color_space)
+}
+
+// NB: Only C++ calls into the HTML tokenizer and parser, so nothing in this crate names them. Linking the crate keeps
+//     their extern "C" functions in the static library.
+extern crate libweb_html_tokenizer;
+
+use crate::rust_panic::abort_on_panic;
 
 unsafe fn bytes_from_raw<'a>(bytes: *const u8, len: usize) -> Option<&'a [u8]> {
     unsafe {
@@ -43,9 +99,9 @@ unsafe fn bytes_from_raw<'a>(bytes: *const u8, len: usize) -> Option<&'a [u8]> {
             return Some(&[]);
         }
         if bytes.is_null() {
-            eprintln!("bytes_from_raw: null pointer with non-zero length {len}");
+            ak::warnln!("bytes_from_raw: null pointer with non-zero length {len}");
             return None;
         }
-        Some(std::slice::from_raw_parts(bytes, len))
+        Some(ak::slice_from_raw_parts(bytes, len))
     }
 }

@@ -4,39 +4,47 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibIPC/Decoder.h>
-#include <LibIPC/Encoder.h>
+#include <LibGC/Heap.h>
 #include <LibWeb/HTML/NavigationSourceSnapshot.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/Scripting/FetchClient.h>
+#include <LibWeb/HTML/SourceSnapshotParams.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
 
-namespace IPC {
+namespace Web::HTML {
 
-template<>
-ErrorOr<void> encode(Encoder& encoder, Web::HTML::NavigationSourceSnapshot const& snapshot)
+NavigationSourceSnapshot create_navigation_source_snapshot(SourceSnapshotParams const& snapshot)
 {
-    TRY(encoder.encode(snapshot.has_transient_activation));
-    TRY(encoder.encode(snapshot.sandboxing_flags));
-    TRY(encoder.encode(snapshot.allows_downloading));
-    TRY(encoder.encode(snapshot.source_policy_container));
-    TRY(encoder.encode(snapshot.initiator_origin_snapshot));
-    TRY(encoder.encode(snapshot.initiator_base_url_snapshot));
-    TRY(encoder.encode(snapshot.referrer));
-    TRY(encoder.encode(snapshot.referrer_policy));
-    return {};
+    return {
+        .has_transient_activation = snapshot.has_transient_activation,
+        .sandboxing_flags = snapshot.sandboxing_flags,
+        .allows_downloading = snapshot.allows_downloading,
+        .fetch_client = snapshot.fetch_client.map([](FetchClient const& fetch_client) {
+            return fetch_client.visit(
+                [](GC::Ref<EnvironmentSettingsObject> const& settings_object) { return settings_object->serialize(); },
+                [](NonnullRefPtr<RemoteEnvironmentSettings const> const& settings) { return settings->settings; });
+        }),
+        .source_policy_container = snapshot.source_policy_container->serialize(),
+        .browsing_context_group_has_multiple_contexts = snapshot.browsing_context_group_has_multiple_contexts,
+        .browsing_context_group_has_remote_contexts = snapshot.browsing_context_group_has_remote_contexts,
+    };
 }
 
-template<>
-ErrorOr<Web::HTML::NavigationSourceSnapshot> decode(Decoder& decoder)
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#snapshotting-source-snapshot-params
+GC::Ref<SourceSnapshotParams> create_source_snapshot_params_from_navigation_source_snapshot(NavigationSourceSnapshot const& snapshot)
 {
-    return Web::HTML::NavigationSourceSnapshot {
-        .has_transient_activation = TRY(decoder.decode<bool>()),
-        .sandboxing_flags = TRY(decoder.decode<Web::HTML::SandboxingFlagSet>()),
-        .allows_downloading = TRY(decoder.decode<bool>()),
-        .source_policy_container = TRY(decoder.decode<Web::HTML::SerializedPolicyContainer>()),
-        .initiator_origin_snapshot = TRY(decoder.decode<URL::Origin>()),
-        .initiator_base_url_snapshot = TRY(decoder.decode<URL::URL>()),
-        .referrer = TRY(decoder.decode<URL::URL>()),
-        .referrer_policy = TRY(decoder.decode<Web::ReferrerPolicy::ReferrerPolicy>()),
-    };
+    Optional<FetchClient> fetch_client;
+    if (snapshot.fetch_client.has_value())
+        fetch_client = RemoteEnvironmentSettings::create(*snapshot.fetch_client);
+
+    return GC::Heap::the().allocate<SourceSnapshotParams>(
+        snapshot.has_transient_activation,
+        snapshot.sandboxing_flags,
+        snapshot.allows_downloading,
+        fetch_client,
+        create_a_policy_container_from_serialized_policy_container(snapshot.source_policy_container),
+        snapshot.browsing_context_group_has_multiple_contexts,
+        snapshot.browsing_context_group_has_remote_contexts);
 }
 
 }

@@ -124,6 +124,7 @@ JsonObject history_json_entry(Web::HTML::SessionHistoryEntryDescriptor const& en
     serialized.set("reloadPending"sv, entry.document_state.reload_pending);
     serialized.set("targetName"sv, entry.document_state.navigable_target_name.to_utf8());
     serialized.set("scrollRestoration"sv, scroll_restoration_mode_to_string(entry.scroll_restoration_mode));
+    serialized.set("navigationApiStateByteCount"sv, entry.navigation_api_state.data.size());
     serialized.set("scrollPosition"sv, history_json_scroll_position_data(entry.scroll_position_data));
     serialized.set("nestedHistories"sv, history_json_nested_histories(entry.document_state.nested_histories));
     serialized.set("current"sv, current);
@@ -172,10 +173,10 @@ ByteString history_log_entries(TraversableSessionHistory const& history)
 
         auto const* entry = history.entry_at(i);
         VERIFY(entry);
-        if (auto const* current_entry = history.current_entry(); current_entry == entry)
+        if (&history.current_entry() == entry)
             builder.append("*"sv);
         builder.appendff("{}:", i);
-        append_history_log_entry(builder, *entry);
+        append_history_log_entry(builder, entry->descriptor());
     }
     builder.append("] used_steps="sv);
     builder.append(history_log_steps(history.used_steps(), history.current_used_step_index()));

@@ -7,16 +7,22 @@
 
 #pragma once
 
+#include <AK/Function.h>
+#include <AK/kmalloc.h>
+#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Omnibox.h>
-#include <LibWebView/PrivateBrowsing.h>
 #include <LibWebView/Settings.h>
 
-#include <QLineEdit>
+#include <QPointer>
 #include <QString>
+#include <UI/Qt/NativeTextEditingLineEdit.h>
 
 class QAction;
 class QEvent;
-class QGraphicsDropShadowEffect;
+class QGraphicsEffect;
+class QGraphicsOpacityEffect;
+class QLabel;
+class QMenu;
 class QMouseEvent;
 class QResizeEvent;
 class QToolButton;
@@ -25,75 +31,161 @@ class QVariantAnimation;
 namespace Ladybird {
 
 class Autocomplete;
+class InUseChip;
 
 class LocationEdit final
-    : public QLineEdit
+    : public NativeTextEditingLineEdit
     , public WebView::SettingsObserver {
     Q_OBJECT
 
 public:
-    LocationEdit(QWidget*, WebView::IsPrivate);
+    AK_ALLOC_WITH_KMALLOC;
+
+    LocationEdit(QWidget*, WebView::Settings&, NonnullOwnPtr<WebView::OmniboxSuggestionProvider>);
 
     void set_trailing_action(QAction*);
-    QAction* trailing_action() const;
+    // The star pops as the page is bookmarked, and its fill fades as the bookmark is removed. It moves only for a change
+    // the user makes, rather than as another page is shown, so such a change is made through here.
+    enum class TrailingActionMotion : u8 {
+        Pop,
+        Fade,
+    };
+    void animate_trailing_action_change(TrailingActionMotion, Function<void()> const& change);
+    // The knobs of the site settings icon slide past each other while the given popover is open.
+    void follow_site_settings_popover(QWidget&);
+    // The bookmark star and the translate button look pressed while the given popover or menu is open.
+    void follow_bookmark_popover(QWidget&);
+    void follow_translation_menu(QWidget&);
     void set_zoom_action(QAction*);
+    // The translate button stands in the field, before the bookmark star, while the page can be translated.
+    void set_translate_action(QAction*);
+    QWidget& translate_button() const;
+    // Shows, while the page uses the user's location or microphone, a chip that says so.
+    void set_location_in_use(bool);
+    void set_microphone_in_use(bool);
+    void set_camera_in_use(bool);
 
     Optional<URL::URL const&> url() const { return m_url; }
     void set_url(Optional<URL::URL>);
     bool url_is_hidden() const { return m_url_is_hidden; }
     void set_url_is_hidden(bool);
+    // While idle, a website's address shows only up to its host, as where the field is narrow, in the sidebar.
+    void set_shows_host_only(bool);
+    // While a host is set, the suggestions are listed in it instead of in a popup below the field.
+    void set_suggestions_host(QWidget*);
+    bool is_editing_location() const { return m_is_editing_location; }
     void show_autocomplete();
+    void park_editing_session();
+    bool has_parked_editing_session() const { return m_parked_editing_session.has_value(); }
+    // Shows the focus ring of a focused field at once, rather than fading it in, as the focus moves to it from another
+    // tab's field, whose ring was showing.
+    void show_focus_ring_at_once();
+
+    // Asks for the site settings of the page whose address is shown.
+    Function<void()> on_site_settings_requested;
+    // Asks for the page's zoom controls, shown when the zoom level in the field is clicked.
+    Function<void()> on_zoom_requested;
+    // Asks for the page's translation menu, shown when the translate button is clicked.
+    Function<void()> on_translate_requested;
+    QWidget& trailing_action_button() const;
+    QWidget& site_settings_button() const;
+    Function<void(String, Optional<URL::URL>, WebView::OmniboxDestinationKind)> on_navigation;
 
 signals:
     void focus_return_requested();
+    void editing_location_changed();
 
 private:
     virtual void changeEvent(QEvent* event) override;
+    virtual bool event(QEvent* event) override;
+    virtual bool eventFilter(QObject* watched, QEvent* event) override;
     virtual void contextMenuEvent(QContextMenuEvent* event) override;
     virtual void focusInEvent(QFocusEvent* event) override;
     virtual void focusOutEvent(QFocusEvent* event) override;
     virtual void keyPressEvent(QKeyEvent* event) override;
+    virtual void native_text_editing_command_will_execute(Web::TextEditingCommand const&) override;
     virtual void mouseReleaseEvent(QMouseEvent* event) override;
     virtual void resizeEvent(QResizeEvent* event) override;
+    virtual QSize sizeHint() const override;
+    virtual QSize minimumSizeHint() const override;
 
-    virtual void search_engine_changed() override;
+    virtual void search_engine_settings_changed() override;
 
     void show_full_url_preserving_display_selection();
     int serialized_url_position_for_display_position(int) const;
     void update_text_margins();
+    void fit_in_use_chips();
+    int in_use_chips_width_beyond_icons() const;
     int trailing_text_margin() const;
     void update_trailing_item_positions();
-    void update_placeholder();
     void update_chrome_style();
     void update_location_icon();
+    void update_editing_icon();
     void update_zoom_indicator();
-    void update_focus_glow(int alpha);
+    void update_translate_button();
+    void update_in_use_chip_icons();
+    void update_focus_ring(qreal opacity);
+    void set_field_hovered(bool);
     void schedule_chrome_style_update();
-    void animate_focus_glow(int target_alpha);
+    void show_focus_ring();
+    void hide_focus_ring();
+    qreal focus_ring_opacity_while_editing() const;
+    void animate_focus_ring();
+    void update_trailing_action_visibility();
+    void slide_site_settings_knobs(qreal travel);
+    void update_completion_title();
     void highlight_location();
-    bool text_matches_current_url() const;
     QString serialized_url() const;
     QString display_url() const;
-    QString current_query() const;
     void set_text_and_restart_editing(QString const& text);
 
+    WebView::Settings const& m_settings;
     WebView::Omnibox m_omnibox;
     Autocomplete* m_autocomplete { nullptr };
     QToolButton* m_leading_icon_button { nullptr };
+    bool m_shows_site_settings_button { false };
+    bool m_shows_editing_icon { false };
+    QPointer<QWidget> m_site_settings_popover;
+    QPointer<QMenu> m_context_menu;
+    QVariantAnimation* m_site_settings_knob_animation { nullptr };
+    qreal m_site_settings_knob_travel { 0 };
     QToolButton* m_trailing_action_button { nullptr };
+    QToolButton* m_translate_button { nullptr };
+    QAction* m_translate_action { nullptr };
+    QGraphicsOpacityEffect* m_translate_opacity { nullptr };
+    QVariantAnimation* m_translate_pulse { nullptr };
     QToolButton* m_zoom_indicator_button { nullptr };
-    QVariantAnimation* m_focus_glow_animation { nullptr };
-    QGraphicsDropShadowEffect* m_focus_glow_effect { nullptr };
+    QGraphicsOpacityEffect* m_zoom_indicator_opacity { nullptr };
+    QVariantAnimation* m_zoom_indicator_fade { nullptr };
+    InUseChip* m_location_in_use_chip { nullptr };
+    InUseChip* m_microphone_in_use_chip { nullptr };
+    InUseChip* m_camera_in_use_chip { nullptr };
+    QLabel* m_completion_title { nullptr };
+    // The editing icon on the button, unless it has to be set afresh.
+    Optional<WebView::Omnibox::EditingIcon::Kind> m_editing_icon_kind;
+    ByteBuffer m_editing_favicon_png;
+    QVariantAnimation* m_focus_ring_animation { nullptr };
+    QGraphicsEffect* m_focus_ring_effect { nullptr };
     QAction* m_zoom_action { nullptr };
 
     Optional<URL::URL> m_url;
     bool m_url_is_hidden { false };
+    bool m_shows_host_only { false };
+    bool m_is_editing_location { false };
+
+    struct ParkedEditingSession {
+        int cursor_position { 0 };
+        int selection_start { -1 };
+        int selection_length { 0 };
+    };
+    Optional<ParkedEditingSession> m_parked_editing_session;
     bool m_has_user_edited_hidden_url { false };
     bool m_is_updating_chrome_style { false };
+    bool m_is_updating_field_hover { false };
     bool m_has_pending_chrome_style_update { false };
     bool m_should_show_full_url_on_mouse_release { false };
     int m_text_leading_margin { 0 };
-    int m_focus_glow_alpha { 0 };
+    qreal m_focus_ring_opacity { 0 };
 };
 
 }

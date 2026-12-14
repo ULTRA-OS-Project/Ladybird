@@ -17,9 +17,9 @@
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibRequests/CacheSizes.h>
 #include <LibURL/Forward.h>
-#include <LibWeb/Forward.h>
+#include <LibWebCommon/Forward.h>
+#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Forward.h>
-#include <LibWebView/PrivateBrowsing.h>
 
 namespace WebView {
 
@@ -28,11 +28,15 @@ struct CookieStorageKey {
 
     String name;
     String domain;
+    bool host_only { false };
     String path;
+    Utf16String partition_key;
 };
 
 class WEBVIEW_API CookieJar {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     static ErrorOr<Database::MigrationOutcome> migrate_schema(Database::Database&, Database::MigrationMode = Database::MigrationMode::Apply);
 
     static ErrorOr<NonnullOwnPtr<CookieJar>> create(Database::Database&);
@@ -40,15 +44,17 @@ public:
 
     ~CookieJar();
 
-    String get_cookie(URL::URL const& url, HTTP::Cookie::Source source);
-    void set_cookie(URL::URL const& url, HTTP::Cookie::ParsedCookie const& parsed_cookie, HTTP::Cookie::Source source);
+    // A context of nothing stands for a first-party context, as for the UI process's own requests. A third-party context
+    // only uses the cookies set in a third-party context under the same top-level site. See HTTP::Cookie::PartitionContext.
+    String get_cookie(URL::URL const& url, HTTP::Cookie::Source source, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext);
+    void set_cookie(URL::URL const& url, HTTP::Cookie::ParsedCookie const& parsed_cookie, HTTP::Cookie::Source source, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext);
     void update_cookie(HTTP::Cookie::Cookie);
     ErrorOr<void> set_cookie_from_devtools(URL::URL const&, Optional<CookieStorageKey> old_key, HTTP::Cookie::Cookie);
     bool delete_cookie(CookieStorageKey const&);
     void dump_cookies();
     Vector<HTTP::Cookie::Cookie> get_all_cookies();
-    Vector<HTTP::Cookie::Cookie> get_all_cookies_webdriver(URL::URL const& url);
-    Vector<HTTP::Cookie::Cookie> get_all_cookies_cookiestore(URL::URL const& url);
+    Vector<HTTP::Cookie::Cookie> get_all_cookies_webdriver(URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& = {});
+    Vector<HTTP::Cookie::Cookie> get_all_cookies_cookiestore(URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const&, HTTP::Cookie::SameSiteContext);
     Optional<HTTP::Cookie::Cookie> get_named_cookie(URL::URL const& url, StringView name);
     void expire_cookies_with_time_offset(AK::Duration);
     void delete_all_cookies(URL::URL const&);
@@ -80,6 +86,7 @@ private:
         Requests::CacheSizes estimate_storage_size_accessed_since(UnixDateTime since) const;
 
         auto take_dirty_cookies() { return move(m_dirty_cookies); }
+        void restore_dirty_cookie(CookieStorageKey, HTTP::Cookie::Cookie);
 
         template<typename Callback>
         void for_each_cookie(Callback callback)
@@ -107,10 +114,10 @@ private:
     };
 
     struct WEBVIEW_API PersistedStorage {
-        void insert_cookie(HTTP::Cookie::Cookie const& cookie);
+        ErrorOr<void> insert_cookie(HTTP::Cookie::Cookie const& cookie);
         TransientStorage::Cookies select_all_cookies();
 
-        Database::Database& database;
+        NonnullRefPtr<Database::Database> database;
         Statements statements;
         RefPtr<Core::Timer> synchronization_timer {};
     };
@@ -125,7 +132,7 @@ private:
         WebDriver,
     };
 
-    Vector<HTTP::Cookie::Cookie> get_matching_cookies(URL::URL const& url, HTTP::Cookie::Source source, MatchingCookiesSpecMode mode = MatchingCookiesSpecMode::RFC6265);
+    Vector<HTTP::Cookie::Cookie> get_matching_cookies(URL::URL const& url, HTTP::Cookie::Source source, Utf16String const& partition_key, HTTP::Cookie::SameSiteContext, MatchingCookiesSpecMode mode = MatchingCookiesSpecMode::RFC6265);
 
     Optional<PersistedStorage> m_persisted_storage;
     TransientStorage m_transient_storage;
@@ -140,7 +147,9 @@ struct AK::Traits<WebView::CookieStorageKey> : public AK::DefaultTraits<WebView:
         unsigned hash = 0;
         hash = pair_int_hash(hash, key.name.hash());
         hash = pair_int_hash(hash, key.domain.hash());
+        hash = pair_int_hash(hash, key.host_only);
         hash = pair_int_hash(hash, key.path.hash());
+        hash = pair_int_hash(hash, key.partition_key.hash());
         return hash;
     }
 };

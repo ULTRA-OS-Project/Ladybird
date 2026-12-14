@@ -1,8 +1,8 @@
 // https://wicg.github.io/speech-api/#speechgrammar
-[Exposed=Window]
+[Exposed=Window, ImplementedIn=Rust]
 interface SpeechGrammar {
     constructor();
 
-    attribute Utf16DOMString src;
+    attribute DOMString src;
     attribute float weight;
 };

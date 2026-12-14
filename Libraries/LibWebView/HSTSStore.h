@@ -18,6 +18,8 @@ namespace WebView {
 
 class WEBVIEW_API HSTSStore {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     static ErrorOr<Database::MigrationOutcome> migrate_schema(Database::Database&, Database::MigrationMode = Database::MigrationMode::Apply);
 
     static ErrorOr<NonnullOwnPtr<HSTSStore>> create(Database::Database&);
@@ -59,6 +61,7 @@ private:
         void remove_policies_observed_since(UnixDateTime since);
 
         auto take_dirty_policies() { return move(m_dirty_policies); }
+        void restore_dirty_policy(String const& domain, StoredPolicy const& policy);
 
     private:
         Policies m_policies;
@@ -66,10 +69,10 @@ private:
     };
 
     struct WEBVIEW_API PersistedStorage {
-        void insert_policy(String const& domain, StoredPolicy const& policy);
+        ErrorOr<void> insert_policy(String const& domain, StoredPolicy const& policy);
         TransientStorage::Policies select_all_policies();
 
-        Database::Database& database;
+        NonnullRefPtr<Database::Database> database;
         Statements statements;
         RefPtr<Core::Timer> synchronization_timer {};
     };

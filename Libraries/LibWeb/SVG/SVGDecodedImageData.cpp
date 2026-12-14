@@ -4,151 +4,195 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Checked.h>
 #include <AK/NeverDestroyed.h>
-#include <AK/NumericLimits.h>
 #include <AK/ScopeGuard.h>
+#include <LibAudio/RecordStream.h>
+#include <LibCompositing/DisplayList/RegisteredImageFrames.h>
 #include <LibGC/Heap.h>
+#include <LibGC/WeakHashMap.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibGfx/PaintingSurface.h>
 #include <LibJS/Runtime/ExternalMemory.h>
-#include <LibWeb/CSS/ComputedProperties.h>
+#include <LibMedia/Sinks/AudioOutputFactory.h>
+#include <LibMediaClient/RemotePlaybackManager.h>
+#include <LibTextCodec/Decoder.h>
+#include <LibWeb/CSS/ComputedValues.h>
+#include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Responses.h>
-#include <LibWeb/HTML/BrowsingContext.h>
-#include <LibWeb/HTML/DocumentState.h>
+#include <LibWeb/DOM/DocumentLoading.h>
+#include <LibWeb/DOM/DocumentObserver.h>
+#include <LibWeb/DOM/XMLDocument.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
-#include <LibWeb/HTML/Navigable.h>
-#include <LibWeb/HTML/NavigationParams.h>
-#include <LibWeb/HTML/Parser/HTMLParser.h>
-#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Painting/DisplayListPlayerSkia.h>
-#include <LibWeb/Painting/DisplayListRecordingContext.h>
-#include <LibWeb/Painting/DisplayListResourceStorage.h>
-#include <LibWeb/Painting/ViewportPaintable.h>
+#include <LibWeb/Painting/DocumentPaintState.h>
+#include <LibWeb/Painting/PaintableTypes.h>
+#include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
+#include <LibWeb/SVG/SVGForeignObjectElement.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
 #include <LibWeb/XML/XMLDocumentBuilder.h>
 #include <LibXML/Parser/Parser.h>
 
 namespace Web::SVG {
 
+struct DocumentObserverRoot : RefCounted<DocumentObserverRoot> {
+    GC_HOLDS_NO_CELL_EDGES;
+
+    explicit DocumentObserverRoot(DOM::DocumentObserver& observer)
+        : observer(observer)
+    {
+    }
+
+    GC::Root<DOM::DocumentObserver> observer;
+};
+
 GC_DEFINE_ALLOCATOR(SVGDecodedImageData);
 GC_DEFINE_ALLOCATOR(SVGDecodedImageData::SVGPageClient);
 
-class ScopedSVGImageDocument {
-public:
-    enum class FrameRequests {
-        Suppress,
-        RouteToCurrentImage,
-    };
-
-    ScopedSVGImageDocument(SVGDecodedImageData::SVGPageClient& page_client, DOM::Document& document, FrameRequests frame_requests, GC::Ptr<SVGDecodedImageData> current_image_data = nullptr)
-        : m_page_client(page_client)
-        , m_navigable(page_client.page().top_level_traversable())
-        , m_window(page_client.window())
-        , m_previous_document(*m_navigable->active_document())
-        , m_previous_current_image_data(page_client.current_svg_image_data())
-        , m_should_unsuppress_frame_requests(frame_requests == FrameRequests::Suppress)
-    {
-        if (m_should_unsuppress_frame_requests)
-            m_page_client->suppress_frame_requests();
-        m_page_client->set_current_svg_image_data(current_image_data);
-
-        document.set_browsing_context(m_navigable->active_browsing_context());
-        document.set_window(*m_window);
-        m_window->set_associated_document(document);
-        m_navigable->set_active_document(document);
-    }
-
-    ~ScopedSVGImageDocument()
-    {
-        m_navigable->set_active_document(m_previous_document);
-        m_window->set_associated_document(m_previous_document);
-
-        m_page_client->set_current_svg_image_data(m_previous_current_image_data.ptr());
-        if (m_should_unsuppress_frame_requests)
-            m_page_client->unsuppress_frame_requests();
-    }
-
-private:
-    GC::Ref<SVGDecodedImageData::SVGPageClient> m_page_client;
-    GC::Ref<HTML::LocalTraversableNavigable> m_navigable;
-    GC::Ref<HTML::Window> m_window;
-    GC::Ref<DOM::Document> m_previous_document;
-    GC::Weak<SVGDecodedImageData> m_previous_current_image_data;
-    bool m_should_unsuppress_frame_requests { false };
-};
-
-ErrorOr<GC::Ref<SVGDecodedImageData>> SVGDecodedImageData::create(GC::Ref<Page> host_page, URL::URL const& url, ReadonlyBytes data)
+static GC::Ref<SVGDecodedImageData::SVGPageClient> shared_svg_page_client_for_page(GC::Ref<Page> host_page)
 {
-    auto page_client = SVGPageClient::create(*host_page);
+    static NeverDestroyed<GC::WeakHashMap<Page, SVGDecodedImageData::SVGPageClient>> page_clients;
+    if (auto* page_client = page_clients->get(host_page))
+        return *page_client;
+
+    auto page_client = SVGDecodedImageData::SVGPageClient::create(*host_page);
     auto page = Page::create(*page_client);
     page->set_is_scripting_enabled(false);
     page_client->m_svg_page = page.ptr();
     page->set_top_level_traversable(HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {}));
-    auto navigable = page->top_level_traversable();
-    auto response = Fetch::Infrastructure::Response::create();
-    response->url_list().append(url);
-    auto origin = URL::Origin::create_opaque();
-    auto& heap = GC::Heap::the();
-    auto navigation_params = heap.allocate<HTML::NavigationParams>(OptionalNone {},
-        navigable,
-        nullptr,
-        response,
-        nullptr,
-        nullptr,
-        HTML::OpenerPolicyEnforcementResult { .url = url, .origin = origin, .opener_policy = HTML::OpenerPolicy {} },
-        nullptr,
-        origin,
-        heap.allocate<HTML::PolicyContainer>(heap),
-        HTML::SandboxingFlagSet {},
-        ReferrerPolicy::ReferrerPolicy::EmptyString,
-        HTML::OpenerPolicy {},
-        OptionalNone {},
-        HTML::UserNavigationInvolvement::None);
+    page_clients->set(host_page, page_client);
+    return page_client;
+}
 
-    auto document = MUST(DOM::Document::create_and_initialize(DOM::Document::Type::XML, "image/svg+xml"_utf16_fly_string, navigation_params));
-    navigable->set_ongoing_navigation({});
-    if (auto active_document = navigable->active_document())
-        active_document->destroy();
-    navigable->set_active_document(document);
-    auto& window = HTML::relevant_window(document);
-    document->browsing_context()->window_proxy()->set_window(GC::Ref { window });
+Optional<ScopedSVGImageDocument> ScopedSVGImageDocument::create_if_needed(GC::Ptr<DOM::Document const> document, FrameRequests frame_requests)
+{
+    if (!document || !document->is_decoded_svg())
+        return {};
 
-    ScopedSVGImageDocument scoped_document { *page_client, *document, ScopedSVGImageDocument::FrameRequests::Suppress };
+    return ScopedSVGImageDocument { *const_cast<DOM::Document*>(document.ptr()), frame_requests };
+}
 
-    auto result = [&] {
+ScopedSVGImageDocument::ScopedSVGImageDocument(DOM::Document& document, FrameRequests frame_requests)
+    : m_page_client(as<SVGDecodedImageData::SVGPageClient>(document.page().client()))
+    , m_navigable(m_page_client->page().local_traversable())
+    , m_window(m_page_client->window())
+    , m_previous_document(m_window->associated_document())
+    , m_previous_current_image_data(m_page_client->current_svg_image_data())
+    , m_should_unsuppress_frame_requests(frame_requests == FrameRequests::Suppress)
+{
+    VERIFY(document.is_decoded_svg());
+
+    if (m_should_unsuppress_frame_requests)
+        m_page_client->suppress_frame_requests();
+
+    GC::Ptr<SVGDecodedImageData> current_image_data;
+
+    for (auto& image : m_page_client->m_svg_image_data) {
+        if (&image.svg_document() == &document) {
+            current_image_data = &image;
+            break;
+        }
+    }
+
+    m_page_client->set_current_svg_image_data(current_image_data);
+
+    document.set_browsing_context(m_navigable->active_browsing_context());
+    document.set_window(*m_window);
+    m_window->set_associated_document(document);
+    m_navigable->set_active_document(document);
+}
+
+ScopedSVGImageDocument::ScopedSVGImageDocument(ScopedSVGImageDocument&& other)
+    : m_page_client(other.m_page_client)
+    , m_navigable(other.m_navigable)
+    , m_window(other.m_window)
+    , m_previous_document(other.m_previous_document)
+    , m_previous_current_image_data(move(other.m_previous_current_image_data))
+    , m_should_unsuppress_frame_requests(other.m_should_unsuppress_frame_requests)
+    , m_is_active(exchange(other.m_is_active, false))
+{
+}
+
+ScopedSVGImageDocument::~ScopedSVGImageDocument()
+{
+    if (!m_is_active)
+        return;
+
+    m_navigable->set_active_document(m_previous_document);
+    m_window->set_associated_document(m_previous_document);
+
+    m_page_client->set_current_svg_image_data(m_previous_current_image_data.ptr());
+    if (m_should_unsuppress_frame_requests)
+        m_page_client->unsuppress_frame_requests();
+}
+
+NonnullRefPtr<SVGDecodedImageData::DecodePromise> SVGDecodedImageData::decode(GC::Ref<Page> host_page, URL::URL const& url, ReadonlyBytes data)
+{
+    auto encoding = determine_xml_encoding(data, {});
+    auto source = TextCodec::decode_to_utf8(data, *TextCodec::decoder_for(encoding), TextCodec::ErrorMode::Fatal);
+    if (source.is_error())
+        return DecodePromise::rejected(source.release_error());
+
+    auto page_client = shared_svg_page_client_for_page(host_page);
+    auto& page = page_client->page();
+
+    auto document = DOM::XMLDocument::create(page, page_client->window(), url);
+    document->set_content_type("image/svg+xml"_utf16_fly_string);
+    document->set_encoding(Utf16String::from_utf8(encoding));
+    document->set_origin(URL::Origin::create_opaque());
+
+    ScopedSVGImageDocument scoped_document { *document, ScopedSVGImageDocument::FrameRequests::Suppress };
+
+    auto parse_failed = [&] {
         document->set_suppresses_attribute_style_invalidation(true);
         ScopeGuard restore_attribute_style_invalidation = [&] {
             document->set_suppresses_attribute_style_invalidation(false);
         };
 
-        XML::Parser parser(data, { .resolve_named_html_entity = resolve_named_html_entity });
+        XML::Parser parser(source.value(), { .resolve_named_html_entity = resolve_named_html_entity });
         XMLDocumentBuilder builder { document, XMLScriptingSupport::Disabled };
-        return parser.parse_with_listener(builder);
+        auto result = parser.parse_with_listener(builder);
+        if (result.is_error()) {
+            dbgln("SVGDecodedImageData: Failed to parse SVG: {}", result.error());
+            return true;
+        }
+        if (builder.has_error()) {
+            dbgln("SVGDecodedImageData: Failed to parse SVG: not namespace-well-formed");
+            return true;
+        }
+        return false;
     }();
-    if (result.is_error())
-        dbgln("SVGDecodedImageData: Failed to parse SVG: {}", result.error());
-
-    // Mark the document as completely loaded so that <use> elements
-    // (which defer cloning until the document is complete) resolve
-    // forward references to elements parsed after them.
-    document->completely_finish_loading();
+    // A parse error fails the image outright, as it does in Blink (SVGImage::DataChanged reports kSizeUnavailable once
+    // XMLErrors has replaced the document's root) and Gecko (VectorImage::OnSVGDocumentParsed calls OnSVGDocumentError
+    // when no SVG root came out of the parse) — whatever the builder had made of the document before the error isn't
+    // shown as if it were the image.
+    if (parse_failed)
+        return DecodePromise::rejected(Error::from_string_literal("SVGDecodedImageData: Failed to parse SVG"));
 
     auto* svg_root = document->first_child_of_type<SVG::SVGSVGElement>();
     if (!svg_root) {
         dbgln("SVGDecodedImageData: Invalid SVG input (no SVGSVGElement found)");
-        return Error::from_string_literal("SVGDecodedImageData: Invalid SVG input");
+        return DecodePromise::rejected(Error::from_string_literal("SVGDecodedImageData: Invalid SVG input"));
     }
-    auto svg_image_data = GC::Heap::the().allocate<SVGDecodedImageData>(page, page_client, document, *svg_root);
-    page_client->register_svg_image_data(svg_image_data);
-    return svg_image_data;
+    auto promise = DecodePromise::construct();
+    auto observer = DOM::DocumentObserver::create(*document);
+    // Keep the loading state alive until the document finishes loading its internal resources.
+    // NB: The observer's own function cannot keep the observer alive, as what it captures is traced from the observer.
+    auto observer_root = make_ref_counted<DocumentObserverRoot>(*observer);
+    observer->set_document_completely_loaded(GC::create_function(GC::Heap::the(), GC::captures(page_client, document, GC::Ref { *svg_root }, move(observer_root), promise), [](auto& page_client, auto& document, auto& svg_root, auto& observer_root, auto& promise) {
+        observer_root->observer->set_document_completely_loaded(nullptr);
+        auto svg_image_data = create(page_client->page(), page_client, document, svg_root);
+        page_client->register_svg_image_data(svg_image_data);
+        promise->resolve(svg_image_data);
+    }));
+    return promise;
+}
+
+GC::Ref<SVGDecodedImageData> SVGDecodedImageData::create(GC::Ref<Page> page, GC::Ref<SVGPageClient> page_client, GC::Ref<DOM::Document> document, GC::Ref<SVG::SVGSVGElement> root)
+{
+    return GC::Heap::the().allocate<SVGDecodedImageData>(page, page_client, document, root);
 }
 
 SVGDecodedImageData::SVGDecodedImageData(GC::Ref<Page> page, GC::Ref<SVGPageClient> page_client, GC::Ref<DOM::Document> document, GC::Ref<SVG::SVGSVGElement> root_element)
@@ -156,7 +200,20 @@ SVGDecodedImageData::SVGDecodedImageData(GC::Ref<Page> page, GC::Ref<SVGPageClie
     , m_page_client(page_client)
     , m_document(document)
     , m_root_element(root_element)
+    , m_vector_content_identity(next_vector_content_identity())
 {
+    bool holds_foreign_content = false;
+    document->for_each_in_subtree_of_type<SVGForeignObjectElement>([&](auto&) {
+        holds_foreign_content = true;
+        return TraversalDecision::Break;
+    });
+    document->set_decoded_svg_holds_foreign_content(holds_foreign_content);
+}
+
+u64 SVGDecodedImageData::next_vector_content_identity()
+{
+    static u64 s_next_vector_content_identity = 1;
+    return s_next_vector_content_identity++;
 }
 
 SVGDecodedImageData::~SVGDecodedImageData() = default;
@@ -176,96 +233,23 @@ void SVGDecodedImageData::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_root_element);
 }
 
-static size_t surface_external_memory_size(Gfx::PaintingSurface const& surface)
-{
-    auto surface_size = surface.size();
-    if (surface_size.is_empty())
-        return 0;
-
-    Checked<size_t> pixel_size = static_cast<size_t>(surface_size.width());
-    pixel_size *= static_cast<size_t>(surface_size.height());
-    pixel_size *= sizeof(u32);
-    if (pixel_size.has_overflow())
-        return NumericLimits<size_t>::max();
-    return pixel_size.value();
-}
-
 size_t SVGDecodedImageData::external_memory_size() const
 {
     size_t size = Base::external_memory_size();
     size = JS::saturating_add_external_memory_size(size, JS::hash_map_external_memory_size(m_cached_rendered_frames));
     for (auto const& cached_frame : m_cached_rendered_frames)
-        size = JS::saturating_add_external_memory_size(size, cached_frame.value.bitmap().data_size());
-
-    size = JS::saturating_add_external_memory_size(size, JS::hash_map_external_memory_size(m_cached_rendered_surfaces));
-    for (auto const& cached_surface : m_cached_rendered_surfaces)
-        size = JS::saturating_add_external_memory_size(size, surface_external_memory_size(*cached_surface.value));
+        size = JS::saturating_add_external_memory_size(size, cached_frame.value.size_in_bytes());
 
     return size;
 }
 
-static void copy_referenced_resources_to(
-    Painting::DisplayListResourceStorage& destination,
-    Painting::DisplayListResourceStorage const& source,
-    Painting::DisplayListResourceSet const& referenced_resources)
+Layout::RustFFI::DocumentHost const* SVGDecodedImageData::render_at_scale(Painting::VectorImageKey const& key) const
 {
-    Painting::DisplayListResourceSet empty_resource_set;
-    destination.apply_transaction(source.create_transaction(empty_resource_set, referenced_resources));
-}
-
-void SVGDecodedImageData::prune_cached_display_list_resources() const
-{
-    m_page_client->prune_cached_display_list_resources();
-}
-
-void SVGDecodedImageData::append_cached_display_list_resources(Painting::DisplayListResourceSet& retained_resources) const
-{
-    for (auto const& cached_display_list : m_cached_display_lists)
-        retained_resources.include(cached_display_list.value.referenced_resources);
-}
-
-void SVGDecodedImageData::append_paint_command_cache_source_resources(Painting::DisplayListResourceSet& retained_resources) const
-{
-    auto document_paintable = m_document->unsafe_paintable();
-    if (!document_paintable)
-        return;
-    document_paintable->append_paint_command_cache_source_resources(retained_resources);
-}
-
-Optional<Painting::DisplayListResource> SVGDecodedImageData::record_display_list(Gfx::IntSize size, CSS::PreferredColorScheme color_scheme, Painting::DisplayListResourceStorage& destination_resource_storage) const
-{
-    ScopedSVGImageDocument scoped_document { *m_page_client, *m_document, ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage, const_cast<SVGDecodedImageData&>(*this) };
+    ScopedSVGImageDocument scoped_document { *m_document, ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage };
     auto& navigable = *m_document->navigable();
-    auto& resource_storage = navigable.display_list_resource_storage();
-
-    RenderKey const key { size, color_scheme };
-
-    // `prefers-color-scheme` inside the image answers with the embedding element's used scheme, so
-    // the media query has to be evaluated again whenever that differs from the last recording.
-    if (m_color_scheme != color_scheme) {
-        m_color_scheme = color_scheme;
-        m_cached_rendered_frames.clear();
-        m_cached_rendered_surfaces.clear();
-        m_document->set_svg_image_color_scheme(color_scheme);
-        m_document->style_scope().invalidate_style_cache();
-        m_document->invalidate_style(DOM::StyleInvalidationReason::SettingsChange);
-    }
-
-    if (auto it = m_cached_display_lists.find(key); it != m_cached_display_lists.end()) {
-        copy_referenced_resources_to(destination_resource_storage, resource_storage, it->value.referenced_resources);
-        return Painting::DisplayListResource { *it->value.display_list, it->value.visual_context_tree };
-    }
-
-    // FIXME: Evict least used entries.
-    if (m_cached_display_lists.size() > 10) {
-        m_cached_display_lists.remove(m_cached_display_lists.begin());
-        prune_cached_display_list_resources();
-    }
-
-    m_page_client->begin_recording_display_list();
-    ScopeGuard finish_recording_display_list = [&] {
-        m_page_client->end_recording_display_list();
-    };
+    auto ffi_key = Painting::vector_image_key_to_ffi(key);
+    if (auto const* host = m_document->layout_node_arena_if_created() ? m_document->layout_node_arena().host() : nullptr; host && Layout::RustFFI::render_state_has_vector_image(host, &ffi_key))
+        return host;
 
     m_is_recording_display_list = true;
     ScopeGuard clear_recording_flag = [&] {
@@ -277,49 +261,143 @@ Optional<Painting::DisplayListResource> SVGDecodedImageData::record_display_list
         navigable.set_viewport_size(previous_viewport_size);
     };
 
-    navigable.set_viewport_size(size.to_type<CSSPixels>());
+    auto previous_device_pixels_per_css_pixel = m_page_client->device_pixels_per_css_pixel();
+    m_page_client->set_device_pixels_per_css_pixel(key.raster_scale);
+    ScopeGuard restore_device_pixels_per_css_pixel = [&] {
+        m_page_client->set_device_pixels_per_css_pixel(previous_device_pixels_per_css_pixel);
+    };
+
+    // `prefers-color-scheme` inside the image answers with the embedding element's used scheme, so
+    // the media query has to be evaluated again whenever that differs from the last recording.
+    if (m_color_scheme != key.color_scheme) {
+        m_color_scheme = key.color_scheme;
+        m_cached_rendered_frames.clear();
+        m_natural_size.clear();
+        m_document->set_svg_image_color_scheme(key.color_scheme);
+        m_document->style_scope().invalidate_style_cache();
+        m_document->record_style_environment_change(DOM::StyleEnvironmentChange::ColorScheme | DOM::StyleEnvironmentChange::MediaFeatures);
+    }
+
+    navigable.set_viewport_size(key.css_size);
+    Layout::ForcedReadScope read { *m_document };
     m_document->update_layout(DOM::UpdateLayoutReason::SVGDecodedImageDataRender);
-    auto display_list = m_document->record_display_list({}, resource_storage, Painting::PaintCommandCacheMode::ReadWrite);
-    if (!display_list)
-        return {};
-
-    auto document_paintable = m_document->paintable();
-    VERIFY(document_paintable);
-    VERIFY(document_paintable->display_list_used_as_paint_command_cache_source() == display_list.ptr());
-    auto referenced_resources = document_paintable->paint_command_cache_source_referenced_resources();
-    copy_referenced_resources_to(destination_resource_storage, resource_storage, referenced_resources);
-    auto visual_context_tree = document_paintable->visual_context_tree();
-    auto display_list_resource = Painting::DisplayListResource { *display_list, visual_context_tree };
-    m_cached_display_lists.set(key, CachedDisplayList { NonnullRefPtr<Painting::DisplayList> { *display_list }, move(visual_context_tree), move(referenced_resources) });
-    prune_cached_display_list_resources();
-    return display_list_resource;
-}
-
-RefPtr<Gfx::PaintingSurface> SVGDecodedImageData::render_to_surface(Gfx::IntSize size) const
-{
-    if (size.is_empty())
-        return {};
-
-    if (auto it = m_cached_rendered_surfaces.find(size); it != m_cached_rendered_surfaces.end())
-        return it->value;
-
-    // Prevent the cache from growing too big.
-    // FIXME: Evict least used entries.
-    if (m_cached_rendered_surfaces.size() > 10)
-        m_cached_rendered_surfaces.remove(m_cached_rendered_surfaces.begin());
-
-    auto surface = Gfx::PaintingSurface::create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied);
-    Painting::DisplayListResourceStorage resource_storage;
-    auto display_list = record_display_list(size, m_color_scheme, resource_storage);
-    if (!display_list.has_value())
+    if (!m_document->record_display_list(read, {}, Painting::PaintCommandCacheMode::ReadWrite))
         return nullptr;
 
-    Painting::DisplayListPlayerSkia display_list_player;
-    display_list_player.execute(*display_list->display_list, display_list->visual_context_tree, resource_storage, {}, surface);
-    display_list_player.flush(*surface);
+    VERIFY(m_document->has_committed_viewport_box());
+    auto* host = m_document->layout_node_arena().host();
+    if (!m_document->decoded_svg_holds_foreign_content()) {
+        Layout::RustFFI::render_state_keep_last_recording_as_vector_image(host, read, &ffi_key);
+        return host;
+    }
 
-    m_cached_rendered_surfaces.set(size, *surface);
-    return surface;
+    // The recording names the document's visual contexts, which the tape of a page that draws the image cannot take
+    // in, so the page draws a raster of it instead.
+    auto* compositor_host = host_compositor();
+    if (!compositor_host)
+        return nullptr;
+    Gfx::IntSize raster_size {
+        max(1, static_cast<int>(lroundf(key.css_size.width().to_float() * key.raster_scale))),
+        max(1, static_cast<int>(lroundf(key.css_size.height().to_float() * key.raster_scale))),
+    };
+    auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, raster_size);
+    if (bitmap.is_error())
+        return nullptr;
+    if (!compositor_host->rasterize_last_recording(*host, read, bitmap.value()))
+        return nullptr;
+    auto frame = Gfx::DecodedImageFrame::create(*bitmap.value());
+    if (frame.is_error())
+        return nullptr;
+    Layout::RustFFI::render_state_keep_image_frame_as_vector_image(host, &ffi_key, &frame.value(), raster_size);
+    return host;
+}
+
+// Force dark classifies an SVG image as a whole, from a sample of its authored pixels, as it does a raster image: An
+// image that comes out as an icon or line art is inverted as one picture, which keeps the contrast between its parts.
+void SVGDecodedImageData::classify_for_force_dark(Painting::VectorImageKey const& key) const
+{
+    auto* compositor_host = host_compositor();
+    auto const* host = m_document->layout_node_arena_if_created() ? m_document->layout_node_arena().host() : nullptr;
+    if (!compositor_host || !host)
+        return;
+    auto ffi_key = Painting::vector_image_key_to_ffi(key);
+
+    auto verdict = m_force_dark_verdicts.first_matching([&](auto const& verdict) {
+        return verdict.css_size == key.css_size && verdict.raster_scale == key.raster_scale && verdict.color_scheme == key.color_scheme;
+    });
+    if (!verdict.has_value()) {
+        Gfx::IntSize list_size {
+            max(1, static_cast<int>(lroundf(key.css_size.width().to_float() * key.raster_scale))),
+            max(1, static_cast<int>(lroundf(key.css_size.height().to_float() * key.raster_scale))),
+        };
+        // The classifier samples at most about a thousand pixels, so a sample this size shows it all it would see.
+        constexpr int maximum_sample_dimension = 64;
+        auto scale = min(1.f, static_cast<float>(maximum_sample_dimension) / max(list_size.width(), list_size.height()));
+        Gfx::IntSize sample_size { max(1, static_cast<int>(lroundf(list_size.width() * scale))), max(1, static_cast<int>(lroundf(list_size.height() * scale))) };
+        auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, sample_size);
+        if (bitmap.is_error())
+            return;
+        Painting::ImagePaint paint { Painting::ImagePaint::VectorImage { .host = host, .key = key, .list_size = list_size } };
+        Painting::ImagePaintRequest request {
+            .document = *m_document,
+            .dest_rect = { {}, sample_size.to_type<float>() },
+            .image_rendering = CSS::ImageRendering::Auto,
+            .color_scheme = key.color_scheme,
+            .gradient_stop_color_resolution_style = {},
+            .accumulated_scale = { 1, 1 },
+        };
+        if (!Painting::rasterize_image_paint(*compositor_host, paint, request, 1, bitmap.value()))
+            return;
+        auto frame = Gfx::DecodedImageFrame::create(*bitmap.value());
+        if (frame.is_error())
+            return;
+        auto should_invert = Compositing::classify_image_frame_for_force_dark(frame.value());
+        // An image resized through many sizes would otherwise keep a verdict for each; a dropped one is worked out again.
+        constexpr size_t maximum_force_dark_verdicts = 8;
+        if (m_force_dark_verdicts.size() >= maximum_force_dark_verdicts)
+            m_force_dark_verdicts.remove(0);
+        m_force_dark_verdicts.append({ key.css_size, key.raster_scale, key.color_scheme, should_invert });
+        verdict = m_force_dark_verdicts.last();
+    }
+    Layout::RustFFI::render_state_set_vector_image_force_dark(host, &ffi_key, verdict->should_invert);
+}
+
+// An SVG image inside another SVG image has an SVG page as its host. Walk up to the page that shows the outermost one.
+Compositor::CompositorHost* SVGDecodedImageData::host_compositor() const
+{
+    GC::Ref<Page> page = m_page_client->m_host_page;
+    while (page->client().is_svg_page_client())
+        page = static_cast<SVGPageClient&>(page->client()).m_host_page;
+    return page->client().compositor_host();
+}
+
+RefPtr<Gfx::Bitmap> SVGDecodedImageData::render_frame(Gfx::IntSize size) const
+{
+    auto* compositor_host = host_compositor();
+    if (!compositor_host)
+        return nullptr;
+
+    auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, size);
+    if (bitmap.is_error())
+        return nullptr;
+
+    Painting::VectorImageKey key { size.to_type<CSSPixels>(), 1, m_color_scheme };
+    auto const* host = render_at_scale(key);
+    if (!host)
+        return nullptr;
+
+    Painting::ImagePaint paint { Painting::ImagePaint::VectorImage { .host = host, .key = key, .list_size = size } };
+    Painting::ImagePaintRequest request {
+        .document = *m_document,
+        .dest_rect = { {}, size.to_type<float>() },
+        .image_rendering = CSS::ImageRendering::Auto,
+        .color_scheme = m_color_scheme,
+        .gradient_stop_color_resolution_style = {},
+        .accumulated_scale = { 1, 1 },
+    };
+    if (!Painting::rasterize_image_paint(*compositor_host, paint, request, 1, bitmap.value()))
+        return nullptr;
+    return bitmap.release_value();
 }
 
 Optional<Gfx::DecodedImageFrame> SVGDecodedImageData::current_frame(Gfx::IntSize size) const
@@ -330,14 +408,21 @@ Optional<Gfx::DecodedImageFrame> SVGDecodedImageData::current_frame(Gfx::IntSize
     if (auto it = m_cached_rendered_frames.find(size); it != m_cached_rendered_frames.end())
         return it->value;
 
+    auto bitmap = render_frame(size);
+    if (!bitmap)
+        return {};
+
+    auto decoded_frame = Gfx::DecodedImageFrame::create(*bitmap);
+    if (decoded_frame.is_error())
+        return {};
+
     // Prevent the cache from growing too big.
     // FIXME: Evict least used entries.
     if (m_cached_rendered_frames.size() > 10)
         m_cached_rendered_frames.remove(m_cached_rendered_frames.begin());
 
-    auto decoded_frame = Gfx::DecodedImageFrame { *render_to_surface(size)->snapshot_bitmap() };
-    m_cached_rendered_frames.set(size, decoded_frame);
-    return decoded_frame;
+    m_cached_rendered_frames.set(size, decoded_frame.value());
+    return decoded_frame.release_value();
 }
 
 Optional<Gfx::DecodedImageFrame> SVGDecodedImageData::default_frame(Gfx::IntSize size) const
@@ -347,53 +432,55 @@ Optional<Gfx::DecodedImageFrame> SVGDecodedImageData::default_frame(Gfx::IntSize
     return current_frame(size);
 }
 
+// https://svgwg.org/svg2-draft/coords.html#SizingSVGInCSS
+CSS::SizeWithAspectRatio const& SVGDecodedImageData::natural_size() const
+{
+    if (m_natural_size.has_value())
+        return *m_natural_size;
+
+    CSS::SizeWithAspectRatio natural_size;
+    {
+        ScopedSVGImageDocument scoped_document { *m_document, ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage };
+        m_document->update_style();
+        auto const* sizing_values = m_root_element->style_group<CSS::ComputedValues::SizingValues>();
+        VERIFY(sizing_values);
+        auto absolute_length = [](auto const& size) -> Optional<CSSPixels> {
+            double pixels = 0;
+            if (!CSS::ComputedValuesFFI::rust_computed_size_absolute_length_px(&size, &pixels))
+                return {};
+            return CSSPixels::nearest_value_for(pixels);
+        };
+        natural_size.width = absolute_length(sizing_values->width);
+        natural_size.height = absolute_length(sizing_values->height);
+    }
+
+    if (natural_size.width.has_value() && natural_size.height.has_value() && *natural_size.width > 0 && *natural_size.height > 0) {
+        natural_size.aspect_ratio = *natural_size.width / *natural_size.height;
+    } else if (auto const& viewbox = m_root_element->view_box(); viewbox.has_value()) {
+        auto viewbox_width = CSSPixels::nearest_value_for(viewbox->width);
+        auto viewbox_height = CSSPixels::nearest_value_for(viewbox->height);
+        if (viewbox_width != 0 && viewbox_height != 0)
+            natural_size.aspect_ratio = viewbox_width / viewbox_height;
+    }
+
+    // The style flush above may clear this cache through a frame request, so the result is stored only after it.
+    m_natural_size = natural_size;
+    return *m_natural_size;
+}
+
 Optional<CSSPixels> SVGDecodedImageData::intrinsic_width() const
 {
-    // https://www.w3.org/TR/SVG2/coords.html#SizingSVGInCSS
-    ScopedSVGImageDocument scoped_document { *m_page_client, *m_document, ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage, const_cast<SVGDecodedImageData&>(*this) };
-    m_document->update_style();
-    auto const root_element_style = m_root_element->computed_values();
-    VERIFY(root_element_style);
-    auto const& width_value = root_element_style->width();
-    if (width_value.is_length() && width_value.length().is_absolute())
-        return width_value.length().absolute_length_to_px();
-    return {};
+    return natural_size().width;
 }
 
 Optional<CSSPixels> SVGDecodedImageData::intrinsic_height() const
 {
-    // https://www.w3.org/TR/SVG2/coords.html#SizingSVGInCSS
-    ScopedSVGImageDocument scoped_document { *m_page_client, *m_document, ScopedSVGImageDocument::FrameRequests::RouteToCurrentImage, const_cast<SVGDecodedImageData&>(*this) };
-    m_document->update_style();
-    auto const root_element_style = m_root_element->computed_values();
-    VERIFY(root_element_style);
-    auto const& height_value = root_element_style->height();
-    if (height_value.is_length() && height_value.length().is_absolute())
-        return height_value.length().absolute_length_to_px();
-    return {};
+    return natural_size().height;
 }
 
 Optional<CSSPixelFraction> SVGDecodedImageData::intrinsic_aspect_ratio() const
 {
-    // https://www.w3.org/TR/SVG2/coords.html#SizingSVGInCSS
-    auto width = intrinsic_width();
-    auto height = intrinsic_height();
-    if (width.has_value() && height.has_value() && *width > 0 && *height > 0)
-        return *width / *height;
-
-    if (auto const& viewbox = m_root_element->view_box(); viewbox.has_value()) {
-        auto viewbox_width = CSSPixels::nearest_value_for(viewbox->width);
-
-        if (viewbox_width == 0)
-            return {};
-
-        auto viewbox_height = CSSPixels::nearest_value_for(viewbox->height);
-        if (viewbox_height == 0)
-            return {};
-
-        return viewbox_width / viewbox_height;
-    }
-    return {};
+    return natural_size().aspect_ratio;
 }
 
 void SVGDecodedImageData::SVGPageClient::visit_edges(Visitor& visitor)
@@ -408,42 +495,9 @@ void SVGDecodedImageData::SVGPageClient::register_svg_image_data(SVGDecodedImage
     m_svg_image_data.set(svg_image_data);
 }
 
-void SVGDecodedImageData::SVGPageClient::prune_cached_display_list_resources() const
-{
-    if (m_display_list_recording_count > 0) {
-        m_has_pending_display_list_resource_prune = true;
-        return;
-    }
-
-    prune_cached_display_list_resources_now();
-}
-
-void SVGDecodedImageData::SVGPageClient::prune_cached_display_list_resources_now() const
-{
-    Painting::DisplayListResourceSet retained_resources;
-    for (auto& svg_image_data : m_svg_image_data) {
-        svg_image_data.append_cached_display_list_resources(retained_resources);
-        svg_image_data.append_paint_command_cache_source_resources(retained_resources);
-    }
-
-    m_svg_page->top_level_traversable()->display_list_resource_storage().retain_only(retained_resources);
-}
-
-void SVGDecodedImageData::SVGPageClient::end_recording_display_list()
-{
-    VERIFY(m_display_list_recording_count > 0);
-    --m_display_list_recording_count;
-
-    if (m_display_list_recording_count > 0 || !m_has_pending_display_list_resource_prune)
-        return;
-
-    m_has_pending_display_list_resource_prune = false;
-    prune_cached_display_list_resources_now();
-}
-
 HTML::Window& SVGDecodedImageData::SVGPageClient::window() const
 {
-    auto window = m_svg_page->top_level_traversable()->active_window();
+    auto window = m_svg_page->local_traversable()->active_window();
     VERIFY(window);
     return *window;
 }
@@ -467,6 +521,42 @@ void SVGDecodedImageData::SVGPageClient::request_frame()
         svg_image_data.did_request_frame();
 }
 
+void SVGDecodedImageData::SVGPageClient::request_frame_for(DOM::Document const& document)
+{
+    if (m_frame_request_suppression_count > 0)
+        return;
+
+    // Only the image of the document asking for the frame changes. A document that's still being decoded has no image
+    // yet, and so nothing to invalidate. Invalidating every image instead would make loading n images take O(n^3)
+    // time, since each invalidation prunes the cached resources of every image.
+    for (auto& svg_image_data : m_svg_image_data) {
+        if (&svg_image_data.svg_document() == &document) {
+            svg_image_data.did_request_frame();
+            return;
+        }
+    }
+}
+
+NonnullRefPtr<Media::AudioOutputFactory> SVGDecodedImageData::SVGPageClient::create_audio_output_factory()
+{
+    return m_host_page->client().create_audio_output_factory();
+}
+
+NonnullOwnPtr<MediaClient::RemotePlaybackManager> SVGDecodedImageData::SVGPageClient::create_media_playback_manager(Media::PlaybackMode mode)
+{
+    return m_host_page->client().create_media_playback_manager(mode);
+}
+
+void SVGDecodedImageData::SVGPageClient::rebind_media_playback_manager(MediaClient::RemotePlaybackManager& playback_manager)
+{
+    m_host_page->client().rebind_media_playback_manager(playback_manager);
+}
+
+NonnullRefPtr<Audio::RecordStream::CreatePromise> SVGDecodedImageData::SVGPageClient::create_audio_record_stream(StringView device_id, Audio::RecordStream::RecordCallback callback)
+{
+    return m_host_page->client().create_audio_record_stream(device_id, move(callback));
+}
+
 void SVGDecodedImageData::did_request_frame()
 {
     // Recording the SVG image can itself schedule a frame request through the
@@ -485,7 +575,7 @@ void SVGDecodedImageData::did_request_frame()
     if (m_has_pending_client_notification)
         return;
     m_has_pending_client_notification = true;
-    Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(heap(), [self = GC::Ref { *this }] {
+    Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(heap(), GC::captures(GC::Ref { *this }), [](auto& self) {
         self->m_has_pending_client_notification = false;
         self->notify_clients_did_update();
     }));
@@ -493,19 +583,68 @@ void SVGDecodedImageData::did_request_frame()
 
 void SVGDecodedImageData::invalidate_cached_rendering()
 {
+    m_vector_content_identity = next_vector_content_identity();
+    m_natural_size.clear();
     m_cached_rendered_frames.clear();
-    m_cached_rendered_surfaces.clear();
-    m_cached_display_lists.clear();
-    prune_cached_display_list_resources();
+    m_force_dark_verdicts.clear();
+    if (auto* arena = m_document->layout_node_arena_if_created())
+        Layout::RustFFI::render_state_forget_vector_images(arena->host());
 }
 
-void SVGDecodedImageData::paint(DisplayListRecordingContext& context, Gfx::IntRect dst_rect, CSS::ImageRendering, CSS::PreferredColorScheme color_scheme) const
+bool SVGDecodedImageData::has_active_view_box() const
 {
-    auto display_list = record_display_list(dst_rect.size(), color_scheme, context.display_list_recorder().resource_storage());
-    if (!display_list.has_value())
-        return;
+    return m_root_element->active_view_box().has_value();
+}
 
-    context.display_list_recorder().paint_nested_display_list(*display_list, dst_rect);
+Optional<Painting::ImagePaint> SVGDecodedImageData::image_paint(Painting::ImagePaintRequest const& request) const
+{
+    // The destination rect is in the recording's local units, which the visual context chain may
+    // magnify arbitrarily (an SVG viewport's user units, a CSS transform); the raster resolution
+    // follows the accumulated on-screen scale so the replayed content stays sharp.
+    auto dst_rect = request.dest_rect;
+    auto accumulated_scale = request.accumulated_scale;
+    auto color_scheme = request.color_scheme;
+    constexpr int maximum_raster_dimension = 16384;
+    auto raster_dimension = [&](float local_size, float scale) {
+        if (!(scale > 0))
+            scale = 1;
+        return clamp(static_cast<int>(lroundf(local_size * scale)), 1, maximum_raster_dimension);
+    };
+    Gfx::IntSize raster_size {
+        raster_dimension(dst_rect.width(), accumulated_scale.width()),
+        raster_dimension(dst_rect.height(), accumulated_scale.height()),
+    };
+
+    // A document with an active viewBox renders the same proportions at any viewport, so it lays
+    // out directly at the raster size and its recorded coordinates land on the raster's pixel
+    // grid exactly. Without one, the layout viewport determines the content's proportions, so
+    // layout happens at the local size and only the raster resolution follows the scale.
+    Painting::VectorImageKey key;
+    Gfx::IntSize list_size;
+    if (m_root_element->active_view_box().has_value()) {
+        key = { raster_size.to_type<CSSPixels>(), 1, color_scheme };
+        list_size = raster_size;
+    } else {
+        auto css_size = CSSPixelSize {
+            clamp(CSSPixels::nearest_value_for(dst_rect.width()), CSSPixels::smallest_positive_value(), CSSPixels(maximum_raster_dimension)),
+            clamp(CSSPixels::nearest_value_for(dst_rect.height()), CSSPixels::smallest_positive_value(), CSSPixels(maximum_raster_dimension)),
+        };
+        auto raster_scale = max(accumulated_scale.width(), accumulated_scale.height());
+        if (!(raster_scale > 0))
+            raster_scale = 1;
+        auto maximum_raster_scale = static_cast<float>(maximum_raster_dimension) / max(css_size.width(), css_size.height()).to_float();
+        raster_scale = min(raster_scale, maximum_raster_scale);
+        key = { css_size, raster_scale, color_scheme };
+        list_size = {
+            max(1, static_cast<int>(lroundf(css_size.width().to_float() * raster_scale))),
+            max(1, static_cast<int>(lroundf(css_size.height().to_float() * raster_scale))),
+        };
+    }
+    auto const* host = render_at_scale(key);
+    if (!host)
+        return {};
+
+    return Painting::ImagePaint { Painting::ImagePaint::VectorImage { .host = host, .key = key, .list_size = list_size } };
 }
 
 }

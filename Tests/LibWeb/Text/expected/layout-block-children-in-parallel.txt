@@ -1,0 +1,9 @@
+243 boxes
+first layout: 500x2628, digest 247093281
+narrower root: 420x2916, digest 731960194
+a float reaches further: 420x3060, digest 865355136
+a float is removed: 420x3040, digest 233071097
+one paragraph grows: 420x3070, digest 869935723
+a margin before everything grows: 420x3102, digest 425365861
+a new float comes in: 420x3102, digest 610711684
+clearance goes: 420x2968, digest 134219038

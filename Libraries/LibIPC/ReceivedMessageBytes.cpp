@@ -7,58 +7,36 @@
 #include <AK/RefCounted.h>
 #include <LibIPC/ReceivedMessageBytes.h>
 
-#if defined(AK_OS_MACOS)
-#    include <mach/mach.h>
-#endif
-
 namespace IPC {
 
 class ReceivedMessageBytes::Impl final : public RefCounted<ReceivedMessageBytes::Impl> {
 public:
     explicit Impl(Vector<u8> bytes)
-        : m_storage_type(StorageType::Vector)
-        , m_vector(move(bytes))
+        : m_vector(move(bytes))
+        , m_bytes(m_vector)
     {
     }
 
-#if defined(AK_OS_MACOS)
-    Impl(void* vm_region_address, size_t vm_region_size)
-        : m_storage_type(StorageType::VMRegion)
-        , m_vm_region_address(vm_region_address)
-        , m_vm_region_size(vm_region_size)
+    Impl(ReadonlyBytes bytes, void* foreign_owner, void (*release_foreign_owner)(void*))
+        : m_bytes(bytes)
+        , m_foreign_owner(foreign_owner)
+        , m_release_foreign_owner(release_foreign_owner)
     {
     }
-#endif
 
     ~Impl()
     {
-#if defined(AK_OS_MACOS)
-        if (m_storage_type == StorageType::VMRegion && m_vm_region_size > 0)
-            vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(m_vm_region_address), m_vm_region_size);
-#endif
+        if (m_release_foreign_owner)
+            m_release_foreign_owner(m_foreign_owner);
     }
 
-    ReadonlyBytes bytes() const
-    {
-        switch (m_storage_type) {
-        case StorageType::Vector:
-            return m_vector;
-        case StorageType::VMRegion:
-            return { static_cast<u8 const*>(m_vm_region_address), m_vm_region_size };
-        }
-        VERIFY_NOT_REACHED();
-    }
+    ReadonlyBytes bytes() const { return m_bytes; }
 
 private:
-    enum class StorageType {
-        Vector,
-        VMRegion,
-    };
-
-    StorageType m_storage_type { StorageType::Vector };
     Vector<u8> m_vector;
-    void* m_vm_region_address { nullptr };
-    size_t m_vm_region_size { 0 };
+    ReadonlyBytes m_bytes;
+    void* m_foreign_owner { nullptr };
+    void (*m_release_foreign_owner)(void*) { nullptr };
 };
 
 ReceivedMessageBytes::ReceivedMessageBytes() = default;
@@ -74,21 +52,14 @@ ReceivedMessageBytes::ReceivedMessageBytes(NonnullRefPtr<Impl> impl)
 {
 }
 
-ReceivedMessageBytes ReceivedMessageBytes::from_vector(Vector<u8> bytes)
+ReceivedMessageBytes ReceivedMessageBytes::adopt_foreign_storage(ReadonlyBytes bytes, void* owner, void (*release)(void* owner))
 {
-    if (bytes.is_empty())
+    if (bytes.is_empty()) {
+        release(owner);
         return {};
-    return ReceivedMessageBytes { adopt_ref(*new Impl(move(bytes))) };
+    }
+    return ReceivedMessageBytes { adopt_ref(*new Impl(bytes, owner, release)) };
 }
-
-#if defined(AK_OS_MACOS)
-ReceivedMessageBytes ReceivedMessageBytes::adopt_vm_region(void* address, size_t size)
-{
-    if (size == 0)
-        return {};
-    return ReceivedMessageBytes { adopt_ref(*new Impl(address, size)) };
-}
-#endif
 
 ReadonlyBytes ReceivedMessageBytes::bytes() const
 {

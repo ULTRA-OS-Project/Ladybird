@@ -6,12 +6,11 @@
 
 #include <AK/ByteBuffer.h>
 #include <AK/Endian.h>
+#include <AK/Function.h>
 #include <AK/IPv4Address.h>
-#include <AK/IPv6Address.h>
-#include <AK/MemoryStream.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Socket.h>
-#include <LibCore/TCPServer.h>
+#include <LibCore/Timer.h>
 #include <LibCore/UDPServer.h>
 #include <LibDNS/Resolver.h>
 #include <LibTest/TestCase.h>
@@ -20,177 +19,371 @@
 
 namespace {
 
-// Builds a canned DNS response for a query: It echoes the question section and answers with one fixed A and one fixed
-// AAAA record. The resolver correlates responses to lookups by header ID, and reads the answer section. Enough to drive
-// a successful lookup while exercising the real wire encode and decode paths — without depending on a live DNS server.
-ErrorOr<ByteBuffer> build_dns_response(ReadonlyBytes query_bytes)
+// The resolver's wire format lives in Rust and has tests of its own there. These only need a canned answer: the query
+// echoed back as a response, with one A record for the queried name.
+ByteBuffer build_dns_response(ReadonlyBytes query)
 {
-    FixedMemoryStream stream { query_bytes };
-    auto query = TRY(DNS::Messages::Message::from_raw(stream));
+    auto response = MUST(ByteBuffer::copy(query));
+    // QR: this is a response. RA: recursion is available.
+    response[2] |= 0x80;
+    response[3] |= 0x80;
+    // ANCOUNT = 1, and no additional records (the query may have carried an OPT record).
+    response[6] = 0;
+    response[7] = 1;
+    response[10] = 0;
+    response[11] = 0;
 
-    DNS::Messages::Message response;
-    response.header.id = query.header.id;
-    response.header.options.set_recursion_available(true);
-    response.header.options.set_response_code(DNS::Messages::Options::ResponseCode::NoError);
-    response.header.question_count = query.questions.size();
-    response.questions = move(query.questions);
+    // Drop whatever follows the question: name, QTYPE, QCLASS.
+    size_t offset = 12;
+    while (response[offset] != 0)
+        offset += response[offset] + 1;
+    offset += 1 + 4;
+    response.trim(offset, false);
 
-    auto name = response.questions.is_empty()
-        ? DNS::Messages::DomainName::from_string("example.com"sv)
-        : response.questions.first().name;
-
-    response.answers.append(DNS::Messages::ResourceRecord {
-        name, DNS::Messages::ResourceType::A, DNS::Messages::Class::IN, 300,
-        DNS::Messages::Records::A { IPv4Address { 192, 0, 2, 1 } }, {} });
-    response.answers.append(DNS::Messages::ResourceRecord {
-        name, DNS::Messages::ResourceType::AAAA, DNS::Messages::Class::IN, 300,
-        DNS::Messages::Records::AAAA { IPv6Address::loopback() }, {} });
-    response.header.answer_count = response.answers.size();
-
-    ByteBuffer out;
-    TRY(response.to_raw(out));
-    return out;
+    u8 const answer[] = {
+        0xc0,
+        0x0c, // NAME: a pointer to the question's name
+        0x00,
+        0x01, // TYPE: A
+        0x00,
+        0x01, // CLASS: IN
+        0x00,
+        0x00,
+        0x01,
+        0x2c, // TTL: 300
+        0x00,
+        0x04, // RDLENGTH
+        192,
+        0,
+        2,
+        1, // RDATA
+    };
+    response.append(answer, sizeof(answer));
+    return response;
 }
 
-void expect_successful_lookup(DNS::Resolver& resolver, Core::EventLoop& loop)
+ByteBuffer frame(ReadonlyBytes message)
 {
-    TRY_OR_FAIL(resolver.when_socket_ready()->await());
-
-    resolver.lookup("example.com", DNS::Messages::Class::IN, { DNS::Messages::ResourceType::A, DNS::Messages::ResourceType::AAAA })
-        ->when_resolved([&](auto& result) {
-            EXPECT(!result->records().is_empty());
-            loop.quit(0);
-        })
-        .when_rejected([&](auto& error) {
-            outln("Failed to resolve: {}", error);
-            loop.quit(1);
-        });
-
-    EXPECT_EQ(0, loop.exec());
+    ByteBuffer framed;
+    BigEndian<u16> length = message.size();
+    framed.append(&length, sizeof(length));
+    framed.append(message);
+    return framed;
 }
+
+// System-lookup workers post results to their originating event loop and expect it to outlive them.
+// Share one process-lifetime loop; each test runs it until its goal is reached.
+Core::EventLoop& event_loop()
+{
+    static auto& event_loop = *new Core::EventLoop;
+    VERIFY(&Core::EventLoop::current() == &event_loop);
+    return event_loop;
+}
+
+// Runs the event loop until the goal is reached, or fails the test once that takes too long.
+[[nodiscard]] bool spin_until(Function<bool()> goal)
+{
+    bool timed_out = false;
+    auto timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(10), [&] { timed_out = true; });
+    timer->start();
+    event_loop().spin_until([&] { return timed_out || goal(); });
+    timer->stop();
+    if (timed_out) {
+        FAIL("Timed out waiting on the event loop");
+        return false;
+    }
+    return true;
+}
+
+ErrorOr<NonnullRefPtr<DNS::LookupResult const>> await_lookup(NonnullRefPtr<DNS::Resolver::ResultPromise> const& promise)
+{
+    Optional<ErrorOr<NonnullRefPtr<DNS::LookupResult const>>> result;
+    promise->when_resolved([&](auto& lookup_result) { result = lookup_result; })
+        .when_rejected([&](auto& error) { result = Error::copy(error); });
+    auto settled = spin_until([&] { return result.has_value(); });
+    // NB: A lookup that settles after all must not reach into this frame.
+    promise->on_resolution = nullptr;
+    promise->on_rejection = nullptr;
+    if (!settled)
+        return Error::from_string_literal("The lookup did not settle");
+    return result.release_value();
+}
+
+bool is_pending(DNS::Resolver::ResultPromise& promise)
+{
+    return !promise.is_resolved() && !promise.is_rejected();
+}
+
+// A stream the test drives by hand: it connects when the test says so, and answers what is written to it.
+class FakeStream final : public DNS::StreamConnection {
+    AK_ALLOC_WITH_KMALLOC;
+
+public:
+    virtual void write(ReadonlyBytes bytes) override
+    {
+        written.append(bytes);
+        while (written.size() >= 2) {
+            size_t length = written[0] << 8 | written[1];
+            if (written.size() < 2 + length)
+                break;
+            auto query = MUST(ByteBuffer::copy(written.bytes().slice(2, length)));
+            written = MUST(ByteBuffer::copy(written.bytes().slice(2 + length)));
+            ++queries;
+            if (answer_queries) {
+                auto response = build_dns_response(query);
+                auto framed = frame(response);
+                on_data(framed.bytes());
+            }
+        }
+    }
+
+    ByteBuffer written;
+    size_t queries { 0 };
+    bool answer_queries { true };
+};
 
 }
 
 TEST_CASE(test_udp)
 {
-    Core::EventLoop loop;
-
+    event_loop();
     auto server = Core::UDPServer::construct();
     EXPECT(server->bind(IPv4Address { 127, 0, 0, 1 }, 0));
-    auto server_port = server->local_port().value();
-
+    size_t queries = 0;
     server->on_ready_to_receive = [&] {
         sockaddr_in from {};
         auto query = MUST(server->receive(4096, from));
-        auto response = MUST(build_dns_response(query.bytes()));
-        MUST(server->send(response.bytes(), from));
+        ++queries;
+        auto response = build_dns_response(query.bytes());
+        MUST(server->send(response, from));
     };
 
-    DNS::Resolver resolver {
-        [server_port] -> ErrorOr<DNS::Resolver::SocketResult> {
-            Core::SocketAddress address { IPv4Address { 127, 0, 0, 1 }, server_port };
-            return DNS::Resolver::SocketResult {
-                TRY(Core::BufferedSocket<Core::UDPSocket>::create(TRY(Core::UDPSocket::connect(address)))),
-                DNS::Resolver::ConnectionMode::UDP,
-            };
-        }
-    };
+    DNS::Resolver resolver;
+    resolver.set_server(DNS::Resolver::Server { "127.0.0.1", server->local_port().value(), DNS::Resolver::ServerTransport::UDP });
 
-    expect_successful_lookup(resolver, loop);
+    auto result = TRY_OR_FAIL(await_lookup(resolver.lookup("example.com", DNS::Messages::Class::IN, { DNS::Messages::ResourceType::A })));
+    auto addresses = result->cached_addresses();
+    EXPECT_EQ(addresses.size(), 1u);
+    EXPECT_EQ(addresses.first().get<IPv4Address>(), (IPv4Address { 192, 0, 2, 1 }));
+    EXPECT_EQ(result->records().first().text, "192.0.2.1"sv);
+
+    // The second lookup comes from the cache.
+    (void)TRY_OR_FAIL(await_lookup(resolver.lookup("example.com", DNS::Messages::Class::IN, { DNS::Messages::ResourceType::A })));
+    EXPECT_EQ(queries, 1u);
 }
 
-TEST_CASE(test_tcp)
+TEST_CASE(test_tls_lookups_wait_for_the_handshake_without_blocking)
 {
-    Core::EventLoop loop;
+    event_loop();
+    FakeStream* stream = nullptr;
+    Optional<ByteString> server_name;
 
-    auto server = MUST(Core::TCPServer::try_create());
-    MUST(server->listen(IPv4Address { 127, 0, 0, 1 }, 0, Core::TCPServer::AllowAddressReuse::Yes));
-    auto server_port = server->local_port().value();
+    DNS::Resolver resolver;
+    resolver.set_stream_connector([&](Core::SocketAddress const& address, ByteString const& name, DNS::StreamSecurity security) -> ErrorOr<NonnullOwnPtr<DNS::StreamConnection>> {
+        EXPECT_EQ(address.port(), 853);
+        EXPECT(security == DNS::StreamSecurity::TLS);
+        server_name = name;
+        auto fake = make<FakeStream>();
+        stream = fake.ptr();
+        return fake;
+    });
+    resolver.set_server(DNS::Resolver::Server { "9.9.9.9", 853, DNS::Resolver::ServerTransport::TLS });
 
-    Vector<NonnullOwnPtr<Core::TCPSocket>> connections;
-    ByteBuffer inbox;
-    server->on_ready_to_accept = [&] {
-        // The listening socket is non-blocking — so a readiness notification can outpace the connection. Tolerate
-        // accept() reporting nothing is ready yet.
-        auto accepted = server->accept();
-        if (accepted.is_error())
-            return;
-        connections.append(accepted.release_value());
-        auto& socket = *connections.last();
-        socket.on_ready_to_read = [&socket, &inbox] {
-            // The accepted socket is non-blocking and TCP is a stream — so read what is available, and accumulate it
-            // until the framed message is complete.
-            u8 chunk[1024];
-            auto read = socket.read_some({ chunk, sizeof(chunk) });
-            if (read.is_error() || inbox.try_append(read.value()).is_error())
-                return;
+    auto promise = resolver.lookup("example.com", DNS::Messages::Class::IN, { DNS::Messages::ResourceType::A });
 
-            // DNS over TCP frames each message with a 2-byte length prefix.
-            if (inbox.size() < sizeof(u16))
-                return;
-            u16 const message_size = (static_cast<u16>(inbox[0]) << 8) | inbox[1];
-            if (inbox.size() < sizeof(u16) + message_size)
-                return;
+    // The event loop keeps going while the handshake is under way.
+    bool timer_fired = false;
+    auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(50), [&] { timer_fired = true; });
+    timer->start();
+    if (!spin_until([&] { return timer_fired; }))
+        return;
+    if (!stream) {
+        FAIL("The lookup did not connect to the DNS server");
+        return;
+    }
+    EXPECT_EQ(server_name, "9.9.9.9"sv);
+    EXPECT(is_pending(*promise));
+    EXPECT_EQ(stream->queries, 0u);
 
-            auto response = MUST(build_dns_response(inbox.bytes().slice(sizeof(u16), message_size)));
-            ByteBuffer framed;
-            NetworkOrdered<u16> framed_size = response.size();
-            MUST(framed.try_append(&framed_size, sizeof(framed_size)));
-            MUST(framed.try_append(response));
-            MUST(socket.write_until_depleted(framed.bytes()));
-            inbox.clear();
-        };
-    };
+    stream->on_connected();
+    (void)TRY_OR_FAIL(await_lookup(promise));
+    EXPECT_EQ(stream->queries, 1u);
+}
 
-    DNS::Resolver resolver {
-        [server_port] -> ErrorOr<DNS::Resolver::SocketResult> {
-            Core::SocketAddress address { IPv4Address { 127, 0, 0, 1 }, server_port };
-            auto socket = TRY(Core::TCPSocket::connect(address));
-            TRY(socket->set_blocking(false));
-            return DNS::Resolver::SocketResult {
-                TRY(Core::BufferedSocket<Core::TCPSocket>::create(move(socket))),
-                DNS::Resolver::ConnectionMode::TCP,
-            };
-        }
-    };
+TEST_CASE(test_tls_handshake_failure_fails_lookups)
+{
+    event_loop();
+    FakeStream* stream = nullptr;
+    DNS::Resolver resolver;
+    resolver.set_stream_connector([&](auto const&, auto const&, auto) -> ErrorOr<NonnullOwnPtr<DNS::StreamConnection>> {
+        auto fake = make<FakeStream>();
+        stream = fake.ptr();
+        return fake;
+    });
+    resolver.set_server(DNS::Resolver::Server { "9.9.9.9", 853, DNS::Resolver::ServerTransport::TLS });
 
-    expect_successful_lookup(resolver, loop);
+    auto promise = resolver.lookup("example.com", DNS::Messages::Class::IN, { DNS::Messages::ResourceType::A });
+    if (!spin_until([&] { return stream != nullptr; }))
+        return;
+    stream->on_error(Error::from_string_literal("certificate verify failed"));
+    EXPECT(await_lookup(promise).is_error());
+}
+
+TEST_CASE(test_tls_without_a_stream_connector_fails_lookups)
+{
+    event_loop();
+    DNS::Resolver resolver;
+    resolver.set_server(DNS::Resolver::Server { "9.9.9.9", 853, DNS::Resolver::ServerTransport::TLS });
+    EXPECT(await_lookup(resolver.lookup("example.com", DNS::Messages::Class::IN, { DNS::Messages::ResourceType::A })).is_error());
 }
 
 TEST_CASE(test_localhost_resolves_to_loopback_without_a_socket)
 {
-    Core::EventLoop loop;
+    event_loop();
+    DNS::Resolver resolver;
+    resolver.set_server(DNS::Resolver::Server { "192.0.2.53", 53, DNS::Resolver::ServerTransport::UDP });
+    resolver.set_loopback_domains({ "test" });
 
-    // The socket factory must never run: localhost names are answered in-process, never sent upstream.
-    DNS::Resolver resolver {
-        [&] -> ErrorOr<DNS::Resolver::SocketResult> {
-            return Error::from_string_literal("DNS socket should not be created for a localhost lookup");
-        }
+    for (auto name : { "localhost"sv, "app.localhost"sv, "web-platform.test"sv }) {
+        auto result = TRY_OR_FAIL(await_lookup(resolver.lookup(name)));
+        auto addresses = result->cached_addresses();
+        EXPECT_EQ(addresses.size(), 2u);
+        EXPECT(addresses.contains_slow(IPv4Address { 127, 0, 0, 1 }));
+        EXPECT(addresses.contains_slow(IPv6Address::loopback()));
+    }
+}
+
+TEST_CASE(test_remote_system_resolver_answers_lookups)
+{
+    event_loop();
+    DNS::Resolver resolver;
+    Vector<ByteString> asked;
+    resolver.set_remote_system_resolver([&](ByteString const& name, Core::Socket::AddressFamily family, Function<void(DNS::Resolver::SystemResolution)> on_resolved) -> DNS::Resolver::CancelRemoteSystemResolution {
+        asked.append(name);
+        if (family == Core::Socket::AddressFamily::IPv4Only)
+            on_resolved(Vector<DNS::LookupResult::Address> { IPv4Address { 192, 0, 2, 9 } });
+        else
+            on_resolved(Vector<DNS::LookupResult::Address> {});
+        return {};
+    });
+
+    auto result = TRY_OR_FAIL(await_lookup(resolver.lookup("example.com", DNS::Messages::Class::IN, { .query_aaaa_without_global_ipv6 = true })));
+    EXPECT_EQ(result->cached_addresses().first().get<IPv4Address>(), (IPv4Address { 192, 0, 2, 9 }));
+    EXPECT_EQ(asked.size(), 2u);
+}
+
+TEST_CASE(test_lookup_fails_when_the_remote_system_resolver_fails)
+{
+    event_loop();
+    DNS::Resolver resolver;
+    resolver.set_remote_system_resolver([](auto const&, auto, Function<void(DNS::Resolver::SystemResolution)> on_resolved) -> DNS::Resolver::CancelRemoteSystemResolution {
+        on_resolved(Error::from_string_literal("No such host"));
+        return {};
+    });
+    EXPECT(await_lookup(resolver.lookup("example.com")).is_error());
+}
+
+TEST_CASE(test_resource_type_names)
+{
+    event_loop();
+    EXPECT_EQ(DNS::Messages::to_string(DNS::Messages::ResourceType::AAAA), "AAAA"sv);
+    EXPECT(DNS::Messages::resource_type_from_string("HTTPS"sv) == DNS::Messages::ResourceType::HTTPS);
+    EXPECT(!DNS::Messages::resource_type_from_string("NOPE"sv).has_value());
+}
+
+// Callers may rely on a lookup the resolver can answer at once having settled when lookup() returns.
+TEST_CASE(test_lookups_answered_at_once_settle_before_lookup_returns)
+{
+    event_loop();
+
+    auto server = Core::UDPServer::construct();
+    EXPECT(server->bind(IPv4Address { 127, 0, 0, 1 }, 0));
+    server->on_ready_to_receive = [&] {
+        sockaddr_in from {};
+        auto query = MUST(server->receive(4096, from));
+        auto response = build_dns_response(query.bytes());
+        MUST(server->send(response, from));
     };
 
-    auto expect_loopback = [&](StringView name) {
-        bool saw_loopback_v4 = false;
-        bool saw_loopback_v6 = false;
-        resolver.lookup(name, DNS::Messages::Class::IN, { DNS::Messages::ResourceType::A, DNS::Messages::ResourceType::AAAA })
-            ->when_resolved([&](auto& result) {
-                for (auto const& record : result->records()) {
-                    if (auto const* a = record.record.template get_pointer<DNS::Messages::Records::A>())
-                        saw_loopback_v4 = a->address == IPv4Address { 127, 0, 0, 1 };
-                    else if (auto const* aaaa = record.record.template get_pointer<DNS::Messages::Records::AAAA>())
-                        saw_loopback_v6 = aaaa->address == IPv6Address::loopback();
-                }
-                loop.quit(0);
-            })
-            .when_rejected([&](auto& error) {
-                outln("Failed to resolve {}: {}", name, error);
-                loop.quit(1);
-            });
-        EXPECT_EQ(0, loop.exec());
-        EXPECT(saw_loopback_v4);
-        EXPECT(saw_loopback_v6);
-    };
+    DNS::Resolver resolver;
+    resolver.set_server(DNS::Resolver::Server { "127.0.0.1", server->local_port().value(), DNS::Resolver::ServerTransport::UDP });
 
-    expect_loopback("localhost"sv);
-    // A multi-label subdomain: the case that the host resolver / upstream server may not map to loopback.
-    expect_loopback("test-host.localhost"sv);
+    EXPECT(resolver.lookup("localhost")->is_resolved());
+    EXPECT(resolver.lookup("192.0.2.7")->is_resolved());
+
+    auto first = resolver.lookup("example.com", DNS::Messages::Class::IN, { DNS::Messages::ResourceType::A });
+    EXPECT(!first->is_resolved());
+    (void)TRY_OR_FAIL(await_lookup(first));
+
+    EXPECT(resolver.lookup("example.com", DNS::Messages::Class::IN, { DNS::Messages::ResourceType::A })->is_resolved());
+}
+
+TEST_CASE(test_remote_system_resolver_lookups_given_up_on_are_cancelled)
+{
+    event_loop();
+    DNS::Resolver resolver;
+    resolver.set_system_resolution_timeout_for_testing(AK::Duration::from_milliseconds(100));
+    // The remote resolver never answers, and keeps what it was asked to answer with. Both families are asked about,
+    // whether or not this host reaches the IPv6 internet.
+    Vector<Function<void(DNS::Resolver::SystemResolution)>> unanswered;
+    size_t cancelled = 0;
+    resolver.set_remote_system_resolver([&](auto const&, auto, Function<void(DNS::Resolver::SystemResolution)> on_resolved) -> DNS::Resolver::CancelRemoteSystemResolution {
+        unanswered.append(move(on_resolved));
+        return [&] { ++cancelled; };
+    });
+
+    EXPECT(await_lookup(resolver.lookup("example.com", DNS::Messages::Class::IN, { .query_aaaa_without_global_ipv6 = true })).is_error());
+    EXPECT_EQ(unanswered.size(), 2u);
+    EXPECT_EQ(cancelled, 2u);
+
+    // Answers that come anyway are dropped.
+    for (auto& on_resolved : unanswered)
+        on_resolved(Vector<DNS::LookupResult::Address> { IPv4Address { 192, 0, 2, 9 } });
+    bool spun = false;
+    auto timer = Core::Timer::create_single_shot(AK::Duration::zero(), [&] { spun = true; });
+    timer->start();
+    EXPECT(spin_until([&] { return spun; }));
+
+    // So the next lookup asks again.
+    unanswered.clear();
+    auto promise = resolver.lookup("example.com", DNS::Messages::Class::IN, { .query_aaaa_without_global_ipv6 = true });
+    EXPECT_EQ(unanswered.size(), 2u);
+    for (auto& on_resolved : unanswered)
+        on_resolved(Vector<DNS::LookupResult::Address> { IPv4Address { 192, 0, 2, 10 } });
+    auto result = TRY_OR_FAIL(await_lookup(promise));
+    EXPECT_EQ(result->cached_addresses().first().get<IPv4Address>(), (IPv4Address { 192, 0, 2, 10 }));
+}
+
+// A closed connection goes away from the top of the event loop, and its callbacks must leave a resolver that is gone
+// by then alone.
+TEST_CASE(test_closed_stream_outliving_the_resolver_is_ignored)
+{
+    event_loop();
+
+    FakeStream* stream = nullptr;
+    {
+        DNS::Resolver resolver;
+        resolver.set_stream_connector([&](auto const&, auto const&, auto) -> ErrorOr<NonnullOwnPtr<DNS::StreamConnection>> {
+            auto fake = make<FakeStream>();
+            stream = fake.ptr();
+            return fake;
+        });
+        resolver.set_server(DNS::Resolver::Server { "9.9.9.9", 853, DNS::Resolver::ServerTransport::TLS });
+        (void)resolver.lookup("example.com", DNS::Messages::Class::IN, { DNS::Messages::ResourceType::A });
+        resolver.reset_connection();
+    }
+    if (!stream) {
+        FAIL("The lookup did not connect to the DNS server");
+        return;
+    }
+
+    stream->on_connected();
+    u8 const bytes[] = { 0, 1, 0 };
+    stream->on_data({ bytes, sizeof(bytes) });
+    stream->on_eof();
+
+    bool spun = false;
+    auto timer = Core::Timer::create_single_shot(AK::Duration::zero(), [&] { spun = true; });
+    timer->start();
+    EXPECT(spin_until([&] { return spun; }));
 }

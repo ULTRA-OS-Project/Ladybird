@@ -13,10 +13,9 @@ There are two types of ports that can be made to Ladybird:
 
 ### UI Ports
 
-There are currently two supported UI ports:
+There is currently one supported UI port:
 
-- Qt6: The generic UI port.
-- AppKit/Cocoa: The macOS native port, which uses the AppKit framework.
+* [Qt](https://doc.qt.io/qt-6/) - The UI used on all platforms.
 
 ### Platform Ports
 
@@ -30,10 +29,6 @@ Among others, these include Alpine Linux, FreeBSD, OpenBSD, and Haiku. Support f
 meaning there is no regular CI to ensure that each master branch commit maintains their functionality.
 Contributions to restore or improve compatibility are welcome!
 
-There is currently one in progress platform port:
-
-- Android: The Android platform port, using the Android SDK/NDK directly.
-
 ## Porting Steps
 
 ### UI ports
@@ -41,8 +36,9 @@ There is currently one in progress platform port:
 UI ports mostly concern themselves with the UI layer. This means the main Ladybird process, using LibWebView.
 
 To create a new Ladybird UI, you will need to implement a new `WebView::ViewImplementation` subclass.
-ViewImplementation is the main interface between the UI process and WebContent processes. It is expected that each tab
-of the browser will have its own WebContent process. This is all managed by the WebView layer.
+ViewImplementation is the main interface between the UI process and WebContent processes. A tab may have documents in
+several WebContent processes, because documents from different sites are kept apart. This is all managed by the WebView
+layer.
 
 Each UI port must also subclass `WebView::Application` to add any UI-specific command-line flags.
 

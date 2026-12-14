@@ -6,16 +6,13 @@
 
 #include <LibGC/Heap.h>
 #include <LibURL/URL.h>
-#include <LibWeb/Layout/SVGTextPathBox.h>
 #include <LibWeb/SVG/AttributeNames.h>
 #include <LibWeb/SVG/SVGTextPathElement.h>
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGTextPathElement);
-
-SVGTextPathElement::SVGTextPathElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGTextContentElement(document, move(qualified_name))
+SVGTextPathElement::SVGTextPathElement(DOM::RustMadePrefix prefix)
+    : SVGTextContentElement(prefix)
 {
 }
 
@@ -24,23 +21,14 @@ void SVGTextPathElement::attribute_changed(Utf16FlyString const& name, Optional<
     Base::attribute_changed(name, old_value, value, namespace_);
 
     if (name == SVG::AttributeNames::startOffset)
-        m_start_offset = AttributeParser::parse_number_percentage(value.value_or({}));
+        m_start_offset = parse_number_percentage(value.value_or({}));
 }
 
-GC::Ptr<SVGGeometryElement const> SVGTextPathElement::path_or_shape() const
+Optional<Utf16String> SVGTextPathElement::href_attribute_value() const
 {
-    auto href = has_attribute(AttributeNames::href) ? get_attribute(AttributeNames::href) : get_attribute(AttributeNames::xlink_href);
-    if (!href.has_value())
-        return {};
-    return try_resolve_url_to<SVGGeometryElement const>(*href);
-}
-
-// https://svgwg.org/svg2-draft/text.html#TextPathElementStartOffsetAttribute
-float SVGTextPathElement::start_offset_for_path_length(float path_length) const
-{
-    if (!m_start_offset.has_value())
-        return 0;
-    return m_start_offset->resolve_relative_to(path_length);
+    if (has_attribute(AttributeNames::href))
+        return get_attribute(AttributeNames::href);
+    return get_attribute(AttributeNames::xlink_href);
 }
 
 void SVGTextPathElement::visit_edges(Cell::Visitor& visitor)
@@ -49,9 +37,24 @@ void SVGTextPathElement::visit_edges(Cell::Visitor& visitor)
     SVGURIReferenceMixin::visit_edges(visitor);
 }
 
-RefPtr<Layout::Node> SVGTextPathElement::create_layout_node(NonnullRefPtr<CSS::ComputedValues const> style)
+// https://svgwg.org/svg2-draft/text.html#__svg__SVGTextPathElement__method
+GC::Ref<SVGAnimatedEnumeration> SVGTextPathElement::method()
 {
-    return make_ref_counted<Layout::SVGTextPathBox>(document(), *this, style);
+    static constexpr Array keywords {
+        SVGAnimatedEnumeration::Keyword { "align"sv, TEXTPATH_METHODTYPE_ALIGN },
+        SVGAnimatedEnumeration::Keyword { "stretch"sv, TEXTPATH_METHODTYPE_STRETCH },
+    };
+    return svg_animated_enumeration_for_attribute(AttributeNames::method, keywords, TEXTPATH_METHODTYPE_ALIGN);
 }
 
-};
+// https://svgwg.org/svg2-draft/text.html#__svg__SVGTextPathElement__spacing
+GC::Ref<SVGAnimatedEnumeration> SVGTextPathElement::spacing()
+{
+    static constexpr Array keywords {
+        SVGAnimatedEnumeration::Keyword { "auto"sv, TEXTPATH_SPACINGTYPE_AUTO },
+        SVGAnimatedEnumeration::Keyword { "exact"sv, TEXTPATH_SPACINGTYPE_EXACT },
+    };
+    return svg_animated_enumeration_for_attribute(AttributeNames::spacing, keywords, TEXTPATH_SPACINGTYPE_EXACT);
+}
+
+}

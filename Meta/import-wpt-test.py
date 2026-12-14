@@ -29,7 +29,15 @@ download_exclude_list = {
     # Modified to use a relative path, which the importer can't rewrite.
     "/fonts/ahem.css",
 }
-visited_paths = set()
+visited_destinations = set()
+
+GENERATED_FROM_ANY_SCRIPT = re.compile(
+    r"\.any\.(?:"
+    r"html|window-module\.html|(?:shared|service)?worker(?:-module)?\.html"
+    r"|shadowrealm-in-(?:window|shadowrealm|dedicatedworker|sharedworker)\.html"
+    r"|worker(?:-module)?\.js"
+    r")$"
+)
 
 
 class TestType(Enum):
@@ -66,6 +74,11 @@ raw_reference_paths = []  # As specified in the test HTML
 reference_paths = []  # With parent directories
 
 
+def resource_file_path(resource: str) -> str:
+    # A query or fragment (e.g. a form action of /common/blank.html?1) is not part of the file to download.
+    return resource.split("#")[0].split("?")[0]
+
+
 class LinkedResourceFinder(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -81,16 +94,27 @@ class LinkedResourceFinder(HTMLParser):
 
     @property
     def resources(self) -> set:
-        return self._resources
+        # An empty path refers to the document itself (e.g. a form action of "" or "?1"), and one ending in a slash to a
+        # directory (e.g. a form action of "/"). Neither is a file to import.
+        return {
+            resource
+            for resource in self._resources
+            if resource_file_path(resource) and not resource_file_path(resource).endswith("/")
+        }
 
     def handle_starttag(self, tag, attrs):
         self._tag_stack_.append(tag)
         if ":" in tag:
             tag = tag.split(":", 1)[-1]
-        if tag in ["script", "img", "iframe"]:
+        if tag in ["script", "img", "iframe", "audio", "video", "source"]:
             attr_dict = dict(attrs)
             if "src" in attr_dict:
                 self._resources.add(attr_dict["src"])
+            # An SVG script element names its script with href or xlink:href.
+            if tag == "script":
+                for name in ["href", "xlink:href"]:
+                    if name in attr_dict:
+                        self._resources.add(attr_dict[name])
         if tag == "link":
             attr_dict = dict(attrs)
             if "rel" in attr_dict and attr_dict["rel"] == "stylesheet":
@@ -101,7 +125,11 @@ class LinkedResourceFinder(HTMLParser):
                 self._resources.add(attr_dict["action"])
 
     def handle_endtag(self, tag):
-        self._tag_stack_.pop()
+        # Close the most recent matching start tag along with any tags left open inside it. End tags without a matching
+        # start tag, such as a </html> after an omitted <html>, close nothing.
+        if tag in self._tag_stack_:
+            while self._tag_stack_.pop() != tag:
+                pass
 
     def handle_data(self, data):
         if self._tag_stack_ and self._tag_stack_[-1] == "style":
@@ -170,9 +198,10 @@ def map_to_path(
 
     for source in sources:
         base_directory = test_type.input_path if source.type == ResourceType.INPUT else test_type.expected_path
+        resource = resource_file_path(source.resource)
 
-        if source.resource.startswith("/") or not is_resource:
-            file_path = Path(base_directory, source.resource.lstrip("/"))
+        if resource.startswith("/") or not is_resource:
+            file_path = Path(base_directory, resource.lstrip("/"))
         else:
             assert resource_path is not None
             parsed_url = urlparse(source.resource)
@@ -183,7 +212,7 @@ def map_to_path(
             sibling_location = Path(resource_path).parent
             parent_directory = Path(base_directory, sibling_location)
 
-            file_path = Path(parent_directory, source.resource)
+            file_path = Path(parent_directory, resource)
         # Map to source and destination
         output_path = wpt_base_url + str(file_path).replace(base_directory, "")
 
@@ -226,11 +255,15 @@ def modify_sources(files, resources: list[ResourceAndType]) -> None:
         with open(file, "rb") as f:
             page_source = f.read()
 
-        # Iterate all scripts and overwrite the src attribute
-        for resource in dict.fromkeys(r.resource for r in resources):
-            if resource.startswith("/"):
-                new_src_value = parent_folder_path + resource[1::]
-                page_source = page_source.replace(resource.encode(), new_src_value.encode())
+        # Rewrite all absolute resource paths in a single pass, trying longer paths first, so that a path which contains
+        # another (e.g. /common/blank.html?1 and /common/blank.html) is not rewritten twice.
+        absolute_resources = {r.resource for r in resources if r.resource.startswith("/")}
+        if absolute_resources:
+            alternatives = b"|".join(
+                re.escape(resource[1:].encode()) for resource in sorted(absolute_resources, key=len, reverse=True)
+            )
+            pattern = re.compile(b"/(" + alternatives + b")")
+            page_source = pattern.sub(parent_folder_path.encode() + rb"\1", page_source)
 
         # Look for mentions of reference pages, and update their hrefs
         for raw_reference_path, reference_path in zip(raw_reference_paths, reference_paths):
@@ -259,22 +292,22 @@ def download_files(filepaths, wpt_base_url, skip_existing):
     for file in filepaths:
         normalized_path = remove_repeated_url_slashes(file.source)
         print(f"Source {normalized_path}, Destination {file.destination}")
-        if normalized_path in visited_paths:
-            continue
         if normalized_path in download_exclude_list:
             print(f"Skipping {file.source} as it is in the exclude list")
-            visited_paths.add(normalized_path)
             continue
 
         source = urljoin(wpt_base_url, normalized_path)
         destination = Path(os.path.normpath(file.destination))
 
+        # A test and its reference page can share a relative resource, which then has to exist next to each of
+        # them, so what has been downloaded is tracked by destination rather than by source.
+        if destination in visited_destinations:
+            continue
+        visited_destinations.add(destination)
+
         if skip_existing and destination.exists():
             print(f"Skipping {destination} as it already exists")
-            visited_paths.add(normalized_path)
             continue
-
-        visited_paths.add(normalized_path)
 
         print(f"Downloading {source} to {destination}")
 
@@ -293,38 +326,44 @@ def download_files(filepaths, wpt_base_url, skip_existing):
     return downloaded_files
 
 
+def headers_file_sources(path):
+    yield path + ".headers"
+
+    if match := GENERATED_FROM_ANY_SCRIPT.search(path):
+        yield path[: match.start()] + ".any.js.headers"
+    elif path.endswith((".window.html", ".worker.html")):
+        yield path.removesuffix(".html") + ".js.headers"
+
+
 def download_headers_files(filepaths, wpt_base_url, skip_existing):
     for file in filepaths:
         normalized_path = remove_repeated_url_slashes(file.source)
-        headers_path = normalized_path + ".headers"
-
-        if headers_path in visited_paths:
-            continue
-
-        source = urljoin(wpt_base_url, headers_path)
         destination = Path(os.path.normpath(str(file.destination) + ".headers"))
+
+        if destination in visited_destinations:
+            continue
+        visited_destinations.add(destination)
 
         if skip_existing and destination.exists():
             print(f"Skipping {destination} as it already exists")
-            visited_paths.add(headers_path)
             continue
 
-        visited_paths.add(headers_path)
+        for headers_path in headers_file_sources(normalized_path):
+            try:
+                connection = urlopen(urljoin(wpt_base_url, headers_path))
+            except HTTPError:
+                continue
 
-        try:
-            connection = urlopen(source)
-        except HTTPError:
-            continue
+            if connection.status != 200:
+                continue
 
-        if connection.status != 200:
-            continue
+            os.makedirs(destination.parent, exist_ok=True)
 
-        os.makedirs(destination.parent, exist_ok=True)
+            with open(destination, "wb") as f:
+                f.write(connection.read())
 
-        with open(destination, "wb") as f:
-            f.write(connection.read())
-
-        print(f"Downloaded headers file: {destination}")
+            print(f"Downloaded headers file: {destination}")
+            break
 
 
 def create_expectation_files(files, skip_existing):

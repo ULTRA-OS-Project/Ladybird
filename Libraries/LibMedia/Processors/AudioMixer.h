@@ -8,17 +8,18 @@
 
 #include <AK/Atomic.h>
 #include <AK/HashMap.h>
+#include <AK/Mutex.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/RefPtr.h>
-#include <LibMedia/Audio/Forward.h>
-#include <LibMedia/Audio/SampleSpecification.h>
-#include <LibMedia/AudioBlock.h>
+#include <LibAudio/Forward.h>
+#include <LibAudio/SampleSpecification.h>
 #include <LibMedia/Export.h>
 #include <LibMedia/Forward.h>
 #include <LibMedia/PipelineStatus.h>
 #include <LibMedia/Processors/AudioProcessor.h>
 #include <LibMedia/Producers/AudioProducer.h>
-#include <LibSync/Mutex.h>
+#include <LibMedia/SynchronizedWakeHandler.h>
+#include <LibMediaCodecs/AudioBlock.h>
 
 namespace Media {
 
@@ -50,15 +51,19 @@ private:
         AudioBlock current_block;
         i64 next_frame { 0 };
         PipelineStatus last_status { PipelineStatus::Pending };
+        PipelineCheckpoint last_checkpoint { 0 };
     };
 
+    bool any_input_is_suspended_while_locked();
+    PipelineCheckpoint oldest_input_checkpoint_while_locked() const;
+    void drop_buffered_data_while_locked();
     PipelineStatus mix_into_output_block_while_locked();
     void dispatch_wake();
     AK::Duration mix_head_timestamp() const;
 
-    void disconnect_input_while_locked(NonnullRefPtr<AudioProducer> const&);
+    void remove_input_while_locked(NonnullRefPtr<AudioProducer> const&);
 
-    mutable Sync::Mutex m_mutex;
+    mutable Mutex m_mutex;
     Audio::SampleSpecification m_sample_specification;
     HashMap<NonnullRefPtr<AudioProducer>, InputMixingData> m_inputs;
     i64 m_next_frame_to_write { 0 };
@@ -66,8 +71,7 @@ private:
     bool m_started { false };
 
     AudioBlock m_output_block;
-    PipelineWakeHandler m_wake_handler;
-    bool m_downstream_needs_wake { true };
+    SynchronizedWakeHandler m_wake_handler;
 };
 
 }

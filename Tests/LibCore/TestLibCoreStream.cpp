@@ -11,22 +11,28 @@
 #include <LibCore/File.h>
 #include <LibCore/LocalServer.h>
 #include <LibCore/Socket.h>
-#include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
 #include <LibCore/TCPServer.h>
 #include <LibCore/Timer.h>
 #include <LibCore/UDPServer.h>
 #include <LibFileSystem/FileSystem.h>
+#include <LibTest/TemporaryDirectory.h>
 #include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
 
 #include <AK/Windows.h>
 
+static ByteString temporary_path(StringView name)
+{
+    static Test::TemporaryDirectory const directory { "TestLibCoreStream"sv };
+    return directory.path().append(name).string();
+}
+
 // File tests
 
 TEST_CASE(file_open)
 {
-    auto maybe_file = Core::File::open(ByteString::formatted("{}/{}", Core::StandardPaths::tempfile_directory(), "file-open-test.txt"sv), Core::File::OpenMode::Write);
+    auto maybe_file = Core::File::open(temporary_path("file-open-test.txt"sv), Core::File::OpenMode::Write);
     if (maybe_file.is_error()) {
         warnln("Failed to open the file: {}", strerror(maybe_file.error().code()));
         VERIFY_NOT_REACHED();
@@ -41,9 +47,15 @@ TEST_CASE(file_open)
     EXPECT_EQ(size, 0ul);
 }
 
+TEST_CASE(file_open_rejects_embedded_nul)
+{
+    EXPECT(!Core::File::open("./small.txt"sv, Core::File::OpenMode::Read).is_error());
+    EXPECT(Core::File::open("./small.txt\0.html"sv, Core::File::OpenMode::Read).is_error());
+}
+
 TEST_CASE(file_write_bytes)
 {
-    auto file = TRY_OR_FAIL(Core::File::open(ByteString::formatted("{}/{}", Core::StandardPaths::tempfile_directory(), "file-write-bytes-test.txt"sv), Core::File::OpenMode::Write));
+    auto file = TRY_OR_FAIL(Core::File::open(temporary_path("file-write-bytes-test.txt"sv), Core::File::OpenMode::Write));
 
     constexpr auto some_words = "These are some words"sv;
     ReadonlyBytes buffer { some_words.characters_without_null_termination(), some_words.length() };
@@ -95,28 +107,9 @@ TEST_CASE(file_seeking_around)
     EXPECT_EQ(buffer_contents, expected_seek_contents3);
 }
 
-BENCHMARK_CASE(file_tell)
-{
-    auto file = TRY_OR_FAIL(Core::File::open("./10kb.txt"sv, Core::File::OpenMode::Read));
-    auto expected_file_offset = 0u;
-    auto ten_byte_buffer = TRY_OR_FAIL(ByteBuffer::create_uninitialized(1));
-    for (auto i = 0u; i < 4000; ++i) {
-        TRY_OR_FAIL(file->read_until_filled(ten_byte_buffer));
-        expected_file_offset += 1u;
-        EXPECT_EQ(expected_file_offset, TRY_OR_FAIL(file->tell()));
-    }
-
-    for (auto i = 0u; i < 4000; ++i) {
-        auto seek_file_offset = TRY_OR_FAIL(file->seek(-1, SeekMode::FromCurrentPosition));
-        expected_file_offset -= 1;
-        EXPECT_EQ(seek_file_offset, TRY_OR_FAIL(file->tell()));
-        EXPECT_EQ(expected_file_offset, TRY_OR_FAIL(file->tell()));
-    }
-}
-
 TEST_CASE(file_buffered_write_and_seek)
 {
-    auto file = TRY_OR_FAIL(Core::OutputBufferedFile::create(TRY_OR_FAIL(Core::File::open(ByteString::formatted("{}/{}", Core::StandardPaths::tempfile_directory(), "file-buffered-write-test.txt"sv), Core::File::OpenMode::Truncate | Core::File::OpenMode::ReadWrite))));
+    auto file = TRY_OR_FAIL(Core::OutputBufferedFile::create(TRY_OR_FAIL(Core::File::open(temporary_path("file-buffered-write-test.txt"sv), Core::File::OpenMode::Truncate | Core::File::OpenMode::ReadWrite))));
 
     TRY_OR_FAIL(file->write_some("0123456789"sv.bytes()));
     EXPECT_EQ(file->tell().release_value(), 10ul);
@@ -132,6 +125,7 @@ TEST_CASE(file_buffered_write_and_seek)
     EXPECT_EQ(file->tell().release_value(), 10ul);
 }
 
+#if !defined(AK_OS_WINDOWS)
 TEST_CASE(file_adopt_fd)
 {
     int rc = TRY_OR_FAIL(Core::File::open("./long_lines.txt"sv, Core::File::OpenMode::Read))->leak_fd();
@@ -158,10 +152,39 @@ TEST_CASE(file_adopt_invalid_fd)
     EXPECT(maybe_file.is_error());
     EXPECT_EQ(maybe_file.error().code(), EBADF);
 }
+#endif
+
+TEST_CASE(file_adopt_handle)
+{
+    auto handle = TRY_OR_FAIL(Core::File::open("./long_lines.txt"sv, Core::File::OpenMode::Read))->leak_handle();
+    auto file = TRY_OR_FAIL(Core::File::adopt_handle(move(handle), Core::File::OpenMode::Read));
+    EXPECT_EQ(file->size().release_value(), 8702ul);
+
+    auto invalid = Core::File::adopt_handle({}, Core::File::OpenMode::Read);
+    EXPECT(invalid.is_error());
+    EXPECT_EQ(invalid.error().code(), EBADF);
+}
+
+TEST_CASE(file_reads_the_read_end_of_a_pipe)
+{
+    auto pipe = TRY_OR_FAIL(Core::System::pipe2(O_CLOEXEC));
+    auto reader = TRY_OR_FAIL(Core::File::adopt_handle(move(pipe[0]), Core::File::OpenMode::Read));
+    auto writer = TRY_OR_FAIL(Core::File::adopt_handle(move(pipe[1]), Core::File::OpenMode::Write));
+
+    Array<u8, 16> buffer {};
+    for (auto message : { "first"sv, "second"sv, "third"sv }) {
+        TRY_OR_FAIL(writer->write_until_depleted(message.bytes()));
+        EXPECT_EQ(StringView { TRY_OR_FAIL(reader->read_some(buffer)) }, message);
+    }
+
+    writer->close();
+    EXPECT(TRY_OR_FAIL(reader->read_some(buffer)).is_empty());
+    EXPECT(reader->is_eof());
+}
 
 TEST_CASE(file_truncate)
 {
-    auto file = TRY_OR_FAIL(Core::File::open(ByteString::formatted("{}/{}", Core::StandardPaths::tempfile_directory(), "file-truncate-test.txt"sv), Core::File::OpenMode::Write));
+    auto file = TRY_OR_FAIL(Core::File::open(temporary_path("file-truncate-test.txt"sv), Core::File::OpenMode::Write));
 
     TRY_OR_FAIL(file->truncate(999));
     EXPECT_EQ(file->size().release_value(), 999ul);
@@ -198,12 +221,12 @@ TEST_CASE(tcp_socket_read)
     Core::EventLoop event_loop;
 
     auto tcp_server = TRY_OR_FAIL(Core::TCPServer::try_create());
-    TRY_OR_FAIL(tcp_server->listen({ 127, 0, 0, 1 }, 9090, Core::TCPServer::AllowAddressReuse::Yes));
+    TRY_OR_FAIL(tcp_server->listen({ 127, 0, 0, 1 }, 0, Core::TCPServer::AllowAddressReuse::Yes));
 #if !defined(AK_OS_WINDOWS)
     TRY_OR_FAIL(tcp_server->set_blocking(true));
 #endif
 
-    auto client_socket = TRY_OR_FAIL(Core::TCPSocket::connect({ { 127, 0, 0, 1 }, 9090 }));
+    auto client_socket = TRY_OR_FAIL(Core::TCPSocket::connect({ { 127, 0, 0, 1 }, tcp_server->local_port().value() }));
 
     EXPECT(client_socket->is_open());
 
@@ -229,10 +252,10 @@ TEST_CASE(tcp_socket_write)
     Core::EventLoop event_loop;
 
     auto tcp_server = TRY_OR_FAIL(Core::TCPServer::try_create());
-    TRY_OR_FAIL(tcp_server->listen({ 127, 0, 0, 1 }, 9090, Core::TCPServer::AllowAddressReuse::Yes));
+    TRY_OR_FAIL(tcp_server->listen({ 127, 0, 0, 1 }, 0, Core::TCPServer::AllowAddressReuse::Yes));
     TRY_OR_FAIL(tcp_server->set_blocking(true));
 
-    auto client_socket = TRY_OR_FAIL(Core::TCPSocket::connect({ { 127, 0, 0, 1 }, 9090 }));
+    auto client_socket = TRY_OR_FAIL(Core::TCPSocket::connect({ { 127, 0, 0, 1 }, tcp_server->local_port().value() }));
 
     auto server_socket = TRY_OR_FAIL(tcp_server->accept());
     TRY_OR_FAIL(server_socket->set_blocking(true));
@@ -252,10 +275,10 @@ TEST_CASE(tcp_socket_eof)
     Core::EventLoop event_loop;
 
     auto tcp_server = TRY_OR_FAIL(Core::TCPServer::try_create());
-    TRY_OR_FAIL(tcp_server->listen({ 127, 0, 0, 1 }, 9090, Core::TCPServer::AllowAddressReuse::Yes));
+    TRY_OR_FAIL(tcp_server->listen({ 127, 0, 0, 1 }, 0, Core::TCPServer::AllowAddressReuse::Yes));
     TRY_OR_FAIL(tcp_server->set_blocking(true));
 
-    auto client_socket = TRY_OR_FAIL(Core::TCPSocket::connect({ { 127, 0, 0, 1 }, 9090 }));
+    auto client_socket = TRY_OR_FAIL(Core::TCPSocket::connect({ { 127, 0, 0, 1 }, tcp_server->local_port().value() }));
 
     EXPECT(client_socket->is_open());
 
@@ -287,9 +310,9 @@ TEST_CASE(udp_socket_read_write)
     Core::EventLoop event_loop;
 
     auto udp_server = Core::UDPServer::construct();
-    EXPECT(udp_server->bind({ 127, 0, 0, 1 }, 9090));
+    EXPECT(udp_server->bind({ 127, 0, 0, 1 }, 0));
 
-    auto client_socket = TRY_OR_FAIL(Core::UDPSocket::connect({ { 127, 0, 0, 1 }, 9090 }));
+    auto client_socket = TRY_OR_FAIL(Core::UDPSocket::connect({ { 127, 0, 0, 1 }, udp_server->local_port().value() }));
 
     EXPECT(client_socket->is_open());
     TRY_OR_FAIL(client_socket->write_until_depleted({ sent_data.characters_without_null_termination(), sent_data.length() }));
@@ -337,11 +360,24 @@ TEST_CASE(udp_socket_read_write)
 
 // LocalSocket tests
 
+TEST_CASE(local_server_can_lose_its_owner_during_accept)
+{
+    Core::EventLoop event_loop;
+    auto socket_path = temporary_path("accept-drops-server"sv);
+    RefPtr<Core::LocalServer> server = Core::LocalServer::construct();
+    EXPECT(server->listen(socket_path));
+    server->on_accept = [&](auto) { server = nullptr; };
+
+    auto client = TRY_OR_FAIL(Core::LocalSocket::connect(socket_path));
+    event_loop.spin_until([&] { return !server; });
+    TRY_OR_FAIL(FileSystem::remove(socket_path, FileSystem::RecursionMode::Disallowed));
+}
+
 TEST_CASE(local_socket_read)
 {
     Core::EventLoop event_loop;
 
-    auto socket_path = ByteString::formatted("{}/{}", Core::StandardPaths::tempfile_directory(), "test-socket"sv);
+    auto socket_path = temporary_path("test-socket"sv);
     if (FileSystem::exists(socket_path))
         TRY_OR_FAIL(FileSystem::remove(socket_path, FileSystem::RecursionMode::Disallowed));
 
@@ -393,7 +429,7 @@ TEST_CASE(local_socket_write)
 {
     Core::EventLoop event_loop;
 
-    auto socket_path = ByteString::formatted("{}/{}", Core::StandardPaths::tempfile_directory(), "test-socket"sv);
+    auto socket_path = temporary_path("test-socket"sv);
     if (FileSystem::exists(socket_path))
         TRY_OR_FAIL(FileSystem::remove(socket_path, FileSystem::RecursionMode::Disallowed));
 
@@ -571,7 +607,7 @@ constexpr auto new_newlines_message = "Hi, look, no newlines"sv;
 
 TEST_CASE(buffered_file_without_newlines)
 {
-    auto const filename = ByteString::formatted("{}/{}", Core::StandardPaths::tempfile_directory(), "file-without-newlines"sv);
+    auto const filename = temporary_path("file-without-newlines"sv);
     auto file_wo_newlines = Core::File::open(filename, Core::File::OpenMode::Write).release_value();
     TRY_OR_FAIL(file_wo_newlines->write_until_depleted(new_newlines_message.bytes()));
     file_wo_newlines->close();
@@ -595,10 +631,10 @@ TEST_CASE(buffered_tcp_socket_read)
     Core::EventLoop event_loop;
 
     auto tcp_server = TRY_OR_FAIL(Core::TCPServer::try_create());
-    TRY_OR_FAIL(tcp_server->listen({ 127, 0, 0, 1 }, 9090, Core::TCPServer::AllowAddressReuse::Yes));
+    TRY_OR_FAIL(tcp_server->listen({ 127, 0, 0, 1 }, 0, Core::TCPServer::AllowAddressReuse::Yes));
     TRY_OR_FAIL(tcp_server->set_blocking(true));
 
-    auto unbuffered_socket = TRY_OR_FAIL(Core::TCPSocket::connect({ { 127, 0, 0, 1 }, 9090 }));
+    auto unbuffered_socket = TRY_OR_FAIL(Core::TCPSocket::connect({ { 127, 0, 0, 1 }, tcp_server->local_port().value() }));
     auto client_socket = TRY_OR_FAIL(Core::BufferedTCPSocket::create(move(unbuffered_socket)));
 
     EXPECT(client_socket->is_open());

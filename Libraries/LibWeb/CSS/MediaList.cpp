@@ -5,149 +5,104 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
+#include <LibWeb/CSS/CSSRule.h>
 #include <LibWeb/CSS/CSSStyleSheet.h>
 #include <LibWeb/CSS/MediaList.h>
-#include <LibWeb/CSS/Parser/Parser.h>
+#include <LibWeb/CSS/StyleComputeFFI.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleSheetInvalidation.h>
+#include <LibWeb/CSS/StyleSheetState.h>
+#include <LibWeb/DOM/Document.h>
 #include <LibWeb/Dump.h>
-#include <LibWeb/WebIDL/DOMException.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
+#include <LibWeb/HTML/Window.h>
 
 namespace Web::CSS {
 
-GC_DEFINE_ALLOCATOR(MediaList);
+extern "C" {
 
-GC::Ref<MediaList> MediaList::create(Vector<NonnullRefPtr<MediaQuery>>&& media)
-{
-    return GC::Heap::the().allocate<MediaList>(move(media));
+// Defined in Bindings/Rust/src/css/exports.rs.
+void* web_media_list_create(Parser::ValueParserFFI::MediaList const*);
+void web_media_list_set_associated_style_sheet(void* list, void* sheet);
+void web_media_list_set_associated_rule(void* list, void* rule);
+Parser::ValueParserFFI::MediaList* web_media_list_share_native_list(void* list);
+
+// Declared in Bindings/Rust/src/css/media_list.rs.
+void web_css_media_list_changed(void* style_sheet, void* rule);
 }
 
-MediaList::MediaList(Vector<NonnullRefPtr<MediaQuery>>&& media)
-    : m_media(move(media))
+GC::Ref<MediaList> MediaList::create(RustMediaList const& media)
 {
+    return GC::Ref { *static_cast<MediaList*>(web_media_list_create(media.handle())) };
 }
 
-void MediaList::visit_edges(GC::Cell::Visitor& visitor)
+RustMediaList MediaList::share_native_list() const
 {
-    Base::visit_edges(visitor);
-    visitor.visit(m_associated_style_sheet);
+    return RustMediaList { web_media_list_share_native_list(const_cast<MediaList*>(this)) };
 }
 
-// https://www.w3.org/TR/cssom-1/#dom-medialist-mediatext
-Utf16String MediaList::media_text() const
+void MediaList::set_associated_style_sheet(NonnullRefPtr<StyleSheetState> sheet)
 {
-    return serialize_a_media_query_list(m_media);
+    web_media_list_set_associated_style_sheet(this, &sheet->cssom_sheet());
 }
 
-void MediaList::set_media_text(Utf16View text)
+void MediaList::set_associated_rule(GC::Ref<CSSRule> rule)
 {
-    auto previous_sheet_effects = m_associated_style_sheet
-        ? Optional<ShadowRootStylesheetEffects> { determine_shadow_root_stylesheet_effects(as<CSS::CSSStyleSheet>(*m_associated_style_sheet)) }
-        : Optional<ShadowRootStylesheetEffects> {};
-
-    ScopeGuard guard = [&] {
-        if (m_associated_style_sheet)
-            as<CSS::CSSStyleSheet>(*m_associated_style_sheet).invalidate_owners(DOM::StyleInvalidationReason::MediaListSetMediaText, previous_sheet_effects.has_value() ? &previous_sheet_effects.value() : nullptr);
-    };
-
-    m_media.clear();
-    if (text.is_empty())
-        return;
-    m_media = parse_media_query_list(Parser::ParsingParams {}, text);
+    web_media_list_set_associated_rule(this, rule.ptr());
 }
 
-// https://www.w3.org/TR/cssom-1/#dom-medialist-item
-Optional<Utf16String> MediaList::item(u32 index) const
+void web_css_media_list_changed(void* style_sheet_cell, void* rule_cell)
 {
-    if (index >= m_media.size())
-        return {};
+    auto* style_sheet = static_cast<CSSStyleSheet*>(style_sheet_cell);
+    auto* rule = static_cast<CSSRule*>(rule_cell);
 
-    return m_media[index]->to_string();
-}
-
-// https://www.w3.org/TR/cssom-1/#dom-medialist-appendmedium
-void MediaList::append_medium(Utf16View medium)
-{
-    // 1. Let m be the result of parsing the given value.
-    auto m = parse_media_query(Parser::ParsingParams {}, medium);
-
-    // 2. If m is null, then return.
-    if (!m)
+    // Both owners reach the same place: the sheet whose rules the gate belongs to.
+    RefPtr<StyleSheetState> sheet;
+    if (style_sheet)
+        sheet = style_sheet->state();
+    else if (rule)
+        sheet = rule->parent_style_sheet();
+    if (!sheet)
         return;
 
-    // 3. If comparing m with any of the media queries in the collection of media queries returns true, then return.
-    auto serialized = m->to_string();
-    for (auto& existing_medium : m_media) {
-        if (existing_medium->to_string() == serialized)
-            return;
-    }
-
-    auto previous_sheet_effects = m_associated_style_sheet
-        ? Optional<ShadowRootStylesheetEffects> { determine_shadow_root_stylesheet_effects(as<CSS::CSSStyleSheet>(*m_associated_style_sheet)) }
-        : Optional<ShadowRootStylesheetEffects> {};
-
-    // 4. Append m to the collection of media queries.
-    m_media.append(m.release_nonnull());
-
-    if (m_associated_style_sheet)
-        as<CSS::CSSStyleSheet>(*m_associated_style_sheet).invalidate_owners(DOM::StyleInvalidationReason::MediaListAppendMedium, previous_sheet_effects.has_value() ? &previous_sheet_effects.value() : nullptr);
+    if (rule)
+        stop_sharing_compiled_style_sheet(*sheet);
+    invalidate_style_sheet_for_media_change(*sheet);
 }
 
-// https://www.w3.org/TR/cssom-1/#dom-medialist-deletemedium
-WebIDL::ExceptionOr<void> MediaList::delete_medium(Utf16View medium)
+void invalidate_style_sheet_for_media_change(StyleSheetState& sheet)
 {
-    // 1. Let m be the result of parsing the given value.
-    auto m = parse_media_query(Parser::ParsingParams {}, medium);
+    NonnullRefPtr protector { sheet };
+    sheet.invalidate_owners();
+    sheet.synchronize_fonts_after_rule_change();
 
-    // 2. If m is null, then return.
-    if (!m)
-        return {};
-
-    auto previous_sheet_effects = m_associated_style_sheet
-        ? Optional<ShadowRootStylesheetEffects> { determine_shadow_root_stylesheet_effects(as<CSS::CSSStyleSheet>(*m_associated_style_sheet)) }
-        : Optional<ShadowRootStylesheetEffects> {};
-
-    // 3. Remove any media query from the collection of media queries for which comparing the media query with m
-    //    returns true. If nothing was removed, then throw a NotFoundError exception.
-    bool was_removed = m_media.remove_all_matching([&](auto& existing) -> bool {
-        return m->to_string() == existing->to_string();
-    });
-    if (!was_removed)
-        return WebIDL::NotFoundError::create("Media query not found in list"_utf16);
-
-    if (m_associated_style_sheet)
-        as<CSS::CSSStyleSheet>(*m_associated_style_sheet).invalidate_owners(DOM::StyleInvalidationReason::MediaListDeleteMedium, previous_sheet_effects.has_value() ? &previous_sheet_effects.value() : nullptr);
-
-    return {};
+    // Which of the sheet's rules are gated is published from here rather than from the transition
+    // `evaluate_media_queries` reports, because a list that has just been reparsed has evaluated
+    // nothing: a freshly parsed query reads as not matching, so turning a condition off looks like
+    // no change at all. Saying the state outright leaves it to the engine to reject what did not
+    // move, which it does.
+    record_stylesheet_rule_conditions(sheet);
 }
 
-bool MediaList::evaluate(DOM::Document const& document)
+MediaEnvironmentSnapshot::MediaEnvironmentSnapshot(DOM::Document const& document)
 {
-    for (auto& media : m_media)
-        media->evaluate(document);
+    auto window = document.window();
+    if (!window)
+        return;
 
-    return matches();
+    m_length_resolution_context = to_ffi_length_resolution_context_with_container_bases(
+        Length::ResolutionContext::for_document(document), all_container_relative_length_units_mask);
+
+    window->query_media_features(m_values.span());
 }
 
-bool MediaList::matches() const
-{
-    if (m_media.is_empty())
-        return true;
-
-    for (auto& media : m_media) {
-        if (media->matches())
-            return true;
-    }
-    return false;
-}
-
-void MediaList::dump(StringBuilder& builder, int indent_levels) const
+void RustMediaList::dump(StringBuilder& builder, int indent_levels) const
 {
     dump_indent(builder, indent_levels);
-    builder.appendff("Media list ({}):\n", m_media.size());
-    for (auto const& media : m_media)
-        media->dump(builder, indent_levels + 1);
+    builder.appendff("Media list ({}):\n", length());
+    for (size_t index = 0; index < length(); ++index) {
+        dump_indent(builder, indent_levels + 1);
+        builder.appendff("Media query: `{}` (matches = {})\n", *item(index), Parser::ValueParserFFI::rust_media_list_item_matches(m_list, index));
+    }
 }
 
 }

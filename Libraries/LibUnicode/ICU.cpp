@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <AK/HashMap.h>
-#include <AK/NeverDestroyed.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Utf16View.h>
 #include <LibUnicode/ICU.h>
@@ -18,16 +18,30 @@
 
 namespace Unicode {
 
+// NB: Cache entries and their lazily created ICU objects belong to the calling thread.
+//     Keeping the entire entry local also covers canonical-string publication and mutable ICU APIs.
 static auto& locale_cache()
 {
-    static NeverDestroyed<HashMap<String, OwnPtr<LocaleData>>> cache;
-    return *cache;
+    using Cache = HashMap<String, OwnPtr<LocaleData>>;
+    // NB: Destroy each thread's ICU objects when that thread exits.
+#ifdef AK_COMPILER_CLANG
+    AK_IGNORE_DIAGNOSTIC("-Wexit-time-destructors", static thread_local Cache cache)
+#else
+    static thread_local Cache cache;
+#endif
+    return cache;
 }
 
 static auto& time_zone_cache()
 {
-    static NeverDestroyed<HashMap<Utf16String, OwnPtr<TimeZoneData>>> cache;
-    return *cache;
+    using Cache = HashMap<Utf16String, OwnPtr<TimeZoneData>>;
+    // NB: Destroy each thread's ICU objects when that thread exits.
+#ifdef AK_COMPILER_CLANG
+    AK_IGNORE_DIAGNOSTIC("-Wexit-time-destructors", static thread_local Cache cache)
+#else
+    static thread_local Cache cache;
+#endif
+    return cache;
 }
 
 Optional<LocaleData&> LocaleData::for_locale(StringView locale)
@@ -51,15 +65,57 @@ Optional<LocaleData&> LocaleData::for_locale(StringView locale)
     return {};
 }
 
+Optional<LocaleData&> LocaleData::for_locale(Utf16View const& locale)
+{
+    if (!locale.is_ascii())
+        return {};
+    if (locale.has_ascii_storage() || locale.has_latin1_storage())
+        return for_locale(locale.ascii_bytes());
+    return for_locale(MUST(locale.to_utf8()));
+}
+
+LocaleData& LocaleData::for_locale_or_default(Utf16View const& locale)
+{
+    auto locale_data = for_locale(locale);
+    if (!locale_data.has_value())
+        locale_data = for_locale(default_locale());
+    VERIFY(locale_data.has_value());
+    return *locale_data;
+}
+
 LocaleData::LocaleData(icu::Locale locale)
     : m_locale(move(locale))
 {
 }
 
-Utf16String LocaleData::canonicalize(StringView locale)
+icu::UnicodeString const& LocaleData::quotation_mark(ULocaleDataDelimiterType mark)
+{
+    if (!m_quotation_marks.has_value()) {
+        m_quotation_marks.emplace();
+        UErrorCode status = U_ZERO_ERROR;
+        icu::LocalULocaleDataPointer data { ulocdata_open(m_locale.getName(), &status) };
+        if (icu_success(status) && status != U_USING_DEFAULT_WARNING) {
+            for (size_t i = 0; i < m_quotation_marks->size(); ++i) {
+                status = U_ZERO_ERROR;
+                auto delimiter = static_cast<ULocaleDataDelimiterType>(i);
+                auto length = ulocdata_getDelimiter(data.getAlias(), delimiter, nullptr, 0, &status);
+                if ((icu_failure(status) && status != U_BUFFER_OVERFLOW_ERROR) || length <= 0)
+                    continue;
+                auto& string = (*m_quotation_marks)[i];
+                status = U_ZERO_ERROR;
+                ulocdata_getDelimiter(data.getAlias(), delimiter, string.getBuffer(length), length, &status);
+                string.releaseBuffer(icu_success(status) ? length : 0);
+            }
+        }
+    }
+    return (*m_quotation_marks)[mark];
+}
+
+Optional<Utf16String> LocaleData::canonicalize(StringView locale)
 {
     auto locale_data = LocaleData::for_locale(locale);
-    VERIFY(locale_data.has_value());
+    if (!locale_data.has_value())
+        return {};
 
     if (locale_data->m_canonical_locale_string.has_value())
         return *locale_data->m_canonical_locale_string;
@@ -91,11 +147,15 @@ Utf16String LocaleData::canonicalize(StringView locale)
         });
     }
 
-    locale_data->locale().canonicalize(status);
-    verify_icu_success(status);
+    // NB: Canonicalize a copy so the cached locale retains its original form.
+    auto canonical_locale = locale_data->locale();
+    canonical_locale.canonicalize(status);
+    if (icu_failure(status))
+        return {};
 
-    auto result = locale_data->locale().toLanguageTag<StringBuilder>(status);
-    verify_icu_success(status);
+    auto result = canonical_locale.toLanguageTag<StringBuilder>(status);
+    if (icu_failure(status))
+        return {};
 
     if (keywords_with_yes.is_empty()) {
         locale_data->m_canonical_locale_string = Utf16String::from_ascii_without_validation(result.string_view().bytes());
@@ -118,17 +178,25 @@ Utf16String LocaleData::canonicalize(StringView locale)
     return *locale_data->m_canonical_locale_string;
 }
 
+// NB: Without substitution, ICU leaves the result bogus for codes that have no display name, instead of echoing the
+//     code back. This lets callers tell a real display name from a missing one.
+static NonnullOwnPtr<icu::LocaleDisplayNames> create_display_names(icu::Locale const& locale, UDisplayContext dialect_handling)
+{
+    Array contexts { dialect_handling, UDISPCTX_NO_SUBSTITUTE };
+    return adopt_own(*icu::LocaleDisplayNames::createInstance(locale, contexts.data(), icu_length(contexts.size())));
+}
+
 icu::LocaleDisplayNames& LocaleData::standard_display_names()
 {
     if (!m_standard_display_names)
-        m_standard_display_names = adopt_own(*icu::LocaleDisplayNames::createInstance(locale()));
+        m_standard_display_names = create_display_names(locale(), UDISPCTX_STANDARD_NAMES);
     return *m_standard_display_names;
 }
 
 icu::LocaleDisplayNames& LocaleData::dialect_display_names()
 {
     if (!m_dialect_display_names)
-        m_dialect_display_names = adopt_own(*icu::LocaleDisplayNames::createInstance(locale(), ULDN_DIALECT_NAMES));
+        m_dialect_display_names = create_display_names(locale(), UDISPCTX_DIALECT_NAMES);
     return *m_dialect_display_names;
 }
 
@@ -149,15 +217,25 @@ icu::NumberingSystem& LocaleData::numbering_system()
     return *m_numbering_system;
 }
 
-icu::DateTimePatternGenerator& LocaleData::date_time_pattern_generator()
+Optional<icu::DateTimePatternGenerator&> LocaleData::date_time_pattern_generator()
 {
     if (!m_date_time_pattern_generator) {
         UErrorCode status = U_ZERO_ERROR;
+        m_date_time_pattern_generator = adopt_own_if_nonnull(icu::DateTimePatternGenerator::createInstance(locale(), status));
 
-        m_date_time_pattern_generator = adopt_own(*icu::DateTimePatternGenerator::createInstance(locale(), status));
-        verify_icu_success(status);
+        if (!m_date_time_pattern_generator) {
+            status = U_ZERO_ERROR;
+
+            auto locale_without_numbering_system = locale();
+            locale_without_numbering_system.setUnicodeKeywordValue("nu", {}, status);
+
+            if (icu_success(status))
+                m_date_time_pattern_generator = adopt_own_if_nonnull(icu::DateTimePatternGenerator::createInstance(locale_without_numbering_system, status));
+        }
     }
 
+    if (!m_date_time_pattern_generator)
+        return {};
     return *m_date_time_pattern_generator;
 }
 
@@ -239,9 +317,9 @@ UCharIterator icu_string_iterator(Utf16View const& string)
     UCharIterator iterator;
 
     if (string.has_ascii_storage())
-        uiter_setUTF8(&iterator, string.ascii_span().data(), static_cast<i32>(string.length_in_code_units()));
+        uiter_setUTF8(&iterator, string.ascii_span().data(), icu_length(string.length_in_code_units()));
     else
-        uiter_setString(&iterator, string.utf16_span().data(), static_cast<i32>(string.length_in_code_units()));
+        uiter_setString(&iterator, string.utf16_span().data(), icu_length(string.length_in_code_units()));
 
     return iterator;
 }

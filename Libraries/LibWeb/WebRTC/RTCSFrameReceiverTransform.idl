@@ -1,0 +1,7 @@
+// https://w3c.github.io/webrtc-encoded-transform/#rtcsframereceivertransform
+
+[Exposed=Window]
+interface RTCSFrameReceiverTransform : EventTarget {
+    [ImplementedIn=Rust] constructor(SFrameTransformOptions options);
+};
+RTCSFrameReceiverTransform includes SFrameDecrypterManager;

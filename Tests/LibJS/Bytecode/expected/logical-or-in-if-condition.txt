@@ -1,4 +1,4 @@
-$c7fd0018 logical-or-in-if-condition.js:12:1
+$b1524dae logical-or-in-if-condition.js:12:1
   Registers: 7
   Blocks:    1
   Constants:
@@ -6,32 +6,40 @@ $c7fd0018 logical-or-in-if-condition.js:12:1
     [1] = Bool(false)
 
 block0:
-  [   0] GetGlobal dst:reg6, `blocked`
-  [  10] Call dst:reg5, callee:reg6, this_value:Undefined, blocked, arguments:[Bool(false)]
-  [  38] End value:reg5
+  [   0] Enter
+  [   1] Mov dst:reg5, src:Undefined
+  [   4] GetGlobal value_feedback:0, dst:reg6, `blocked`
+  [   c] Call call_feedback:0, dst:reg5, callee:reg6, this_value:Undefined, arguments:[Bool(false)]
+  [  14] End value:reg5
 
 
-blocked$f2600453 logical-or-in-if-condition.js:7:9
+blocked$6c4aa319 logical-or-in-if-condition.js:6:14
   Registers: 6
-  Blocks:    6
+  Blocks:    8
   Constants:
     [0] = Undefined
 
 block0:
-  [   0] Mov dst:reg5, src:arg0
-  [  10] JumpIf condition:arg0, true_target:block3, false_target:block2
+  [   0] Enter
 
 block1:
-  [  20] End value:Undefined
+  [   1] Mov dst:reg5, src:arg0
+  [   4] JumpTrue condition:reg5, target:block3
 
 block2:
-  [  28] Mov dst:reg5, src:arg0
+  [   a] Mov dst:reg5, src:arg0
 
 block3:
-  [  38] JumpFalse condition:reg5, target:block5
+  [   d] JumpFalse condition:reg5, target:block5
 
 block4:
-  [  48] Jump target:block0
+  [  13] Jump target:block6
 
 block5:
-  [  50] Jump target:block1
+  [  18] Jump target:block7
+
+block6:
+  [  1d] JumpLoop target:block1
+
+block7:
+  [  22] End value:Undefined

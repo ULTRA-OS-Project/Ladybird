@@ -16,18 +16,15 @@ class SVGFEFloodElement final
     : public SVGElement
     , public SVGFilterPrimitiveStandardAttributes<SVGFEFloodElement> {
     WEB_WRAPPABLE(SVGFEFloodElement, SVGElement);
-    GC_DECLARE_ALLOCATOR(SVGFEFloodElement);
 
 public:
     virtual ~SVGFEFloodElement() override = default;
-
-    virtual RefPtr<Layout::Node> create_layout_node(NonnullRefPtr<CSS::ComputedValues const>) override;
 
     Gfx::Color flood_color();
     float flood_opacity() const;
 
 private:
-    SVGFEFloodElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGFEFloodElement(DOM::RustMadePrefix);
     virtual void visit_edges(Cell::Visitor&) override;
 };
 

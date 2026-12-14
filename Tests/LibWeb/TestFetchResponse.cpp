@@ -4,31 +4,33 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibFetch/Fetch/Fetching/PendingResponse.h>
+#include <LibFetch/Fetch/Infrastructure/FetchParams.h>
+#include <LibFetch/Fetch/Infrastructure/FetchTimingInfo.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Responses.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibJS/Runtime/GlobalObject.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
-#include <LibWeb/Fetch/Infrastructure/FetchParams.h>
-#include <LibWeb/Fetch/Infrastructure/FetchTimingInfo.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Responses.h>
+#include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
+#include <LibWeb/Fetch/Infrastructure/FetchController.h>
+#include <LibWeb/Fetch/Infrastructure/FetchControllerRegistry.h>
 
 namespace {
 
 class TransferTrackingResponse final : public Web::Fetch::Infrastructure::Response {
-    GC_CELL(TransferTrackingResponse, Web::Fetch::Infrastructure::Response);
-    GC_DECLARE_ALLOCATOR(TransferTrackingResponse);
-
 public:
-    static GC::Ref<TransferTrackingResponse> create(JS::VM& vm)
+    static NonnullRefPtr<TransferTrackingResponse> create()
     {
-        return vm.heap().allocate<TransferTrackingResponse>();
+        return adopt_ref(*new TransferTrackingResponse);
     }
 
-    bool was_released_for_transfer() const { return m_was_released_for_transfer; }
-    virtual void release_request_for_transfer() const override { m_was_released_for_transfer = true; }
+    bool transfer_lease_was_released() const { return m_transfer_lease_was_released; }
+    virtual void release_request_transfer_lease() const override { m_transfer_lease_was_released = true; }
 
 private:
     TransferTrackingResponse()
@@ -36,53 +38,39 @@ private:
     {
     }
 
-    mutable bool m_was_released_for_transfer { false };
+    mutable bool m_transfer_lease_was_released { false };
 };
 
-GC_DEFINE_ALLOCATOR(TransferTrackingResponse);
+class IgnoringEventSink final : public Web::Fetch::Engine::EngineEventSink {
+public:
+    virtual void handle_event(Web::Fetch::Engine::EngineEvent) override { }
+};
 
 }
 
-TEST_CASE(javascript_bytecode_cache_memory_cache_request_headers_are_cloned)
+TEST_CASE(http_redirect_fetch_releases_intermediate_response_transfer_lease)
 {
     auto vm = JS::VM::create();
     auto root_execution_context = JS::create_simple_execution_context<JS::GlobalObject>(*vm);
-    auto& realm = *root_execution_context->realm;
-
-    auto request_headers = HTTP::HeaderList::create({
-        { "User-Agent"sv, "Ladybird"sv },
-    });
-    auto response = Web::Fetch::Infrastructure::Response::create();
-    response->set_javascript_bytecode_cache_memory_cache_request_headers(request_headers);
-
-    auto cloned_response = response->clone(realm);
-    auto const& cloned_request_headers = cloned_response->javascript_bytecode_cache_memory_cache_request_headers();
-    request_headers->set({ "User-Agent"sv, "Changed"sv });
-
-    VERIFY(cloned_request_headers.has_value());
-    EXPECT_EQ((*cloned_request_headers)->get("User-Agent"sv), Optional<ByteString> { "Ladybird" });
-}
-
-TEST_CASE(http_redirect_fetch_releases_intermediate_response_for_transfer)
-{
-    auto vm = JS::VM::create();
-    auto root_execution_context = JS::create_simple_execution_context<JS::GlobalObject>(*vm);
-    auto& realm = *root_execution_context->realm;
 
     auto request_url = URL::Parser::basic_parse("https://example.test/start"sv);
     VERIFY(request_url.has_value());
 
-    auto request = Web::Fetch::Infrastructure::Request::create(*vm);
+    auto request = Web::Fetch::Infrastructure::Request::create();
     request->set_url_list({ request_url.release_value() });
     request->set_redirect_count(20);
 
-    auto fetch_params = Web::Fetch::Infrastructure::FetchParams::create(request, Web::Fetch::Infrastructure::FetchTimingInfo::create());
-    auto response = TransferTrackingResponse::create(*vm);
+    auto algorithms = Web::Fetch::Infrastructure::FetchAlgorithms::create(Web::Fetch::Infrastructure::FetchAlgorithms::Input { Web::Fetch::Engine::BodyIntent::DeliverStreamToConsumerAgent });
+    Web::Fetch::Infrastructure::FetchControllerRegistry controller_registry;
+    auto controller = GC::make_root(Web::Fetch::Infrastructure::FetchController::create(controller_registry));
+    auto fetch_params = controller->create_fetch_params(request, algorithms, Web::Fetch::Infrastructure::FetchTimingInfo::create(), Web::current_loader_config());
+    Web::Fetch::Engine::FetchEngineRecords records { make<Web::Fetch::Engine::FetchEngineRecords::Agent>() };
+    fetch_params->set_engine_record(*records.start(Web::Fetch::Engine::FetchId { 1 }, make<IgnoringEventSink>(), Web::Fetch::Engine::NetworkActivityObservers::create()));
+    auto response = TransferTrackingResponse::create();
     response->set_status(302);
     response->set_header_list(HTTP::HeaderList::create({ { "Location"sv, "/redirected"sv } }));
 
-    auto pending_response = Web::Fetch::Fetching::http_redirect_fetch(realm, fetch_params, response);
+    (void)Web::Fetch::Fetching::http_redirect_fetch(fetch_params, response);
 
-    VERIFY(pending_response);
-    EXPECT(response->was_released_for_transfer());
+    EXPECT(response->transfer_lease_was_released());
 }

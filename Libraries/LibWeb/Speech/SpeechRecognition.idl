@@ -1,10 +1,10 @@
 // https://wicg.github.io/speech-api/#speechrecognition
-[Exposed=Window]
+[SecureContext, Exposed=Window, ImplementedIn=Rust]
 interface SpeechRecognition : EventTarget {
     constructor();
 
     attribute SpeechGrammarList grammars;
-    attribute Utf16DOMString lang;
+    attribute DOMString lang;
     attribute boolean continuous;
     attribute boolean interimResults;
     attribute unsigned long maxAlternatives;

@@ -1,16 +1,19 @@
-$afbf6828 global-variables.js:4:1
+$239d572f global-variables.js:4:5
   Registers: 9
   Blocks:    1
   Constants:
-    [0] = Int32(1)
+    [0] = Undefined
+    [1] = Int32(1)
 
 block0:
-  [   0] SetGlobal `x`, src:Int32(1)
-  [  10] GetGlobal dst:reg6, `console`
-  [  20] GetById dst:reg7, base:reg6, `log` (console.log)
-  [  38] GetGlobal dst:reg8, `x`
-  [  48] Call dst:reg5, callee:reg7, this_value:reg6, console.log, arguments:[reg8]
-  [  70] End value:reg5
+  [   0] Enter
+  [   1] Mov dst:reg5, src:Undefined
+  [   4] SetGlobal `x`, src:Int32(1)
+  [   a] GetGlobal value_feedback:0, dst:reg6, `console`
+  [  12] GetById dst:reg7, base:reg6, `log`
+  [  19] GetGlobal value_feedback:1, dst:reg8, `x`
+  [  21] Call call_feedback:0, dst:reg5, callee:reg7, this_value:reg6, arguments:[reg8]
+  [  29] End value:reg5
 
 
 1

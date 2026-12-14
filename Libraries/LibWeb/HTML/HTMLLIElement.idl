@@ -4,9 +4,9 @@ interface HTMLLIElement : HTMLElement {
 
     [HTMLConstructor] constructor();
 
-    [CEReactions] attribute long value;
+    [CEReactions, Reflect] attribute long value;
 
     // Obsolete
-    [CEReactions, Reflect] attribute Utf16DOMString type;
+    [CEReactions, Reflect] attribute DOMString type;
 
 };

@@ -13,11 +13,12 @@ namespace WakeLock {
 namespace Detail {
 
 struct DisplaySleepInhibitorImpl {
+    AK_ALLOC_WITH_KMALLOC;
 };
 
 }
 
-ErrorOr<DisplaySleepInhibitor> DisplaySleepInhibitor::create(StringView)
+DisplaySleepInhibitor DisplaySleepInhibitor::create(StringView)
 {
     return DisplaySleepInhibitor { make<Detail::DisplaySleepInhibitorImpl>() };
 }

@@ -16,7 +16,6 @@ class SVGFEDisplacementMapElement final
     : public SVGElement
     , public SVGFilterPrimitiveStandardAttributes<SVGFEDisplacementMapElement> {
     WEB_WRAPPABLE(SVGFEDisplacementMapElement, SVGElement);
-    GC_DECLARE_ALLOCATOR(SVGFEDisplacementMapElement);
 
 public:
     enum class ChannelSelector {
@@ -32,18 +31,16 @@ public:
     GC::Ref<SVGAnimatedString> in1();
     GC::Ref<SVGAnimatedString> in2();
     GC::Ref<SVGAnimatedNumber> scale();
-    GC::Ref<SVGAnimatedEnumeration> x_channel_selector() const;
-    GC::Ref<SVGAnimatedEnumeration> y_channel_selector() const;
+    GC::Ref<SVGAnimatedEnumeration> x_channel_selector();
+    GC::Ref<SVGAnimatedEnumeration> y_channel_selector();
 
 private:
-    SVGFEDisplacementMapElement(DOM::Document&, DOM::QualifiedName);
+    explicit SVGFEDisplacementMapElement(DOM::RustMadePrefix);
     virtual void visit_edges(Cell::Visitor&) override;
 
     GC::Ptr<SVGAnimatedString> m_in1;
     GC::Ptr<SVGAnimatedString> m_in2;
     GC::Ptr<SVGAnimatedNumber> m_scale;
-    GC::Ptr<SVGAnimatedEnumeration> m_x_channel_selector;
-    GC::Ptr<SVGAnimatedEnumeration> m_y_channel_selector;
 };
 
 }

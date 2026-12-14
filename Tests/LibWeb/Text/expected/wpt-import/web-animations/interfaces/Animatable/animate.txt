@@ -2,8 +2,8 @@ Harness status: OK
 
 Found 153 tests
 
-139 Pass
-14 Fail
+152 Pass
+1 Fail
 Pass	Element.animate() creates an Animation object
 Pass	Element.animate() creates an Animation object in the relevant realm of the target element
 Pass	Element.animate() creates an Animation object with a KeyframeEffect
@@ -25,17 +25,17 @@ Pass	Element.animate() accepts a one property one value property-indexed keyfram
 Pass	Element.animate() accepts a one property one non-array value property-indexed keyframes specification
 Pass	Element.animate() accepts a one property two value property-indexed keyframes specification where the first value is invalid
 Pass	Element.animate() accepts a one property two value property-indexed keyframes specification where the second value is invalid
-Fail	Element.animate() accepts a property-indexed keyframes specification with a CSS variable as the property
-Fail	Element.animate() accepts a property-indexed keyframe with a single offset
+Pass	Element.animate() accepts a property-indexed keyframes specification with a CSS variable as the property
+Pass	Element.animate() accepts a property-indexed keyframe with a single offset
 Pass	Element.animate() accepts a property-indexed keyframe with an array of offsets
 Pass	Element.animate() accepts a property-indexed keyframe with an array of offsets that is too short
 Pass	Element.animate() accepts a property-indexed keyframe with an array of offsets that is too long
 Pass	Element.animate() accepts a property-indexed keyframe with an empty array of offsets
-Fail	Element.animate() accepts a property-indexed keyframe with an array of offsets with an embedded null value
-Fail	Element.animate() accepts a property-indexed keyframe with an array of offsets with a trailing null value
-Fail	Element.animate() accepts a property-indexed keyframe with an array of offsets with leading and trailing null values
-Fail	Element.animate() accepts a property-indexed keyframe with an array of offsets with adjacent null values
-Fail	Element.animate() accepts a property-indexed keyframe with an array of offsets with all null values (and too many at that)
+Pass	Element.animate() accepts a property-indexed keyframe with an array of offsets with an embedded null value
+Pass	Element.animate() accepts a property-indexed keyframe with an array of offsets with a trailing null value
+Pass	Element.animate() accepts a property-indexed keyframe with an array of offsets with leading and trailing null values
+Pass	Element.animate() accepts a property-indexed keyframe with an array of offsets with adjacent null values
+Pass	Element.animate() accepts a property-indexed keyframe with an array of offsets with all null values (and too many at that)
 Pass	Element.animate() accepts a property-indexed keyframe with a single null offset
 Pass	Element.animate() accepts a property-indexed keyframe with an array of offsets that is not strictly ascending in the unused part of the array
 Pass	Element.animate() accepts a property-indexed keyframe without any specified easing
@@ -60,17 +60,17 @@ Pass	Element.animate() accepts a two property keyframe sequence where one proper
 Pass	Element.animate() accepts a one property two keyframe sequence that needs to stringify its values
 Pass	Element.animate() accepts a keyframe sequence with a CSS variable reference
 Pass	Element.animate() accepts a keyframe sequence with a CSS variable reference in a shorthand property
-Fail	Element.animate() accepts a keyframe sequence with a CSS variable as its property
+Pass	Element.animate() accepts a keyframe sequence with a CSS variable as its property
 Pass	Element.animate() accepts a keyframe sequence with duplicate values for a given interior offset
 Pass	Element.animate() accepts a keyframe sequence with duplicate values for offsets 0 and 1
 Pass	Element.animate() accepts a two property four keyframe sequence
 Pass	Element.animate() accepts a single keyframe sequence with omitted offset
-Fail	Element.animate() accepts a single keyframe sequence with null offset
+Pass	Element.animate() accepts a single keyframe sequence with null offset
 Pass	Element.animate() accepts a single keyframe sequence with string offset
 Fail	Element.animate() accepts a single keyframe sequence with a single calc() offset
-Fail	Element.animate() accepts a one property keyframe sequence with some omitted offsets
-Fail	Element.animate() accepts a one property keyframe sequence with some null offsets
-Fail	Element.animate() accepts a two property keyframe sequence with some omitted offsets
+Pass	Element.animate() accepts a one property keyframe sequence with some omitted offsets
+Pass	Element.animate() accepts a one property keyframe sequence with some null offsets
+Pass	Element.animate() accepts a two property keyframe sequence with some omitted offsets
 Pass	Element.animate() accepts a one property keyframe sequence with all omitted offsets
 Pass	Element.animate() accepts a keyframe sequence with different easing values, but the same easing value for a given offset
 Pass	Element.animate() accepts a keyframe sequence with different composite values, but the same composite value for a given offset
@@ -156,4 +156,4 @@ Pass	animate() with a non-null invalid pseudoElement 'before' throws a SyntaxErr
 Pass	animate() with a non-null invalid pseudoElement ':abc' throws a SyntaxError
 Pass	animate() with a non-null invalid pseudoElement '::abc' throws a SyntaxError
 Pass	animate() with pseudoElement ::placeholder does not throw
-Fail	Finished fill animation doesn't replace animation on a different pseudoElement
+Pass	Finished fill animation doesn't replace animation on a different pseudoElement

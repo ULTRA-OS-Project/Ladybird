@@ -12,11 +12,11 @@ interface HTMLDialogElement : HTMLElement {
     [HTMLConstructor] constructor();
 
     [CEReactions, Reflect] attribute boolean open;
-    attribute Utf16DOMString returnValue;
-    [CEReactions, Reflect=closedby, Enumerated=ClosedByAttribute] attribute Utf16DOMString closedBy;
-    [CEReactions] undefined show();
-    [CEReactions] undefined showModal();
-    [CEReactions] undefined close(optional Utf16DOMString returnValue);
-    [CEReactions] undefined requestClose(optional Utf16DOMString returnValue);
+    [ImplementedIn=Rust] attribute DOMString returnValue;
+    [CEReactions, Reflect=closedby, Enumerated=ClosedByAttribute] attribute DOMString closedBy;
+    [CEReactions, ImplementedIn=Rust] undefined show();
+    [CEReactions, ImplementedIn=Rust] undefined showModal();
+    [CEReactions, ImplementedIn=Rust] undefined close(optional DOMString returnValue);
+    [CEReactions, ImplementedIn=Rust] undefined requestClose(optional DOMString returnValue);
 
 };

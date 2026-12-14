@@ -1,25 +1,29 @@
-$49b95e06 class-computed-key.js:10:1
+$d50eb73b class-computed-key.js:10:1
   Registers: 7
   Blocks:    1
   Constants:
     [0] = Undefined
 
 block0:
-  [   0] GetGlobal dst:reg6, `f`
-  [  10] Call dst:reg5, callee:reg6, this_value:Undefined, f
-  [  30] End value:reg5
+  [   0] Enter
+  [   1] Mov dst:reg5, src:Undefined
+  [   4] GetGlobal value_feedback:0, dst:reg6, `f`
+  [   c] Call call_feedback:0, dst:reg5, callee:reg6, this_value:Undefined
+  [  13] End value:reg5
 
 
-f$0a149d9a class-computed-key.js:4:5
-  Registers: 8
+f$1cdefb61 class-computed-key.js:4:5
+  Registers: 9
   Blocks:    1
 
 block0:
-  [   0] GetLexicalEnvironment dst:reg4
-  [   8] CreateLexicalEnvironment dst:reg5, parent:reg4, capacity:0, is_catch_environment:false
-  [  20] CreateVariable ``, is_immutable:true, is_global:false, is_strict:true
-  [  30] GetGlobal dst:reg6, `Symbol`
-  [  40] GetById dst:reg7, base:reg6, `iterator` (Symbol.iterator)
-  [  58] SetLexicalEnvironment environment:reg4
-  [  60] NewClass dst:reg6, class_environment:reg5, class_blueprint_index:0, element_keys:[element_keys:reg7]
-  [  88] Return value:reg6
+  [   0] Enter
+  [   1] GetLexicalEnvironment dst:reg4
+  [   3] CreateLexicalEnvironment dst:reg6, parent:reg4, capacity:0, is_catch_environment:false
+  [   f] CreateVariable ``, is_immutable:true, is_global:false, is_strict:true
+  [  16] GetGlobal value_feedback:0, dst:reg7, `Symbol`
+  [  1e] GetById dst:reg7, base:reg7, `iterator`
+  [  25] ToPrimitiveWithStringHint dst:reg8, value:reg7
+  [  28] SetLexicalEnvironment environment:reg4
+  [  2a] NewClass dst:reg5, class_environment:reg6, class_blueprint_index:0, element_keys_are_in_array:false, element_keys:[element_keys:reg8]
+  [  39] Return value:reg5

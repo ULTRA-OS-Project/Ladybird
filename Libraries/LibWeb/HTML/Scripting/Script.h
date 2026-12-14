@@ -6,10 +6,9 @@
 
 #pragma once
 
+#include <AK/OwnPtr.h>
 #include <AK/Utf16String.h>
-#include <LibJS/Heap/Cell.h>
-#include <LibJS/Script.h>
-#include <LibJS/SourceCode.h>
+#include <LibGC/Cell.h>
 #include <LibURL/URL.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
@@ -17,15 +16,18 @@
 
 namespace Web::HTML {
 
+struct ScriptFetchOptions;
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script
-class WEB_API Script
-    : public JS::Cell
-    , public JS::Script::HostDefined {
-    GC_CELL(Script, JS::Cell);
+class WEB_API Script : public GC::Cell {
+    GC_CELL(Script, GC::Cell);
     GC_DECLARE_ALLOCATOR(Script);
 
 public:
     virtual ~Script() override;
+
+    template<typename T>
+    bool fast_is() const = delete;
 
     Optional<URL::URL> const& base_url() const { return m_base_url; }
     ByteString const& filename() const { return m_filename; }
@@ -33,11 +35,18 @@ public:
 
     EnvironmentSettingsObject& settings_object();
 
-    [[nodiscard]] JS::Value error_to_rethrow() const { return m_error_to_rethrow; }
-    void set_error_to_rethrow(JS::Value value) { m_error_to_rethrow = value; }
+    ScriptFetchOptions const& fetch_options() const;
+    void set_fetch_options(ScriptFetchOptions);
 
-    [[nodiscard]] JS::Value parse_error() const { return m_parse_error; }
-    void set_parse_error(JS::Value value) { m_parse_error = value; }
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
+    [[nodiscard]] bool has_error_to_rethrow() const;
+    void reject_promise_with_error_to_rethrow(WebIDL::Promise const&) const;
+    [[nodiscard]] Utf16String error_to_rethrow_description() const;
+
+    // NB: The script's record, parse error and error to rethrow, which the Rust bindings create, keep and trace, in
+    //     Libraries/LibWeb/Bindings/Rust/src/html/scripts.rs. Only they read or set it.
+    GC::Ptr<GC::Cell> javascript_state() const { return m_javascript_state; }
+    void set_javascript_state(GC::Cell& javascript_state) { m_javascript_state = javascript_state; }
 
 protected:
     Script(Optional<URL::URL> base_url, ByteString filename, EnvironmentSettingsObject&);
@@ -46,8 +55,8 @@ protected:
     virtual void visit_edges(Visitor&) override;
 
 private:
-    virtual bool is_script() const final { return true; }
-    virtual void visit_host_defined_self(JS::Cell::Visitor&) override;
+    virtual bool is_classic_script() const { return false; }
+    virtual bool is_module_script() const { return false; }
 
     Optional<URL::URL> m_base_url;
     ByteString m_filename;
@@ -57,16 +66,14 @@ private:
     // An environment settings object, containing various settings that are shared with other scripts in the same context.
     GC::Ref<EnvironmentSettingsObject> m_settings;
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-parse-error
-    JS::Value m_parse_error;
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-script-fetch-options
+    // NB: This is null while the script has the default script fetch options.
+    OwnPtr<ScriptFetchOptions> m_fetch_options;
 
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-record
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-parse-error
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-error-to-rethrow
-    JS::Value m_error_to_rethrow;
+    GC::Ptr<GC::Cell> m_javascript_state;
 };
 
-void register_javascript_source(Script&, NonnullRefPtr<JS::SourceCode const>, ScriptRegistry::IsInlineSource, size_t source_line_number);
-
 }
-
-template<>
-inline bool JS::Script::HostDefined::fast_is<Web::HTML::Script>() const { return is_script(); }

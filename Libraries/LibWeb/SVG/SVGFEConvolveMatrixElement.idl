@@ -1,0 +1,25 @@
+// https://drafts.fxtf.org/filter-effects/#InterfaceSVGFEConvolveMatrixElement
+[Exposed=Window]
+interface SVGFEConvolveMatrixElement : SVGElement {
+
+    // Edge Mode Values
+    const unsigned short SVG_EDGEMODE_UNKNOWN = 0;
+    const unsigned short SVG_EDGEMODE_DUPLICATE = 1;
+    const unsigned short SVG_EDGEMODE_WRAP = 2;
+    const unsigned short SVG_EDGEMODE_NONE = 3;
+
+    [ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedString in1;
+    [ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedInteger orderX;
+    [ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedInteger orderY;
+    [ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedNumberList kernelMatrix;
+    [ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedNumber divisor;
+    [ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedNumber bias;
+    [ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedInteger targetX;
+    [ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedInteger targetY;
+    [ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedEnumeration edgeMode;
+    [ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedNumber kernelUnitLengthX;
+    [ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedNumber kernelUnitLengthY;
+    [ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedBoolean preserveAlpha;
+};
+
+SVGFEConvolveMatrixElement includes SVGFilterPrimitiveStandardAttributes;

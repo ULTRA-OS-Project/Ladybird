@@ -21,29 +21,17 @@ public:
         // Zero and one dominate real-world number values (opacity, alpha, flex factors), so
         // those two are interned.
         if (value == 0 && !signbit(value)) {
-            static auto const& zero_instance = adopt_ref(*new (nothrow) NumberStyleValue(0.0)).leak_ref();
+            static auto const& zero_instance = *make_immortal(new (nothrow) NumberStyleValue(0.0));
             return zero_instance;
         }
         if (value == 1) {
-            static auto const& one_instance = adopt_ref(*new (nothrow) NumberStyleValue(1)).leak_ref();
+            static auto const& one_instance = *make_immortal(new (nothrow) NumberStyleValue(1));
             return one_instance;
         }
         return adopt_ref(*new (nothrow) NumberStyleValue(value));
     }
 
     double number() const { return m_value->number.value; }
-
-    void serialize(StringBuilder&, SerializationMode) const;
-    Vector<Parser::ComponentValue> tokenize() const;
-    GC::Ref<CSSStyleValue> reify(Utf16FlyString const& associated_property) const;
-
-    bool equals(StyleValue const& other) const
-    {
-        if (type() != other.type())
-            return false;
-        auto const& other_number = other.as_number();
-        return number() == other_number.number();
-    }
 
 private:
     friend class StyleValue;

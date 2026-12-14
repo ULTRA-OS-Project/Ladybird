@@ -1,222 +1,379 @@
 #include <LibCore/SharedVersion.h>
+#include <LibGfx/Color.h>
 #include <LibGfx/Rect.h>
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibIPC/File.h>
 #include <LibIPC/TransportHandle.h>
 #include <LibURL/URL.h>
-#include <LibWeb/Bindings/Navigation.h>
-#include <LibWeb/Clipboard/SystemClipboard.h>
-#include <LibWeb/Compositor/Types.h>
-#include <LibWeb/CSS/PreferredColorScheme.h>
-#include <LibWeb/CSS/PreferredContrast.h>
-#include <LibWeb/CSS/PreferredMotion.h>
-#include <LibWeb/CSS/Selector.h>
-#include <LibWeb/CSS/StyleSheetIdentifier.h>
-#include <LibWeb/HTML/AudioPlayState.h>
-#include <LibWeb/HTML/AutoplayPolicy.h>
-#include <LibWeb/HTML/ColorPickerUpdateState.h>
-#include <LibWeb/HTML/BroadcastChannelMessage.h>
-#include <LibWeb/HTML/CrossProcessId.h>
-#include <LibWeb/HTML/NavigationSourceSnapshot.h>
-#include <LibWeb/HTML/SelectedFile.h>
-#include <LibWeb/HTML/SessionHistoryEntry.h>
-#include <LibWeb/HTML/VisibilityState.h>
-#include <LibWeb/HTML/WorkerAgentTypes.h>
-#include <LibWeb/Page/InputEvent.h>
-#include <LibWeb/HTML/Scripting/ScriptRegistry.h>
-#include <LibWeb/StorageAPI/StorageEndpoint.h>
-#include <LibWeb/Page/ViewportIsFullscreen.h>
-#include <LibWeb/WebDriver/ExecuteScript.h>
-#include <LibWeb/WebDriver/Response.h>
-#include <LibWebView/Attribute.h>
-#include <LibWebView/DictionaryLookup.h>
-#include <LibWebView/DOMNodeProperties.h>
-#include <LibWebView/Geolocation.h>
-#include <LibWebView/PageInfo.h>
-#include <LibWebView/Settings.h>
-#include <LibWebView/StorageSetResult.h>
+#include <LibWebCommon/Bindings/MediaSession.h>
+#include <LibWebCommon/Bindings/Navigation.h>
+#include <LibWebCommon/Bindings/NavigationType.h>
+#include <LibWebCommon/CSS/PreferredColorScheme.h>
+#include <LibWebCommon/CSS/PreferredContrast.h>
+#include <LibWebCommon/CSS/PreferredMotion.h>
+#include <LibWebCommon/CSS/PseudoElement.h>
+#include <LibWebCommon/CSS/StyleSheetIdentifier.h>
+#include <LibWebCommon/Clipboard/SystemClipboard.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/NavigationType.h>
+#include <LibWebCommon/ContentSecurityPolicy/RemoteViolationDirective.h>
+#include <LibWebCommon/ContentSecurityPolicy/SerializedPolicy.h>
+#include <LibWebCommon/Fetch/Engine/NetworkActivityCodecs.h>
+#include <LibWebCommon/Fullscreen/FullscreenRequestType.h>
+#include <LibWebCommon/Gamepad/GamepadSnapshot.h>
+#include <LibWebCommon/Gamepad/GamepadStateBuffer.h>
+#include <LibWebCommon/HTML/ApplyHistoryStep.h>
+#include <LibWebCommon/HTML/AutoplayPolicy.h>
+#include <LibWebCommon/HTML/BroadcastChannelMessage.h>
+#include <LibWebCommon/HTML/ColorPickerUpdateState.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
+#include <LibWebCommon/HTML/FocusTrigger.h>
+#include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
+#include <LibWebCommon/HTML/HistoryOperation.h>
+#include <LibWebCommon/HTML/NavigationPopulationRequest.h>
+#include <LibWebCommon/HTML/NavigationSourceSnapshot.h>
+#include <LibWebCommon/HTML/PostedMessageDescriptor.h>
+#include <LibWebCommon/HTML/PreparedNavigationDescriptor.h>
+#include <LibWebCommon/HTML/ReplicatedNavigableState.h>
+#include <LibWebCommon/HTML/SandboxingFlagSet.h>
+#include <LibWebCommon/HTML/Scripting/ScriptRegistryTypes.h>
+#include <LibWebCommon/HTML/SelectedFile.h>
+#include <LibWebCommon/HTML/SessionHistoryEntryDescriptor.h>
+#include <LibWebCommon/HTML/UserActivationConsumption.h>
+#include <LibWebCommon/HTML/UserNavigationInvolvement.h>
+#include <LibWebCommon/HTML/VisibilityState.h>
+#include <LibWebCommon/HTML/WorkerAgentForward.h>
+#include <LibWebCommon/HTML/WorkerAgentTypes.h>
+#include <LibWebCommon/HTML/WorkerTypes.h>
+#include <LibWebCommon/Page/ContextMenuForInputEventsTarget.h>
+#include <LibWebCommon/Page/DragEvent.h>
+#include <LibWebCommon/Page/InputEvent.h>
+#include <LibWebCommon/Page/MediaContextMenu.h>
+#include <LibWebCommon/Page/NavigationTarget.h>
+#include <LibWebCommon/Page/PageId.h>
+#include <LibWebCommon/Page/PendingDialog.h>
+#include <LibWebCommon/Page/SpellingError.h>
+#include <LibWebCommon/Page/Translation.h>
+#include <LibWebCommon/Page/TextReplacement.h>
+#include <LibWebCommon/Page/WritingSuggestion.h>
+#include <LibWebCommon/Page/PointerLockResponse.h>
+#include <LibWebCommon/Page/ViewportIsFullscreen.h>
+#include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
+#include <LibWebCommon/StorageAPI/StorageAreaId.h>
+#include <LibWebCommon/StorageAPI/StorageEndpoint.h>
+#include <LibWebCommon/WebDriver/BiDi.h>
+#include <LibWebCommon/WebDriver/Capabilities.h>
+#include <LibWebCommon/WebDriver/Response.h>
+#include <LibWebCommon/WebDriver/UserPrompt.h>
+#include <LibWebCommon/WebView/Attribute.h>
+#include <LibWebCommon/WebView/BrowsingBehavior.h>
+#include <LibWebCommon/WebView/DOMNodeProperties.h>
+#include <LibWebCommon/WebView/Debugger.h>
+#include <LibWebCommon/WebView/DictionaryLookup.h>
+#include <LibWebCommon/Permissions/Permissions.h>
+#include <LibWebCommon/WebAuthentication/AuthenticatorMessages.h>
+#include <LibWebCommon/WebView/Geolocation.h>
+#include <LibWebCommon/WebView/PageInfo.h>
+#include <LibWebCommon/WebView/StorageSetResult.h>
 
-endpoint WebContentServer
+endpoint WebContentServer routed by Web::PageId page_id
 {
-    init_transport(int peer_pid) => (int peer_pid)
-    initialize(u64 initial_page_id, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator) =|
+    set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation) =|
+    release_memory() =|
+    [NotRouted] initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::EnvironmentId initial_environment_id, Web::HTML::VisibilityState system_visibility_state) =|
+    [NotRouted] create_representing_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables) =|
+    create_embedded_page(Web::PageId page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::VisibilityState system_visibility_state) =|
+    insert_remote_navigable(Web::PageId page_id, Web::HTML::RemoteNavigableDescriptor navigable) =|
+    remove_remote_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+    update_remote_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ReplicatedNavigableState state) =|
+    content_navigable_completely_finished_loading(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+    update_local_root_container_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ReplicatedContainerState state) =|
     close_server() =|
+    [NotRouted] start_worker_thread(IPC::TransportHandle worker_transport, Web::HTML::AgentType agent_type) =|
 
-    get_window_handle(u64 page_id) => (String handle)
-    set_window_handle(u64 page_id, String handle) =|
+    [NotRouted] get_window_handle(Web::PageId page_id) => (String handle)
+    set_window_handle(Web::PageId page_id, String handle) =|
 
-    connect_to_webdriver(u64 page_id, ByteString webdriver_endpoint) =|
-    notify_webdriver_of_window_replacement(u64 page_id) =|
-    complete_webdriver_history_traversal(u64 page_id, u64 request_id, bool accepted, bool will_replace_web_content_process, bool will_change_top_level_entry) =|
-    complete_webdriver_navigation_completion(u64 page_id, u64 request_id, Web::WebDriver::Response response) =|
-    connect_to_web_ui(u64 page_id, IPC::TransportHandle handle) =|
-    connect_to_request_server(IPC::TransportHandle handle) =|
-    connect_to_image_decoder(IPC::TransportHandle handle) =|
-    connect_to_compositor_process(IPC::TransportHandle handle) =|
+    run_webdriver_command(Web::PageId page_id, u64 command_id, Optional<Web::HTML::CrossProcessId> navigable_id, String name, JsonValue payload, Vector<String> arguments) =|
+    run_webdriver_user_prompt_handling(Web::PageId page_id, u64 request_id) =|
+    did_handle_webdriver_mouse_event(Web::PageId page_id, u64 request_id) =|
+    set_webdriver_session_config(Web::PageId page_id, Web::WebDriver::UserPromptHandler user_prompt_handler, Web::WebDriver::PageLoadStrategy page_load_strategy, bool strict_file_interactability, JsonValue timeouts) =|
+    run_webdriver_bidi_command(Web::PageId page_id, u64 command_id, Web::HTML::CrossProcessId navigable_id, String method, JsonValue params) =|
+    set_webdriver_bidi_session_state(Web::WebDriver::BiDiSessionState state) =|
+    resolve_webdriver_bidi_network_interception(Web::Fetch::Infrastructure::FetchControllerToken controller, Web::Fetch::Engine::ContinuationId continuation, Web::Fetch::Engine::NetworkDecision decision, Optional<u64> answer_id) =|
+    connect_to_web_ui(Web::PageId page_id, IPC::TransportHandle handle) =|
+    connect_to_request_server(IPC::TransportHandle handle, int client_id, Optional<Utf16String> top_level_site) =|
+    media_server_connection_ready(Optional<IPC::TransportHandle> handle) =|
+    connect_to_test_endpoint(IPC::TransportHandle handle) =|
+    disconnect_from_image_decoder() =|
+    connect_to_compositor_process(IPC::TransportHandle handle, IPC::TransportHandle render_clock_handle) =|
     compositor_process_reconnected() =|
+    set_site_compatibility_data(JsonValue data) =|
+    set_permission_snapshot(Web::Permissions::PermissionSnapshot snapshot) =|
 
-    update_system_theme(u64 page_id, Core::AnonymousBuffer theme_buffer) =|
-    update_screen_rects(u64 page_id, Vector<Web::DevicePixelRect> rects, u32 main_screen_index) =|
+    update_system_theme(Web::PageId page_id, Core::AnonymousBuffer theme_buffer) =|
+    update_screen_rects(Web::PageId page_id, Vector<Web::DevicePixelRect> rects, Vector<Web::DevicePixelRect> available_rects, u32 main_screen_index) =|
 
-    load_url(u64 page_id, URL::URL url, Web::Bindings::NavigationHistoryBehavior history_handling) =|
-    load_url_with_document_resource(u64 page_id, URL::URL url,
-        Variant<Empty, Utf16String, Web::HTML::POSTResource> document_resource,
-        Web::Bindings::NavigationHistoryBehavior history_handling,
-        Optional<Web::HTML::NavigationSourceSnapshot> source_snapshot) =|
-    load_html(u64 page_id, ByteString html) =|
-    load_html_with_url(u64 page_id, ByteString html, URL::URL url) =|
-    reload(u64 page_id) =|
-    stop_loading(u64 page_id) =|
-    cancel_download(u64 page_id, u64 download_id) =|
-    run_iframe_load_event_steps(u64 page_id, Web::HTML::CrossProcessId frame_id) =|
-    set_page_parent_context(u64 page_id, Optional<Web::Compositor::CompositorContextId> parent_context_id) =|
-    set_remote_child_frame_compositor_context(u64 page_id, Web::HTML::CrossProcessId frame_id, Optional<Web::Compositor::CompositorContextId> context_id) =|
-    resolve_session_history_traversal_target(u64 page_id, u64 request_id, Optional<i32> target_step) =|
-    complete_finalize_same_document_navigation(u64 page_id, u64 operation_id, bool committed, i32 entry_step, i32 target_step, u64 script_history_length, u64 script_history_index) =|
-    traverse_the_history_to_step(u64 page_id, i32 step) =|
-    check_if_traverse_history_step_is_canceled(u64 page_id, u64 request_id, i32 step) =|
-    set_top_level_session_history(u64 page_id, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries,
-        size_t current_top_level_entry_index, bool allow_reconstructing_current_entry) =|
-    reset_session_history_for_testing(u64 page_id) =|
+    populate_navigation(Web::PageId page_id, Web::HTML::NavigationPopulation population) =|
+    stop_loading(Web::PageId page_id) =|
+    set_ongoing_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
+    adopt_held_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
+    navigate_to_a_fragment(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, Web::HTML::UserNavigationInvolvement user_involvement, Utf16String navigation_id) =|
+    navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::NavigationType csp_navigation_type, Utf16String navigation_id) =|
+    run_navigation_unload_check(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, Web::HTML::UnloadPromptShown unload_prompt_shown) =|
+    navigation_ended(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
+    navigation_params_creation_started(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
+    clear_pending_resource_timing_start_time_of_container(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) =|
+    deliver_posted_message(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::MessageDescriptor message) =|
+    report_violation_of_environment(Web::PageId page_id, Web::HTML::EnvironmentId environment_id, u64 policy_index, Web::ContentSecurityPolicy::RemoteViolationDirective directive, URL::URL resource) =|
+    report_navigation_response_violation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::ContentSecurityPolicy::SerializedPolicy policy, Utf16String directive, URL::URL resource) =|
+    take_text_directive_user_activation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, u64 request_id) =|
+    close_traversable_from_script(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+    run_focusing_steps_for_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::FocusTrigger focus_trigger) =|
+    focus_window_of_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+    set_opener_of_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId opener_navigable_id) =|
+    begin_hosting_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor current_history_entry, Web::HTML::VisibilityState system_visibility_state) =|
+    set_browsing_context_group(Web::PageId page_id, u64 browsing_context_group_id) =|
+    discard_provisional_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+    stop_hosting_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ReplicatedNavigableState replicated_state) =|
+    set_rendering_stats_displayed(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, bool displayed) =|
+    set_hosted_root_viewport(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::DevicePixelSize size, Web::DevicePixelRect viewport_intersection, double device_pixel_ratio) =|
+    run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> navigable_ids, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown) =|
+    discard_embedded_page(Web::PageId page_id) =|
+    queue_navigation_api_state_clear_task(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+    continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::NavigationPopulation population) =|
+    populate_history_entry_document(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::NavigationPopulation population) =|
+    run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, bool needs_population) =|
+    clear_ongoing_history_traversal(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id) =|
+    apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates) =|
+    unload_displayed_document_and_apply_changing_navigable_continuation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryIdentity target_entry, u64 script_history_length, u64 script_history_index, Vector<Web::HTML::SessionHistoryEntryDescriptor> entries_for_navigation_api, Web::HTML::HistoryEntryUpdates updates) =|
+    run_descendant_unload_task(Web::PageId page_id, Web::HTML::CrossProcessId unload_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::ChildNavigableDestruction child_navigable_destruction, Web::HTML::StopHostingAfterUnload stop_hosting_after_unload) =|
+    continue_child_navigable_destruction(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+    abort_navigable_document(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+    unfullscreen_navigable_document(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+    fullscreen_navigable_container(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::CrossProcessId requesting_navigable_id, Web::Fullscreen::RequestType request_type) =|
+    container_fullscreen_complete(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+    unfullscreen_navigable_container(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+    container_unfullscreen_complete(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+    run_traversable_close_unload_task(Web::PageId page_id) =|
+    update_nonchanging_navigable_history_state(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, u64 script_history_length, u64 script_history_index) =|
+    complete_history_operation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HistoryOperationOutcome outcome, Optional<i32> target_entry_step, u64 session_history_entry_count) =|
 
-    set_viewport(u64 page_id, Web::DevicePixelSize size, double device_pixel_ratio, Web::ViewportIsFullscreen is_fullscreen) =|
+    set_viewport(Web::PageId page_id, Web::DevicePixelSize size, double device_pixel_ratio, Web::ViewportIsFullscreen is_fullscreen) =|
+    set_viewport_is_fullscreen(Web::PageId page_id, Web::ViewportIsFullscreen is_fullscreen) =|
+    deny_fullscreen_window(Web::PageId page_id) =|
+    answer_pointer_lock_request(Web::PageId page_id, Web::PointerLockResponse response) =|
+    take_pointer_lock(Web::PageId page_id) =|
 
-    key_event(u64 page_id, Web::KeyEvent event) =|
-    mouse_event(u64 page_id, Web::MouseEvent event) =|
-    drag_event(u64 page_id, Web::DragEvent event) =|
-    pinch_event(u64 page_id, Web::PinchEvent event) =|
+    key_event(Web::PageId page_id, Web::KeyEvent event) =|
+    mouse_event(Web::PageId page_id, Web::MouseEvent event) =|
+    mouse_event_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::MouseEvent event) =|
+    pinch_event_in_hosted_root(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::PinchEvent event) =|
+    drag_event(Web::PageId page_id, Web::DragEvent event) =|
+    pinch_event(Web::PageId page_id, Web::PinchEvent event) =|
 
-    debug_request(u64 page_id, ByteString request, ByteString argument) =|
-    get_source(u64 page_id) =|
-    inspect_dom_tree(u64 page_id) =|
-    inspect_storage(u64 page_id, Web::StorageAPI::StorageEndpointType storage_endpoint, u64 request_id) =|
-    set_session_storage_item(u64 page_id, Utf16String key, Utf16String value) => (Optional<WebView::StorageSetResult> result)
-    remove_session_storage_item(u64 page_id, Utf16String key) => (Optional<Utf16String> old_value)
-    clear_session_storage(u64 page_id) => (bool did_clear)
-    inspect_dom_node(u64 page_id, WebView::DOMNodeProperties::Type property_type, Web::UniqueNodeID node_id, Optional<Web::CSS::PseudoElement> pseudo_element, JsonValue options) =|
-    inspect_grid_layouts(u64 page_id, Web::UniqueNodeID root_node_id) =|
-    inspect_current_grid(u64 page_id, Web::UniqueNodeID node_id) =|
-    inspect_current_flexbox(u64 page_id, Web::UniqueNodeID node_id, bool only_look_at_parents) =|
-    inspect_indexed_database_storage(u64 page_id, u64 request_id) =|
-    inspect_indexed_database_objects(u64 page_id, u64 request_id, String host, JsonValue names, JsonValue options) =|
-    delete_indexed_database(u64 page_id, u64 request_id, String host, String name) =|
-    clear_indexed_database_object_store(u64 page_id, u64 request_id, String host, String name) =|
-    delete_indexed_database_record(u64 page_id, u64 request_id, String host, String name) =|
-    clear_inspected_dom_node(u64 page_id) =|
-    highlight_dom_node(u64 page_id, Web::UniqueNodeID node_id, Optional<Web::CSS::PseudoElement> pseudo_element) =|
-    highlight_flexbox(u64 page_id, Web::UniqueNodeID node_id, JsonValue options) =|
-    clear_flexbox_highlight(u64 page_id, Web::UniqueNodeID node_id) =|
-    highlight_grid(u64 page_id, Web::UniqueNodeID node_id, JsonValue options) =|
-    clear_grid_highlight(u64 page_id, Web::UniqueNodeID node_id) =|
-    inspect_accessibility_tree(u64 page_id) =|
-    get_hovered_node_id(u64 page_id) =|
-    get_node_id_at_position(u64 page_id, u64 request_id, Web::DevicePixelPoint position) =|
+    set_gamepad_state_buffer(Web::Gamepad::GamepadStateBuffer gamepad_state_buffer) =|
+    gamepad_connected(Web::Gamepad::GamepadDescription description) =|
+    gamepad_disconnected(Web::Gamepad::GamepadHandle handle) =|
+    gamepad_states_changed() =|
 
-    js_console_input(u64 page_id, String js_source) =|
-    run_javascript(u64 page_id, String js_source) =|
+    debug_request(Web::PageId page_id, ByteString request, ByteString argument) =|
+    get_source(Web::PageId page_id) =|
+    inspect_dom_tree(Web::PageId page_id) =|
+    inspect_storage(Web::PageId page_id, Web::StorageAPI::StorageEndpointType storage_endpoint, u64 request_id) =|
+    storage_area_changed(Web::StorageAPI::StorageAreaId area_id, Optional<Utf16String> key, Optional<Utf16String> old_value, Optional<Utf16String> new_value, String url) =|
+    storage_area_write_acknowledged(Web::StorageAPI::StorageAreaId area_id) =|
+    storage_area_write_refused(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values) =|
+    storage_area_reset(Web::StorageAPI::StorageAreaId area_id, Vector<Utf16String> keys, Vector<Utf16String> values) =|
+    indexed_db_events(u64 client_id, ByteBuffer events) =|
+    inspect_dom_node(Web::PageId page_id, WebView::DOMNodeProperties::Type property_type, Web::UniqueNodeID node_id, Optional<Web::CSS::PseudoElement> pseudo_element, JsonValue options) =|
+    inspect_grid_layouts(Web::PageId page_id, Web::UniqueNodeID root_node_id) =|
+    inspect_current_grid(Web::PageId page_id, Web::UniqueNodeID node_id) =|
+    inspect_current_flexbox(Web::PageId page_id, Web::UniqueNodeID node_id, bool only_look_at_parents) =|
+    inspect_indexed_database_storage(Web::PageId page_id, u64 request_id) =|
+    inspect_indexed_database_objects(Web::PageId page_id, u64 request_id, String host, JsonValue names, JsonValue options) =|
+    delete_indexed_database(Web::PageId page_id, u64 request_id, String host, String name) =|
+    clear_indexed_database_object_store(Web::PageId page_id, u64 request_id, String host, String name) =|
+    delete_indexed_database_record(Web::PageId page_id, u64 request_id, String host, String name) =|
+    clear_inspected_dom_node(Web::PageId page_id) =|
+    highlight_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id, Optional<Web::CSS::PseudoElement> pseudo_element) =|
+    highlight_flexbox(Web::PageId page_id, Web::UniqueNodeID node_id, JsonValue options) =|
+    clear_flexbox_highlight(Web::PageId page_id, Web::UniqueNodeID node_id) =|
+    highlight_grid(Web::PageId page_id, Web::UniqueNodeID node_id, JsonValue options) =|
+    clear_grid_highlight(Web::PageId page_id, Web::UniqueNodeID node_id) =|
+    inspect_accessibility_tree(Web::PageId page_id) =|
+    request_accessibility_tree(Web::PageId page_id) =|
+    perform_accessibility_action(Web::PageId page_id, i64 node_id, String action, Optional<double> value) =|
+    get_node_id_at_position(Web::PageId page_id, u64 request_id, Web::DevicePixelPoint position) =|
 
-    list_style_sheets(u64 page_id) =|
-    request_style_sheet_source(u64 page_id, Web::CSS::StyleSheetIdentifier identifier) =|
-    list_devtools_sources(u64 page_id, u64 request_id) =|
-    request_devtools_source(u64 page_id, Web::HTML::ScriptRegistry::Identifier source_id) =|
-    resolve_dom_node_url(u64 page_id, u64 request_id, Optional<Web::UniqueNodeID> node_id, String url) =|
+    js_console_input(Web::PageId page_id, String js_source) =|
+    complete_js_console_input(Web::PageId page_id, u64 request_id, String input) =|
+    run_javascript(Web::PageId page_id, String js_source) =|
 
-    set_listen_for_dom_mutations(u64 page_id, bool listen_for_dom_mutations) =|
-    did_connect_devtools_client(u64 page_id) =|
-    did_disconnect_devtools_client(u64 page_id) =|
-    get_dom_node_inner_html(u64 page_id, Web::UniqueNodeID node_id) =|
-    get_dom_node_outer_html(u64 page_id, Web::UniqueNodeID node_id) =|
-    set_dom_node_outer_html(u64 page_id, Web::UniqueNodeID node_id, String html) =|
-    set_dom_node_text(u64 page_id, Web::UniqueNodeID node_id, String text) =|
-    set_dom_node_tag(u64 page_id, Web::UniqueNodeID node_id, Utf16FlyString name) =|
-    add_dom_node_attributes(u64 page_id, Web::UniqueNodeID node_id, Vector<WebView::Attribute> attributes) =|
-    replace_dom_node_attribute(u64 page_id, Web::UniqueNodeID node_id, Utf16FlyString name, Vector<WebView::Attribute> replacement_attributes) =|
-    create_child_element(u64 page_id, Web::UniqueNodeID node_id) =|
-    create_child_text_node(u64 page_id, Web::UniqueNodeID node_id) =|
-    insert_dom_node_before(u64 page_id, Web::UniqueNodeID node_id, Web::UniqueNodeID parent_node_id, Optional<Web::UniqueNodeID> sibling_node_id) =|
-    clone_dom_node(u64 page_id, Web::UniqueNodeID node_id) =|
-    remove_dom_node(u64 page_id, Web::UniqueNodeID node_id) =|
+    list_style_sheets(Web::PageId page_id) =|
+    request_style_sheet_source(Web::PageId page_id, Web::CSS::StyleSheetIdentifier identifier) =|
+    list_devtools_sources(Web::PageId page_id, u64 request_id) =|
+    request_devtools_source(Web::PageId page_id, Web::HTML::ScriptRegistryIdentifier source_id) =|
+    attach_debugger(Web::PageId page_id) =|
+    configure_debugger(Web::PageId page_id, WebView::DebuggerConfiguration configuration) =|
+    detach_debugger(Web::PageId page_id) =|
+    interrupt_debugger(Web::PageId page_id) =|
+    resume_debugger(Web::PageId page_id, WebView::DebuggerResumeMode mode) =|
+    update_debugger_blackboxing(Web::PageId page_id, Utf16String url, Vector<WebView::DebuggerBlackboxRange> ranges, WebView::DebuggerBlackboxingOperation operation) =|
+    set_debugger_breakpoint(Web::PageId page_id, u64 request_id, WebView::DebuggerBreakpointLocation location, WebView::DebuggerBreakpointOptions options) =|
+    remove_debugger_breakpoint(Web::PageId page_id, u64 request_id, WebView::DebuggerBreakpointLocation location) =|
+    get_debugger_environments(Web::PageId page_id, u64 request_id, u64 frame_id) =|
+    evaluate_javascript_in_debugger_frame(Web::PageId page_id, u64 request_id, u64 frame_id, Utf16String source_text) =|
+    get_debugger_object_properties(Web::PageId page_id, u64 request_id, u64 object_id, WebView::DebuggerObjectScope scope) =|
+    get_debugger_source_positions(Web::PageId page_id, u64 request_id, Web::HTML::ScriptRegistryIdentifier source_id) =|
+    resolve_dom_node_url(Web::PageId page_id, u64 request_id, Optional<Web::UniqueNodeID> node_id, String url) =|
 
-    take_document_screenshot(u64 page_id) =|
-    take_dom_node_screenshot(u64 page_id, Web::UniqueNodeID node_id) =|
+    set_listen_for_dom_mutations(Web::PageId page_id, bool listen_for_dom_mutations) =|
+    set_has_devtools_client(Web::PageId page_id, bool has_devtools_client) =|
+    save_session_history_entry_states(Web::PageId page_id) =|
+    start_sending_console_output(Web::PageId page_id, bool messages, bool errors) =|
+    get_dom_node_inner_html(Web::PageId page_id, Web::UniqueNodeID node_id) =|
+    get_dom_node_outer_html(Web::PageId page_id, Web::UniqueNodeID node_id) =|
+    set_dom_node_outer_html(Web::PageId page_id, Web::UniqueNodeID node_id, String html) =|
+    set_dom_node_text(Web::PageId page_id, Web::UniqueNodeID node_id, String text) =|
+    set_dom_node_tag(Web::PageId page_id, Web::UniqueNodeID node_id, Utf16FlyString name) =|
+    add_dom_node_attributes(Web::PageId page_id, Web::UniqueNodeID node_id, Vector<WebView::Attribute> attributes) =|
+    replace_dom_node_attribute(Web::PageId page_id, Web::UniqueNodeID node_id, Utf16FlyString name, Vector<WebView::Attribute> replacement_attributes) =|
+    create_child_element(Web::PageId page_id, Web::UniqueNodeID node_id) =|
+    insert_dom_node_before(Web::PageId page_id, Web::UniqueNodeID node_id, Web::UniqueNodeID parent_node_id, Optional<Web::UniqueNodeID> sibling_node_id) =|
+    clone_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id) =|
+    remove_dom_node(Web::PageId page_id, Web::UniqueNodeID node_id) =|
 
-    request_internal_page_info(u64 page_id, WebView::PageInfoType type) =|
+    take_document_screenshot(Web::PageId page_id, bool from_the_viewport) =|
+    take_dom_node_screenshot(Web::PageId page_id, Web::UniqueNodeID node_id) =|
 
-    get_selected_text(u64 page_id) => (ByteString selection)
-    get_selected_text_for_lookup(u64 page_id) => (Optional<WebView::DictionaryLookup> lookup)
-    select_word_for_dictionary_lookup(u64 page_id, Web::DevicePixelPoint position) => (bool selected)
-    cut_selected_text(u64 page_id) => (ByteString selection)
-    select_all(u64 page_id) =|
-    undo(u64 page_id) =|
-    redo(u64 page_id) =|
-    paste(u64 page_id, Utf16String text) =|
-    set_marked_text_from_input_method(u64 page_id, Utf16String text) =|
-    commit_text_from_input_method(u64 page_id, Utf16String text, i32 replacement_start, i32 replacement_length) =|
-    unmark_text_from_input_method(u64 page_id) =|
+    request_internal_page_info(Web::PageId page_id, WebView::PageInfoType type) =|
+    describe_owners_of_visual_context_nodes(Web::PageId page_id, Vector<u32> spatial_node_indices, Vector<u32> effect_node_indices) =|
 
-    find_in_page(u64 page_id, Utf16String query, AK::CaseSensitivity case_sensitivity) =|
-    find_in_page_next_match(u64 page_id) =|
-    find_in_page_previous_match(u64 page_id) =|
+    get_selected_text(Web::PageId page_id, u64 request_id) =|
+    generate_text_fragment_url(Web::PageId page_id, u64 request_id, u64 generation_id) =|
+    get_selected_text_for_lookup(Web::PageId page_id, u64 request_id) =|
+    select_word_for_dictionary_lookup(Web::PageId page_id, u64 request_id, Web::DevicePixelPoint position) =|
+    cut_selected_text(Web::PageId page_id, u64 request_id) =|
+    select_all(Web::PageId page_id) =|
+    undo(Web::PageId page_id) =|
+    redo(Web::PageId page_id) =|
+    paste(Web::PageId page_id, Utf16String text) =|
+    paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data) =|
+    set_marked_text_from_input_method(Web::PageId page_id, Utf16String text) =|
+    commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length) =|
+    unmark_text_from_input_method(Web::PageId page_id) =|
 
-    set_content_blockers(u64 page_id, Core::AnonymousBuffer patterns) =|
-    set_autoplay_settings(u64 page_id, Web::HTML::AutoplayPolicy policy, Vector<Utf16String> allowlist) =|
-    set_proxy_mappings(u64 page_id, Vector<ByteString> proxies, HashMap<ByteString, size_t> mappings) =|
-    set_preferred_color_scheme(u64 page_id, Web::CSS::PreferredColorScheme color_scheme) =|
-    set_preferred_contrast(u64 page_id, Web::CSS::PreferredContrast contrast) =|
-    set_preferred_motion(u64 page_id, Web::CSS::PreferredMotion motion) =|
-    set_preferred_languages(u64 page_id, Vector<String> preferred_languages) =|
-    set_browsing_behavior(u64 page_id, WebView::BrowsingBehavior browsing_behavior) =|
-    set_enable_global_privacy_control(u64 page_id, bool enable) =|
-    set_geolocation_emulated_position(u64 page_id, WebView::GeolocationPositionData position, Optional<u16> error_code) =|
-    geolocation_position_response(u64 page_id, u64 request_id, WebView::GeolocationPositionData position, Optional<u16> error_code) =|
-    set_has_focus(u64 page_id, bool has_focus) =|
-    set_is_scripting_enabled(u64 page_id, bool is_scripting_enabled) =|
-    set_zoom_level(u64 page_id, double zoom_level) =|
-    set_maximum_frames_per_second(u64 page_id, double maximum_frames_per_second) =|
+    find_in_page(Web::PageId page_id, Utf16String query, AK::CaseSensitivity case_sensitivity) =|
+    find_in_page_next_match(Web::PageId page_id) =|
+    find_in_page_previous_match(Web::PageId page_id) =|
+    find_in_page_end(Web::PageId page_id) =|
 
-    set_window_position(u64 page_id, Web::DevicePixelPoint position) =|
-    set_window_size(u64 page_id, Web::DevicePixelSize size) =|
-    did_update_window_rect(u64 page_id) =|
-    reset_zoom(u64 page_id) =|
+    set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites) =|
+    set_content_blockers(Core::AnonymousBuffer patterns) =|
 
-    handle_file_return(u64 page_id, i32 error, Optional<IPC::File> file, i32 request_id) =|
-    did_delete_all_cookies(u64 page_id, u64 request_id) =|
+    set_force_dark_settings(Web::PageId page_id, bool enabled, HashMap<String, bool> per_host) =|
+    set_force_dark_for_local_roots(Web::PageId page_id, bool enabled) =|
+    set_autoplay_settings(Web::PageId page_id, Web::HTML::AutoplayPolicy policy, OrderedHashMap<String, Web::HTML::AutoplayPolicy> site_policies) =|
+    set_preferred_color_scheme(Web::PageId page_id, Web::CSS::PreferredColorScheme color_scheme) =|
+    set_preferred_contrast(Web::PageId page_id, Web::CSS::PreferredContrast contrast) =|
+    set_preferred_motion(Web::PageId page_id, Web::CSS::PreferredMotion motion) =|
+    set_preferred_languages(Web::PageId page_id, Vector<String> preferred_languages) =|
+    set_browsing_behavior(Web::PageId page_id, WebView::BrowsingBehavior browsing_behavior) =|
+    set_enable_global_privacy_control(Web::PageId page_id, bool enable) =|
+    set_spell_checking_available(Web::PageId page_id, bool available) =|
+    set_writing_suggestions_available(Web::PageId page_id, bool available) =|
+    set_geolocation_emulated_position(Web::PageId page_id, WebView::GeolocationPositionData position, Optional<u16> error_code) =|
+    geolocation_position_response(Web::PageId page_id, u64 request_id, WebView::GeolocationPositionData position, Optional<u16> error_code) =|
+    permission_request_completed(Web::PageId page_id, u64 request_id, Web::Permissions::EffectiveState state) =|
+    notification_shown(Web::PageId page_id, u64 notification_id) =|
+    notification_show_failed(Web::PageId page_id, u64 notification_id) =|
+    notification_clicked(Web::PageId page_id, u64 notification_id) =|
+    notification_closed(Web::PageId page_id, u64 notification_id, bool by_user) =|
+    make_credential_completed(Web::PageId page_id, u64 request_id, Web::WebAuthentication::MakeCredentialResult result) =|
+    get_assertion_completed(Web::PageId page_id, u64 request_id, Web::WebAuthentication::GetAssertionResult result) =|
+    set_has_focus(Web::PageId page_id, bool has_focus) =|
+    set_focused_navigable(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+    consume_user_activation(Web::PageId page_id, Web::HTML::UserActivationConsumption consumption) =|
+    notify_about_user_activation(Web::PageId page_id, Web::HTML::CrossProcessId document_id) =|
+    set_is_scripting_enabled(Web::PageId page_id, bool is_scripting_enabled) =|
+    set_zoom_level(Web::PageId page_id, double zoom_level) =|
+    set_maximum_frames_per_second(Web::PageId page_id, double maximum_frames_per_second) =|
+    set_screen_shows_high_dynamic_range(Web::PageId page_id, bool screen_shows_high_dynamic_range) =|
+    set_frame_rate_capped(Web::PageId page_id, bool capped) =|
 
-    set_system_visibility_state(u64 page_id, Web::HTML::VisibilityState visibility_state) =|
+    set_window_position(Web::PageId page_id, Web::DevicePixelPoint position) =|
+    set_window_size(Web::PageId page_id, Web::DevicePixelSize size) =|
+    did_complete_window_rect_request(Web::PageId page_id, u64 completion_id) =|
+    reset_zoom(Web::PageId page_id) =|
 
-    alert_closed(u64 page_id) =|
-    confirm_closed(u64 page_id, bool accepted) =|
-    prompt_closed(u64 page_id, Optional<Utf16String> response) =|
-    color_picker_update(u64 page_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) =|
-    file_picker_closed(u64 page_id, Vector<Web::HTML::SelectedFile> selected_files) =|
-    select_dropdown_closed(u64 page_id, Optional<u32> selected_item_id) =|
+    handle_file_return(Web::PageId page_id, i32 error, Optional<IPC::File> file, i32 request_id) =|
+    blob_url_entry_removed(Utf16String url) =|
+    did_delete_all_cookies(Web::PageId page_id, u64 request_id) =|
 
-    retrieved_clipboard_entries(u64 page_id, u64 request_id, Vector<Web::Clipboard::SystemClipboardItem> items) =|
+    set_system_visibility_state(Web::PageId page_id, Web::HTML::VisibilityState system_visibility_state) =|
+    update_visibility_state(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::VisibilityState visibility_state) =|
 
-    toggle_media_play_state(u64 page_id) =|
-    toggle_media_mute_state(u64 page_id) =|
-    toggle_media_loop_state(u64 page_id) =|
-    toggle_media_fullscreen_state(u64 page_id) =|
-    toggle_media_controls_state(u64 page_id) =|
+    did_open_dialog_in_another_process(Web::PageId page_id, Web::PendingDialog dialog, Utf16String message) =|
+    alert_closed(Web::PageId page_id) =|
+    before_unload_closed(Web::PageId page_id, bool accepted) =|
+    confirm_closed(Web::PageId page_id, bool accepted) =|
+    prompt_closed(Web::PageId page_id, Optional<Utf16String> response) =|
+    color_picker_update(Web::PageId page_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) =|
+    date_picker_closed(Web::PageId page_id, Optional<Utf16String> picked_value) =|
+    file_picker_closed(Web::PageId page_id, Vector<Web::HTML::SelectedFile> selected_files) =|
+    select_dropdown_closed(Web::PageId page_id, Optional<u32> selected_item_id) =|
 
-    set_page_mute_state(u64 page_id, Web::HTML::MuteState mute_state) =|
+    retrieved_clipboard_entries(Web::PageId page_id, u64 request_id, Vector<Web::Clipboard::SystemClipboardItem> items) =|
+    did_check_spelling(Web::PageId page_id, u64 request_id, Vector<Web::SpellingError> errors) =|
+    did_get_writing_suggestion(Web::PageId page_id, u64 request_id, Optional<Web::WritingSuggestion> suggestion) =|
+    did_find_text_replacement(Web::PageId page_id, u64 request_id, Optional<Web::TextReplacement> replacement) =|
+    request_translation_language_sample(Web::PageId page_id, u64 request_id) =|
+    start_translation(Web::PageId page_id, String source_language, String target_language) =|
+    stop_translation(Web::PageId page_id) =|
+    did_translate(Web::PageId page_id, Web::TranslatedUnit unit) =|
+    replace_context_menu_misspelling(Web::PageId page_id, Utf16String replacement) =|
+    accept_spelling_word(Web::PageId page_id, Utf16String word) =|
+    forget_accepted_spelling_words(Web::PageId page_id) =|
+    did_complete_spelling_menu_action_for_testing(Web::PageId page_id, String menu) =|
 
-    set_user_style(u64 page_id, String source) =|
+    copy_context_menu_image(Web::PageId page_id) =|
+
+    toggle_media_play_state(Web::PageId page_id) =|
+    toggle_media_mute_state(Web::PageId page_id) =|
+    toggle_media_loop_state(Web::PageId page_id) =|
+    toggle_media_statistics_state(Web::PageId page_id) =|
+    set_media_playback_rate(Web::PageId page_id, double playback_rate) =|
+    toggle_media_fullscreen_state(Web::PageId page_id) =|
+    toggle_media_picture_in_picture_state(Web::PageId page_id) =|
+    toggle_media_controls_state(Web::PageId page_id) =|
 
     system_time_zone_changed() =|
     set_system_font_family(String family) =|
 
-    set_document_cookie_version_buffer(u64 page_id, Core::AnonymousBuffer document_cookie_version_buffer) =|
-    set_document_cookie_version_index(u64 page_id, i64 document_id, Core::SharedVersionIndex document_index) =|
-    cookies_changed(u64 page_id, Vector<HTTP::Cookie::Cookie> cookies) =|
+    set_document_cookie_version_buffer(Web::PageId page_id, Core::AnonymousBuffer document_cookie_version_buffer) =|
+    set_document_cookie_version_index(Web::PageId page_id, i64 document_id, Core::SharedVersionIndex document_index) =|
+    cookies_changed(Web::PageId page_id, Vector<HTTP::Cookie::Cookie> cookies) =|
     broadcast_channel_message(Web::HTML::BroadcastChannelMessage message) =|
 
-    did_worker_agent_finish_loading_script(Web::HTML::WorkerAgentOwnerToken owner_token) =|
     did_worker_agent_fail_loading_script(Web::HTML::WorkerAgentOwnerToken owner_token) =|
-    did_worker_agent_report_exception(Web::HTML::WorkerAgentOwnerToken owner_token, Utf16String message, Utf16String filename, u32 lineno, u32 colno) =|
+    did_worker_agent_report_content_security_policy_violation(Web::HTML::WorkerAgentOwnerToken owner_token, u64 policy_index, String effective_directive, URL::URL resource) =|
     did_worker_agent_close(Web::HTML::WorkerAgentOwnerToken owner_token) =|
+    did_worker_agent_die(Web::HTML::WorkerAgentOwnerToken owner_token) =|
 
-    request_close(u64 page_id) =|
+    request_close(Web::PageId page_id) =|
+    request_close_preflight(Web::PageId page_id, u64 request_id) =|
+    request_close_without_prompting(Web::PageId page_id) =|
+    unload_check_result(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Web::HTML::CheckIfUnloadingIsCanceledResult result) =|
+    force_close(Web::PageId page_id) =|
 
-    exit_fullscreen(u64 page_id) =|
+    exit_fullscreen(Web::PageId page_id) =|
+
+    set_has_picture_in_picture_support(Web::PageId page_id, bool has_support) =|
+    set_offers_to_trust_certificates(Web::PageId page_id, bool self_signed, bool invalid) =|
+    did_open_picture_in_picture_window(Web::PageId page_id, Gfx::IntSize window_size) =|
+    picture_in_picture_window_did_resize(Web::PageId page_id, Gfx::IntSize window_size) =|
+    picture_in_picture_window_did_close(Web::PageId page_id, bool pause_video) =|
+    set_picture_in_picture_window_controls_in_use(Web::PageId page_id, bool in_use) =|
+
+    media_session_action(Web::PageId page_id, Web::Bindings::MediaSessionAction action, Optional<double> seek_offset, Optional<double> seek_time, Optional<bool> fast_seek) =|
 }

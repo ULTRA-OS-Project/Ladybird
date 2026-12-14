@@ -9,8 +9,8 @@
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/Layout/Box.h>
 #include <LibWeb/Page/ElementResizeAction.h>
+#include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/ChromeMetrics.h>
-#include <LibWeb/Painting/Paintable.h>
 
 // https://drafts.csswg.org/css-ui#resize
 
@@ -21,8 +21,8 @@ static Optional<CSSPixelSize> containing_block_padding_box_size(Layout::Node con
     auto parent_box = layout_node.containing_block();
     if (!parent_box)
         return {};
-    if (auto paintable = parent_box->paintable(); auto const* paintable_box = paintable.ptr())
-        return paintable_box->absolute_padding_box_rect().size();
+    if (Painting::has_committed_box(*parent_box))
+        return Painting::absolute_padding_box_rect(*parent_box).size();
     return {};
 }
 
@@ -30,9 +30,10 @@ ElementResizeAction::ElementResizeAction(GC::Ref<DOM::Element> element, CSSPixel
     : m_element(element)
     , m_pointer_down_origin(pointer_down_origin)
 {
-    auto paintable_box = element->paintable_box();
-    if (paintable_box)
-        m_initial_border_box_size = paintable_box->absolute_border_box_rect().size();
+    Layout::ForcedReadScope read { element->document() };
+    auto const* layout_node = element->layout_node(read);
+    if (layout_node && Painting::has_committed_box(*layout_node))
+        m_initial_border_box_size = Painting::absolute_border_box_rect(*layout_node).size();
 }
 
 void ElementResizeAction::handle_pointer_move(CSSPixelPoint pointer_position)
@@ -40,31 +41,31 @@ void ElementResizeAction::handle_pointer_move(CSSPixelPoint pointer_position)
     auto element = m_element.ptr();
     if (!element || !element->is_connected())
         return;
+    Layout::ForcedReadScope read { element->document() };
 
-    auto paintable_box = element->paintable_box();
-    if (!paintable_box)
+    auto const* layout_node_pointer = element->layout_node(read);
+    if (!layout_node_pointer || !Painting::has_committed_box(*layout_node_pointer))
         return;
-    auto const& layout_node = paintable_box->layout_node();
-    auto const& computed = layout_node.computed_values();
-    auto resize = computed.resize();
+    auto const& layout_node = *layout_node_pointer;
+    auto resize = layout_node.resize();
     if (resize == CSS::Resize::None)
         return;
 
-    bool horizontal_writing_mode = computed.writing_mode() == CSS::WritingMode::HorizontalTb;
-    bool resize_x = computed.resize() == CSS::Resize::Both
-        || computed.resize() == CSS::Resize::Horizontal
-        || (computed.resize() == CSS::Resize::Inline && horizontal_writing_mode)
-        || (computed.resize() == CSS::Resize::Block && !horizontal_writing_mode);
+    bool horizontal_writing_mode = layout_node.writing_mode() == CSS::WritingMode::HorizontalTb;
+    bool resize_x = resize == CSS::Resize::Both
+        || resize == CSS::Resize::Horizontal
+        || (resize == CSS::Resize::Inline && horizontal_writing_mode)
+        || (resize == CSS::Resize::Block && !horizontal_writing_mode);
 
-    bool resize_y = computed.resize() == CSS::Resize::Both
-        || computed.resize() == CSS::Resize::Vertical
-        || (computed.resize() == CSS::Resize::Inline && !horizontal_writing_mode)
-        || (computed.resize() == CSS::Resize::Block && horizontal_writing_mode);
+    bool resize_y = resize == CSS::Resize::Both
+        || resize == CSS::Resize::Vertical
+        || (resize == CSS::Resize::Inline && !horizontal_writing_mode)
+        || (resize == CSS::Resize::Block && horizontal_writing_mode);
 
     CSSPixels dx = resize_x ? pointer_position.x() - m_pointer_down_origin.x() : 0;
     CSSPixels dy = resize_y ? pointer_position.y() - m_pointer_down_origin.y() : 0;
-    auto writing_mode = computed.writing_mode();
-    if ((writing_mode == CSS::WritingMode::HorizontalTb && computed.direction() == CSS::Direction::Rtl)
+    auto writing_mode = layout_node.writing_mode();
+    if ((writing_mode == CSS::WritingMode::HorizontalTb && layout_node.direction() == CSS::Direction::Rtl)
         || writing_mode == CSS::WritingMode::VerticalRl
         || writing_mode == CSS::WritingMode::SidewaysRl) {
         dx = -dx;
@@ -75,23 +76,21 @@ void ElementResizeAction::handle_pointer_move(CSSPixelPoint pointer_position)
     auto reference_basis = containing_block_padding_box_size(layout_node);
 
     if (reference_basis.has_value()) {
-        if (auto const& min_width = computed.min_width(); !min_width.is_auto()) {
-            css_width = max(css_width, min_width.to_px(reference_basis->width()));
-        }
-        if (auto const& max_width = computed.max_width(); !max_width.is_none()) {
-            css_width = min(css_width, max_width.to_px(reference_basis->width()));
-        }
-        if (auto const& min_height = computed.min_height(); !min_height.is_auto()) {
-            css_height = max(css_height, min_height.to_px(reference_basis->height()));
-        }
-        if (auto const& max_height = computed.max_height(); !max_height.is_none()) {
-            css_height = min(css_height, max_height.to_px(reference_basis->height()));
-        }
+        double width = css_width.to_double();
+        double height = css_height.to_double();
+        CSS::ComputedValuesFFI::rust_sizing_values_clamp_size(
+            &layout_node.style_group<CSS::ComputedValues::SizingValues>(),
+            reference_basis->width().to_double(),
+            reference_basis->height().to_double(),
+            &width,
+            &height);
+        css_width = CSSPixels::nearest_value_for(width);
+        css_height = CSSPixels::nearest_value_for(height);
     }
-    if (computed.box_sizing() == CSS::BoxSizing::ContentBox) {
-        auto const& metrics = paintable_box->box_model();
-        css_width -= metrics.padding.left + metrics.padding.right + computed.border_left().width + computed.border_right().width;
-        css_height -= metrics.padding.top + metrics.padding.bottom + computed.border_top().width + computed.border_bottom().width;
+    if (layout_node.box_sizing() == CSS::BoxSizing::ContentBox) {
+        auto const metrics = Painting::box_model(layout_node);
+        css_width -= metrics.padding.left + metrics.padding.right + layout_node.border_left().width + layout_node.border_right().width;
+        css_height -= metrics.padding.top + metrics.padding.bottom + layout_node.border_top().width + layout_node.border_bottom().width;
     }
 
     auto style = element->style();

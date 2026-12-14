@@ -6,92 +6,98 @@
 
 #pragma once
 
-#include <AK/Array.h>
-#include <AK/HashMap.h>
-#include <LibWeb/CSS/Selector.h>
+#include <LibWeb/CSS/PseudoClassBitmap.h>
 #include <LibWeb/DOM/Element.h>
 
 namespace Web::SelectorMatching {
 
-enum class HasMatchResult : u8 {
-    Matched,
-    NotMatched,
+// Whether an element satisfies its constraints, for `:valid`/`:invalid` and their user-interacted
+// counterparts. Shared so that invalidation publishes the same truth matching will read.
+enum class ValidityState : u8 {
+    NotApplicable,
+    Valid,
+    Invalid,
 };
 
-struct HasResultCacheKey {
-    u64 selector_id;
-    GC::Ptr<DOM::Element const> element;
+WEB_API ValidityState element_validity_state(DOM::Element const&);
 
-    void visit_edges(GC::Cell::Visitor& visitor)
-    {
-        visitor.visit(element);
-    }
-
-    bool operator==(HasResultCacheKey const&) const = default;
+enum class RangeState : u8 {
+    NotApplicable,
+    InRange,
+    OutOfRange,
 };
 
-struct HasResultCacheKeyTraits : Traits<HasResultCacheKey> {
-    static unsigned hash(HasResultCacheKey const& key)
-    {
-        return pair_int_hash(u64_hash(key.selector_id), ptr_hash(key.element.ptr()));
-    }
+WEB_API RangeState element_range_state(DOM::Element const&);
+WEB_API ValidityState element_user_validity_state(DOM::Element const&);
+
+// Whether `:required` or `:optional` applies to an element, or neither.
+enum class RequiredState : u8 {
+    NotApplicable,
+    Required,
+    Optional,
 };
 
-using HasResultCache = HashMap<HasResultCacheKey, HasMatchResult, HasResultCacheKeyTraits>;
+WEB_API RequiredState element_required_state(DOM::Element const&);
 
-enum class HasFastRejectFilterTraversalType : u8 {
-    Children,
-    Descendants,
+// Whether one boolean pseudo-class holds on an element right now.
+//
+// The switch behind this is exhaustive over PseudoClass, so a pseudo-class cannot be added without
+// deciding whether it is a fact an element carries. That matters because StyleEngine publishes these
+// as facts when an element connects: a state nothing answers for is a state no selector resting on
+// it can ever match, which is silent rather than loud.
+WEB_API bool element_matches_state(DOM::Element const&, CSS::PseudoClass);
+
+// The elements that have the focus, as :focus matches them, while focused_area is the focused area of their document:
+// the focused area itself, and the shadow hosts whose shadow trees contain it.
+WEB_API GC::RootVector<GC::Ref<DOM::Element>> elements_that_have_the_focus(GC::Ptr<DOM::Node> focused_area);
+
+// Which groups of states an element's kind can be in, past those any element can. Elements of one name are of one kind,
+// so this is the same answer for all of them, and asking the kinds they aren't of is what an element is spared.
+enum class ElementStateQuestions : u8 {
+    None = 0,
+    Control = 1 << 0,
+    Link = 1 << 1,
+    Media = 1 << 2,
+    Meter = 1 << 3,
+};
+AK_ENUM_BITWISE_OPERATORS(ElementStateQuestions);
+WEB_API ElementStateQuestions element_state_questions(DOM::Element const&);
+
+// The elements `:focus-within` holds on while this lives, as marks one walk up from the focused area leaves on them.
+// Nothing may move focus or the flat tree meanwhile. An element then asks a mark rather than walking the chain.
+class WEB_API FocusWithinChain {
+    AK_MAKE_NONCOPYABLE(FocusWithinChain);
+    AK_MAKE_NONMOVABLE(FocusWithinChain);
+
+public:
+    explicit FocusWithinChain(DOM::Document const&);
+    ~FocusWithinChain();
+
+    bool contains(DOM::Element const& element) const { return element.is_marked_on_focus_within_chain(); }
+
+private:
+    GC::Ref<DOM::Document const> m_document;
 };
 
-struct HasFastRejectFilterKey {
-    GC::Ptr<DOM::Element const> element;
-    HasFastRejectFilterTraversalType traversal_type;
-
-    void visit_edges(GC::Cell::Visitor& visitor)
-    {
-        visitor.visit(element);
-    }
-
-    bool operator==(HasFastRejectFilterKey const&) const = default;
+// Which of the boolean pseudo-classes an element is in right now, as a set.
+//
+// Asking `element_matches_state` once per pseudo-class recomputes what several of them share - an
+// element's validity is the answer to four of them, its required state to two - and does it for
+// every element that connects. This asks each shared question once and is the same answers.
+//
+// `:hover` is left out, as the engine's hover chain holds it.
+//
+// Whether a link is a local link is answered by parsing its URL, which is asked only where something reads it.
+enum class AskLocalLink : u8 {
+    No,
+    Yes,
 };
-
-struct HasFastRejectFilterKeyTraits : Traits<HasFastRejectFilterKey> {
-    static unsigned hash(HasFastRejectFilterKey const& key)
-    {
-        return pair_int_hash(ptr_hash(key.element.ptr()), to_underlying(key.traversal_type));
-    }
+enum class AskValidity : u8 {
+    No,
+    Yes,
 };
-
-struct HasFastRejectFilter {
-    static constexpr size_t bucket_count = 64;
-
-    bool seen_once { false };
-    bool populated { false };
-    Array<u64, bucket_count> buckets {};
-
-    void add(u32 hash);
-    [[nodiscard]] bool may_contain(u32 hash) const;
-};
-
-using HasFastRejectFilterCache = HashMap<HasFastRejectFilterKey, HasFastRejectFilter, HasFastRejectFilterKeyTraits>;
-
-struct MatchContext {
-    GC::Ptr<CSS::CSSStyleSheet const> style_sheet_for_rule {};
-    GC::Ptr<DOM::Element const> subject {};
-    GC::Ptr<DOM::ShadowRoot const> rule_shadow_root {}; // Shadow root the matched rule belongs to
-    bool collect_per_element_selector_involvement_metadata { false };
-    // True while we are evaluating the argument of a :has() pseudo-class.
-    // Elements visited by selector walks (descendants, siblings, etc.) while
-    // this is set get marked as in_has_scope so the invalidation walker can
-    // later terminate once it leaves the scope. Transparent to callers;
-    // toggled from the Rust engine via selector_ffi_set_inside_has_argument.
-    bool inside_has_argument_match { false };
-    HasResultCache* has_result_cache { nullptr };
-    HasFastRejectFilterCache* has_fast_reject_filter_cache { nullptr };
-};
-
-bool matches(CSS::Selector const&, DOM::AbstractElement const&, GC::Ptr<DOM::Element const> shadow_host, MatchContext& context, GC::Ptr<DOM::ParentNode const> scope = {});
-bool matches_originating_element_for_pseudo_element(CSS::Selector const&, CSS::PseudoElement, DOM::AbstractElement const&, GC::Ptr<DOM::Element const> shadow_host, MatchContext&, GC::Ptr<DOM::ParentNode const> scope = {});
+WEB_API CSS::PseudoClassBitmap element_states(DOM::Element const&, ElementStateQuestions, FocusWithinChain const&, AskLocalLink, AskValidity);
+// Whether `:valid`, `:invalid`, `:user-valid` or `:user-invalid` can hold of the element.
+WEB_API bool element_can_have_validity(DOM::Element const&);
 
 }

@@ -23,8 +23,9 @@ use super::ir::{
     MachineOperand as Operand, MachineProgram as Program, RuntimeConstants,
 };
 use super::machine_verify::{define_machine_opcodes, operands_match};
-use super::registers::x86_64 as registers;
 use crate::frontend::layout::KnownLayoutConstant;
+use crate::intrinsic::{AtomicOperation, VectorOperation};
+use crate::runtime_interface::{BREAKPOINT_CHECK, FALLBACK_HANDLER};
 use crate::{Architecture, CompileOptions, ObjectFormat};
 use std::fmt::Write;
 
@@ -81,6 +82,19 @@ pub(crate) enum FloatConversion {
     DoubleToSigned64Truncate,
 }
 
+fn atomic_size_prefix(width: IntegerWidth) -> &'static str {
+    match width {
+        IntegerWidth::U8 => "BYTE PTR ",
+        IntegerWidth::U16 => "WORD PTR ",
+        IntegerWidth::U32 => "DWORD PTR ",
+        IntegerWidth::U64 => "QWORD PTR ",
+    }
+}
+
+fn is_vector_register(operand: &super::ir::Operand) -> bool {
+    matches!(operand, super::ir::Operand::VirtualRegister(register) if register.class() == crate::types::RegisterClass::Vector)
+}
+
 fn load_instruction(width: MemoryWidth, signed: bool) -> SimpleInstruction {
     match (width, signed) {
         (MemoryWidth::DoubleWord, false) => {
@@ -88,6 +102,12 @@ fn load_instruction(width: MemoryWidth, signed: bool) -> SimpleInstruction {
         }
         (MemoryWidth::Float, false) => {
             simple!("movss"; native(0), SimpleOperand::Resolved(1, "DWORD PTR "))
+        }
+        (MemoryWidth::Double, false) => {
+            simple!("movsd"; native(0), SimpleOperand::Resolved(1, "QWORD PTR "))
+        }
+        (MemoryWidth::Vector, false) => {
+            simple!("movdqu"; native(0), SimpleOperand::Resolved(1, "XMMWORD PTR "))
         }
         (MemoryWidth::Word, false) => {
             simple!("mov"; word(0), SimpleOperand::Resolved(1, "DWORD PTR "))
@@ -104,7 +124,14 @@ fn load_instruction(width: MemoryWidth, signed: bool) -> SimpleInstruction {
         (MemoryWidth::Byte, true) => {
             simple!("movsx"; word(0), SimpleOperand::Resolved(1, "BYTE PTR "))
         }
-        (MemoryWidth::Word | MemoryWidth::DoubleWord | MemoryWidth::Float, true) => {
+        (
+            MemoryWidth::Word
+            | MemoryWidth::DoubleWord
+            | MemoryWidth::Float
+            | MemoryWidth::Double
+            | MemoryWidth::Vector,
+            true,
+        ) => {
             unreachable!("unsupported finalized x86-64 signed load")
         }
     }
@@ -135,6 +162,12 @@ fn store_instruction(width: MemoryWidth) -> SimpleInstruction {
         MemoryWidth::Float => {
             simple!("movss"; SimpleOperand::Resolved(0, "DWORD PTR "), native(1))
         }
+        MemoryWidth::Double => {
+            simple!("movsd"; SimpleOperand::Resolved(0, "QWORD PTR "), native(1))
+        }
+        MemoryWidth::Vector => {
+            simple!("movdqu"; SimpleOperand::Resolved(0, "XMMWORD PTR "), native(1))
+        }
     }
 }
 
@@ -156,12 +189,13 @@ define_machine_opcodes! {
     } printing simple!("call"; SimpleOperand::Relocation(0));
     [CallRegister] => Self::CallRegister => [[R]] printing simple!("call"; native(0));
     [TestRegister(IntegerWidth)] => Self::TestRegister(width) => [[R]] printing simple!("test"; integer(0, width), integer(0, width));
+    [ConditionalMoveNonZero64] => Self::ConditionalMoveNonZero64 => [[R, R]] printing simple!("cmovnz"; native(0), native(1));
     [JumpNegativeToExit] => Self::JumpNegativeToExit => [[]] printing simple!("js"; SimpleOperand::Literal(".Lexit"));
     [LoadEffectiveAddress] => Self::LoadEffectiveAddress => [[R, A]] printing simple!("lea"; native(0), SimpleOperand::Resolved(1, ""));
     [LoadValuesAddress] => Self::LoadValuesAddress => [[R, A]];
     [Load { width: MemoryWidth, signed: bool }] => opcode @ Self::Load { width, signed } => {
         match opcode {
-            Self::Load { width: MemoryWidth::Float, .. } => operands_match(operands, &[FR, A]),
+            Self::Load { width: MemoryWidth::Float | MemoryWidth::Double | MemoryWidth::Vector, .. } => operands_match(operands, &[FR, A]),
             _ => operands_match(operands, &[R, A]),
         }
     } encoding {
@@ -170,13 +204,13 @@ define_machine_opcodes! {
     } printing load_instruction(width, signed);
     [LoadExecutionContext { width: MemoryWidth, signed: bool }] => opcode @ Self::LoadExecutionContext { .. } => {
         match opcode {
-            Self::LoadExecutionContext { width: MemoryWidth::Float, .. } => operands_match(operands, &[FR, A]),
+            Self::LoadExecutionContext { width: MemoryWidth::Float | MemoryWidth::Double | MemoryWidth::Vector, .. } => operands_match(operands, &[FR, A]),
             _ => operands_match(operands, &[R, A]),
         }
     };
     [LoadAdditiveDisplacement { width: MemoryWidth, signed: bool }] => opcode @ Self::LoadAdditiveDisplacement { width, signed } => {
         match opcode {
-            Self::LoadAdditiveDisplacement { width: MemoryWidth::Float, .. } => operands_match(operands, &[FR, A]),
+            Self::LoadAdditiveDisplacement { width: MemoryWidth::Float | MemoryWidth::Double | MemoryWidth::Vector, .. } => operands_match(operands, &[FR, A]),
             _ => operands_match(operands, &[R, A]),
         }
     } encoding {
@@ -186,17 +220,29 @@ define_machine_opcodes! {
     [StoreLargeImmediate(MemoryWidth)] => Self::StoreLargeImmediate(_) => any;
     [Store(MemoryWidth)] => opcode @ Self::Store(width) => {
         match opcode {
-            Self::Store(MemoryWidth::Float) => operands_match(operands, &[A, FR]),
+            Self::Store(MemoryWidth::Float | MemoryWidth::Double | MemoryWidth::Vector) => operands_match(operands, &[A, FR]),
             _ => operands_match(operands, &[A, RI]),
         }
     } printing store_instruction(width);
     [StoreAdditiveDisplacement(MemoryWidth)] => opcode @ Self::StoreAdditiveDisplacement(width) => {
         match opcode {
-            Self::StoreAdditiveDisplacement(MemoryWidth::Float) => operands_match(operands, &[A, FR]),
+            Self::StoreAdditiveDisplacement(MemoryWidth::Float | MemoryWidth::Double | MemoryWidth::Vector) => operands_match(operands, &[A, FR]),
             _ => operands_match(operands, &[A, RI]),
         }
     } printing store_instruction(width);
     [Increment32Memory] => Self::Increment32Memory => [[A]] printing simple!("inc"; SimpleOperand::Resolved(0, "DWORD PTR "));
+    [MemoryUpdate { operation: AluOperation, width: MemoryWidth }] => opcode @ Self::MemoryUpdate { operation, width } => [[A, RI]] encoding {
+        let Self::MemoryUpdate { width, .. } = opcode else { unreachable!() };
+        matches!(width, MemoryWidth::Byte | MemoryWidth::Word)
+            && immediate(1).is_none_or(|value| match width {
+                MemoryWidth::Byte => (i8::MIN as i64..=u8::MAX as i64).contains(&value),
+                _ => (i32::MIN as i64..=u32::MAX as i64).contains(&value),
+            })
+    } printing match width {
+        MemoryWidth::Byte => simple!(operation.mnemonic(); SimpleOperand::Resolved(0, "BYTE PTR "), SimpleOperand::ResolvedInteger(1, IntegerWidth::U8)),
+        MemoryWidth::Word => simple!(operation.mnemonic(); SimpleOperand::Resolved(0, "DWORD PTR "), SimpleOperand::ResolvedInteger(1, IntegerWidth::U32)),
+        MemoryWidth::HalfWord | MemoryWidth::DoubleWord | MemoryWidth::Float | MemoryWidth::Double | MemoryWidth::Vector => unreachable!("unsupported x86-64 memory update width"),
+    };
     [SignExtend32To64] => Self::SignExtend32To64 => [[R, R]] printing simple!("movsxd"; native(0), integer(1, IntegerWidth::U32));
     [Move64Register] => Self::Move64Register => [[R, R]] printing simple!("mov"; native(0), native(1));
     [MoveExecutionContext] => Self::MoveExecutionContext => [[R, R]];
@@ -222,6 +268,9 @@ define_machine_opcodes! {
     [Multiply64Register] => Self::Multiply64Register => [[R, R]] printing simple!("imul"; native(0), native(1));
     [Multiply64Immediate] => Self::Multiply64Immediate => [[R, R, RI]] printing simple!("imul"; native(0), native(1), SimpleOperand::Resolved(2, ""));
     [Multiply32] => Self::Multiply32 => [[R, R]] printing simple!("imul"; integer(0, IntegerWidth::U32), integer(1, IntegerWidth::U32));
+    [Multiply32Immediate] => Self::Multiply32Immediate => [[R, R, I]] encoding {
+        immediate(2).is_some_and(|value| i32::try_from(value).is_ok())
+    } printing simple!("imul"; integer(0, IntegerWidth::U32), integer(1, IntegerWidth::U32), SimpleOperand::Immediate(2));
     [Increment32Register] => Self::Increment32Register => [[R]] printing simple!("inc"; integer(0, IntegerWidth::U32));
     [Decrement32Register] => Self::Decrement32Register => [[R]] printing simple!("dec"; integer(0, IntegerWidth::U32));
     [Negate32Register] => Self::Negate32Register => [[R]] printing simple!("neg"; integer(0, IntegerWidth::U32));
@@ -259,7 +308,7 @@ define_machine_opcodes! {
             })
     } printing match width {
         MemoryWidth::Byte => simple!("test"; SimpleOperand::Resolved(0, "BYTE PTR "), SimpleOperand::Immediate(1)),
-        MemoryWidth::HalfWord | MemoryWidth::Word | MemoryWidth::DoubleWord | MemoryWidth::Float => unreachable!("unsupported finalized x86-64 immediate memory test width"),
+        MemoryWidth::HalfWord | MemoryWidth::Word | MemoryWidth::DoubleWord | MemoryWidth::Float | MemoryWidth::Double | MemoryWidth::Vector => unreachable!("unsupported finalized x86-64 immediate memory test width"),
     };
     [BitTest64Immediate] => Self::BitTest64Immediate => [[R, I]] encoding {
         immediate(1).is_some_and(|value| (0..64).contains(&value))
@@ -267,6 +316,25 @@ define_machine_opcodes! {
     [JumpCondition(Condition)] => Self::JumpCondition(condition) => [[L]] printing simple!(condition.x86_64_mnemonic(); SimpleOperand::Label(0));
     [UndefinedInstruction] => Self::UndefinedInstruction => [[]] printing simple!("ud2");
     [MoveFloatBits64] => Self::MoveFloatBits64 => [[AR, AR]] printing simple!("movq"; native(0), native(1));
+    [MoveVector] => Self::MoveVector => [[FR, FR]] printing simple!("movaps"; native(0), native(1));
+    [VectorBinary(VectorOperation)] => Self::VectorBinary(operation) => [[FR, FR]] printing simple!(operation.x86_64_mnemonic(); native(0), native(1));
+    [VectorUnary(VectorOperation)] => Self::VectorUnary(operation) => [[FR, FR]] printing match operation.x86_64_immediate() {
+        Some(immediate) => simple!(operation.x86_64_mnemonic(); native(0), native(1), SimpleOperand::Value(immediate)),
+        None => simple!(operation.x86_64_mnemonic(); native(0), native(1)),
+    };
+    [VectorToGeneralPurpose(VectorOperation)] => Self::VectorToGeneralPurpose(operation) => [[R, FR]] printing match (operation.kind(), operation.x86_64_immediate()) {
+        (crate::intrinsic::VectorOperationKind::ToGeneralPurpose32, _) => simple!(operation.x86_64_mnemonic(); word(0), native(1)),
+        (_, Some(immediate)) => simple!(operation.x86_64_mnemonic(); native(0), native(1), SimpleOperand::Value(immediate)),
+        (_, None) => simple!(operation.x86_64_mnemonic(); native(0), native(1)),
+    };
+    [AtomicUpdate(AtomicOperation)] => Self::AtomicUpdate(operation) => [[R, A]] printing match operation.kind() {
+        crate::intrinsic::AtomicOperationKind::Exchange => simple!("xchg"; SimpleOperand::Resolved(1, atomic_size_prefix(operation.width())), integer(0, operation.width())),
+        _ => simple!("lock xadd"; SimpleOperand::Resolved(1, atomic_size_prefix(operation.width())), integer(0, operation.width())),
+    };
+    [MemoryFence] => Self::MemoryFence => [[]] printing simple!("mfence");
+    [AtomicCompareExchange(AtomicOperation)] => Self::AtomicCompareExchange(operation) => [[R, A, R]] printing simple!("lock cmpxchg"; SimpleOperand::Resolved(1, atomic_size_prefix(operation.width())), integer(2, operation.width()));
+    [ZeroExtend(IntegerWidth)] => Self::ZeroExtend(width) => [[R]] printing simple!("movzx"; word(0), integer(0, width));
+    [InsertHigh64] => Self::InsertHigh64 => [[FR, R]] printing simple!("pinsrq"; native(0), native(1), SimpleOperand::Value(1));
     [CompareDouble] => Self::CompareDouble => [[FR, FR]] printing simple!("ucomisd"; native(0), native(1));
     [JumpParity] => Self::JumpParity => [[L]] printing simple!("jp"; SimpleOperand::Label(0));
     [FloatArithmetic(FloatBinaryOperation)] => Self::FloatArithmetic(operation) => [[FR, FR]] printing simple!(float_arithmetic_mnemonic(operation); native(0), native(1));
@@ -306,7 +374,43 @@ define_machine_opcodes! {
         immediate(1).is_some_and(|value| (0..64).contains(&value))
     } printing simple!("btr"; native(0), SimpleOperand::Immediate(1));
     [SignExtendEaxToEdx] => Self::SignExtendEaxToEdx => [[]] printing simple!("cdq");
+    [SignExtendRaxToRdx] => Self::SignExtendRaxToRdx => [[]] printing simple!("cqo");
+    [SignedDivide64Register] => Self::SignedDivide64Register => [[R]] printing simple!("idiv"; native(0));
     [SignedDivide32Register] => Self::SignedDivide32Register => [[R]] printing simple!("idiv"; integer(0, IntegerWidth::U32));
+    [LoadSecondaryDispatchTable(u8)] => Self::LoadSecondaryDispatchTable(prefix) => [[R]] printing simple!("lea"; native(0), SimpleOperand::Literal(match prefix {
+        0xfb => "[rip + asm_dispatch_table_fb]",
+        0xfc => "[rip + asm_dispatch_table_fc]",
+        0xfd => "[rip + asm_dispatch_table_fd]",
+        0xfe => "[rip + asm_dispatch_table_fe]",
+        0xff => "[rip + asm_dispatch_table_ff]",
+        _ => unreachable!("secondary dispatch tables only exist for the 0xfb to 0xff prefixes"),
+    }));
+    [UnsignedDivide(IntegerWidth)] => Self::UnsignedDivide(width) => [[R]] printing simple!("div"; integer(0, width));
+    [CountLeadingZeros(IntegerWidth)] => Self::CountLeadingZeros(width) => [[R, R]] printing simple!("lzcnt"; integer(0, width), integer(1, width));
+    [CountTrailingZeros(IntegerWidth)] => Self::CountTrailingZeros(width) => [[R, R]] printing simple!("tzcnt"; integer(0, width), integer(1, width));
+    [BitScanReverse(IntegerWidth)] => Self::BitScanReverse(width) => [[R, R]] printing simple!("bsr"; integer(0, width), integer(1, width));
+    [BitScanForward(IntegerWidth)] => Self::BitScanForward(width) => [[R, R]] printing simple!("bsf"; integer(0, width), integer(1, width));
+    [PopulationCount(IntegerWidth)] => Self::PopulationCount(width) => [[R, R]] printing simple!("popcnt"; integer(0, width), integer(1, width));
+    [RotateLeft(IntegerWidth)] => Self::RotateLeft(width) => [[R]] printing simple!("rol"; integer(0, width), SimpleOperand::Literal("cl"));
+    [RotateRight(IntegerWidth)] => Self::RotateRight(width) => [[R]] printing simple!("ror"; integer(0, width), SimpleOperand::Literal("cl"));
+    [MoveGprToFpr64] => Self::MoveGprToFpr64 => [[FR, R]] printing simple!("movq"; native(0), native(1));
+    [MoveFprToGpr64] => Self::MoveFprToGpr64 => [[R, FR]] printing simple!("movq"; native(0), native(1));
+    [MoveGprToFpr32] => Self::MoveGprToFpr32 => [[FR, R]] printing simple!("movd"; native(0), word(1));
+    [MoveFprToGpr32] => Self::MoveFprToGpr32 => [[R, FR]] printing simple!("movd"; word(0), native(1));
+    [TruncateDoubleToSigned64] => Self::TruncateDoubleToSigned64 => [[R, FR]] printing simple!("cvttsd2si"; native(0), native(1));
+    [ConvertSigned64ToSingle] => Self::ConvertSigned64ToSingle => [[FR, R]] printing simple!("cvtsi2ss"; native(0), native(1));
+    [ConvertSigned64ToDouble] => Self::ConvertSigned64ToDouble => [[FR, R]] printing simple!("cvtsi2sd"; native(0), native(1));
+    [RoundDouble(i64)] => Self::RoundDouble(mode) => [[FR, FR]] printing simple!("roundsd"; native(0), native(1), SimpleOperand::Value(mode));
+    [SquareRootDouble] => Self::SquareRootDouble => [[FR, FR]] printing simple!("sqrtsd"; native(0), native(1));
+    [SquareRootSingle] => Self::SquareRootSingle => [[FR, FR]] printing simple!("sqrtss"; native(0), native(1));
+    [SingleToDouble] => Self::SingleToDouble => [[FR, FR]] printing simple!("cvtss2sd"; native(0), native(1));
+    [DoubleToSingle] => Self::DoubleToSingle => [[FR, FR]] printing simple!("cvtsd2ss"; native(0), native(1));
+    [SingleArithmetic(FloatBinaryOperation)] => Self::SingleArithmetic(operation) => [[FR, FR]] printing simple!(match operation {
+        FloatBinaryOperation::Add => "addss",
+        FloatBinaryOperation::Subtract => "subss",
+        FloatBinaryOperation::Multiply => "mulss",
+        FloatBinaryOperation::Divide => "divss",
+    }; native(0), native(1));
 }
 
 impl Opcode {
@@ -393,6 +497,7 @@ impl Opcode {
                     Self::Move32Register
                 }
             }
+            Operation::FloatMove if operands.iter().any(is_vector_register) => Self::MoveVector,
             Operation::FloatMove => Self::MoveFloatBits64,
             Operation::Float(operation) => match operation {
                 FloatingPointOperation::Binary(operation) => Self::FloatArithmetic(operation),
@@ -400,9 +505,9 @@ impl Opcode {
                 FloatingPointOperation::Convert(IntrinsicFloatConversion::Int32ToFloat64) => {
                     Self::FloatConversion(FloatConversion::Signed32ToDouble)
                 }
-                FloatingPointOperation::Convert(IntrinsicFloatConversion::Uint32ToFloat64) => {
-                    Self::FloatConversion(FloatConversion::Signed64ToDouble)
-                }
+                FloatingPointOperation::Convert(
+                    IntrinsicFloatConversion::Uint32ToFloat64 | IntrinsicFloatConversion::Int64ToFloat64,
+                ) => Self::FloatConversion(FloatConversion::Signed64ToDouble),
                 FloatingPointOperation::Convert(IntrinsicFloatConversion::Float32ToFloat64) => {
                     Self::FloatConversion(FloatConversion::FloatToDouble)
                 }
@@ -410,7 +515,9 @@ impl Opcode {
                     Self::FloatConversion(FloatConversion::DoubleToFloat)
                 }
                 FloatingPointOperation::Convert(
-                    IntrinsicFloatConversion::Float64ToInt32 | IntrinsicFloatConversion::JavaScriptToInt32,
+                    IntrinsicFloatConversion::Float64ToInt32
+                    | IntrinsicFloatConversion::Float64ToInt64
+                    | IntrinsicFloatConversion::JavaScriptToInt32,
                 )
                 | FloatingPointOperation::CanonicalizeNan => Self::Pseudo,
             },
@@ -420,6 +527,8 @@ impl Opcode {
 
     pub(crate) fn select(operation: super::description::Operation) -> Self {
         match operation {
+            Operation::AssertBranch(branch) => Self::select(Operation::Branch(branch)),
+            Operation::AssertFailure => Self::select(Operation::Control(crate::intrinsic::ControlOperation::JumpLabel)),
             Operation::Label => Self::Label,
             Operation::Control(crate::intrinsic::ControlOperation::JumpLabel) => Self::Jump,
             Operation::Control(crate::intrinsic::ControlOperation::Exit) => Self::JumpToExit,
@@ -428,6 +537,10 @@ impl Opcode {
             Operation::Negate => Self::Negate64,
             Operation::Not(width) => Self::BitwiseNot(width),
             Operation::Increment32Memory => Self::Increment32Memory,
+            Operation::MemoryUpdate { operation, width } => Self::MemoryUpdate {
+                operation: AluOperation::from_binary(operation).expect("memory updates use ALU operations"),
+                width,
+            },
             Operation::Memory(MemoryOperation::Load { .. } | MemoryOperation::Store(_))
             | Operation::Move(_)
             | Operation::IntegerBinary { .. } => {
@@ -475,6 +588,19 @@ impl X86_64Abi {
 const SYSV_SAVED_REGISTERS: [(&str, i32); 5] = [("rbx", -24), ("r12", -32), ("r13", -40), ("r14", -48), ("r15", -56)];
 const WIN64_SAVED_REGISTERS: [&str; 7] = ["rbx", "rsi", "rdi", "r12", "r13", "r14", "r15"];
 
+/// What the Win64 prologue allocates below the saved registers: the interpreter's slots and the shadow space of its
+/// calls.
+const WIN64_STACK_ALLOCATION: usize = 56;
+
+/// How far below rbp the stack pointer ends up after the Win64 prologue. Handlers move the stack pointer around calls,
+/// but rbp stays, so the unwind info describes the frame by rbp. Otherwise a stack walk from any call that has a moved
+/// stack pointer below it would read the saved registers and the return address from the wrong place.
+const WIN64_FRAME_REGISTER_OFFSET: usize = 8 * WIN64_SAVED_REGISTERS.len() + WIN64_STACK_ALLOCATION;
+const _: () = assert!(
+    WIN64_FRAME_REGISTER_OFFSET.is_multiple_of(16) && WIN64_FRAME_REGISTER_OFFSET <= 240,
+    "UWOP_SET_FPREG encodes the offset in units of 16 bytes, up to 240"
+);
+
 fn emit_saved_registers(out: &mut String, abi: X86_64Abi) {
     if abi.is_win64() {
         for register in WIN64_SAVED_REGISTERS {
@@ -507,8 +633,8 @@ fn emit_restored_registers(out: &mut String, fmt: ObjectFormat, abi: X86_64Abi) 
     }
 }
 
-const SYSV_VM_SLOT: &str = "[rbp - 48]";
-const WIN64_VM_SLOT: &str = "[rbp - 64]";
+pub(crate) const SYSV_VM_SLOT_OFFSET: i32 = -48;
+pub(crate) const WIN64_VM_SLOT_OFFSET: i32 = -64;
 pub(crate) const WIN64_RAW_NATIVE_RETURN_SLOT: i64 = -80;
 pub(crate) const WIN64_RAW_NATIVE_VARIANT_SLOT: i64 = -72;
 
@@ -520,6 +646,27 @@ pub(crate) fn generate(program: &Program, options: &CompileOptions) -> String {
     let abi = X86_64Abi::for_object_format(object_format);
 
     emit_file_header(&mut out, "#", true);
+
+    if program.profile == crate::Profile::WebAssembly {
+        return emit_program(
+            out,
+            program,
+            "",
+            |out| generate_wasm_entry_point(out, program, object_format),
+            |_| {},
+            |out| {
+                emit_handlers(
+                    out,
+                    program,
+                    "#",
+                    |out, cold| w!(out, "{}", if cold { ".p2align 4" } else { ".p2align 6" }),
+                    |out, instruction, handler| emit_instruction(out, instruction, handler, program),
+                    |_| {},
+                )
+            },
+            |out| generate_wasm_exit_point(out, object_format),
+        );
+    }
 
     emit_program(
         out,
@@ -549,11 +696,77 @@ fn generate_exit_point(out: &mut String, fmt: ObjectFormat, abi: X86_64Abi) {
     // so only emit explicit epilogue annotations for ELF.
     w!(out, ".Lexit:");
     if abi.is_win64() {
-        w!(out, "    add rsp, 56");
+        w!(out, "    add rsp, {WIN64_STACK_ALLOCATION}");
     } else {
         w!(out, "    add rsp, 8");
     }
     emit_restored_registers(out, fmt, abi);
+    w!(out, "    pop rbp");
+    if matches!(fmt, ObjectFormat::Elf) {
+        w!(out, "    .cfi_restore rbp");
+        w!(out, "    .cfi_def_cfa rsp, 8");
+    }
+    w!(out, "    ret");
+    w!(out);
+}
+
+/// The entry point of the WebAssembly interpreter:
+/// `void wasm_interpreter(u8 const* ip, u64 argument)`.
+///
+/// It saves the callee-saved registers in a frame whose base becomes `fp`,
+/// loads `ip` and the dispatch table, hands `argument` to the first handler in
+/// `vsp`, and dispatches. Handlers build the frames of WebAssembly functions
+/// below it and must restore `fp` to this frame before they `exit`. If the
+/// runtime has a spill area, the frame keeps it free above the stack pointer,
+/// for the first handler to spill to before it moves the stack pointer.
+///
+/// The interpreter and the runtime functions its handlers call use the System V
+/// calling convention on Windows too, so that calls need no shadow space below
+/// the spill area.
+fn generate_wasm_entry_point(out: &mut String, program: &Program, object_format: ObjectFormat) {
+    let coff = object_format == ObjectFormat::Coff;
+    w!(out, "    push rbp");
+    if coff {
+        w!(out, "    .seh_pushreg rbp");
+    } else {
+        w!(out, "    .cfi_def_cfa_offset 16");
+        w!(out, "    .cfi_offset rbp, -16");
+    }
+    w!(out, "    mov rbp, rsp");
+    if coff {
+        w!(out, "    .seh_setframe rbp, 0");
+        for (register, _) in SYSV_SAVED_REGISTERS {
+            w!(out, "    push {register}");
+            w!(out, "    .seh_pushreg {register}");
+        }
+    } else {
+        w!(out, "    .cfi_def_cfa_register rbp");
+        emit_saved_registers(out, X86_64Abi::SysV);
+    }
+    let spill_area = match (
+        runtime(program).get(KnownLayoutConstant::SpillAreaOffset),
+        runtime(program).get(KnownLayoutConstant::SpillAreaSlots),
+    ) {
+        (Some(offset), Some(slots)) => (offset + slots * 8 + 15) & !15,
+        _ => 0,
+    };
+    w!(out, "    sub rsp, {}", 8 + spill_area);
+    if coff {
+        w!(out, "    .seh_stackalloc {}", 8 + spill_area);
+        w!(out, "    .seh_endprologue");
+    }
+    w!(out, "    mov r13, rdi                  # ip");
+    w!(out, "    mov rbx, rsi                  # vsp = argument");
+    w!(out, "    lea r12, [rip + asm_dispatch_table]");
+    w!(out, "    movzx eax, BYTE PTR [r13]");
+    w!(out, "    jmp [r12 + rax * 8]");
+    w!(out);
+}
+
+fn generate_wasm_exit_point(out: &mut String, fmt: ObjectFormat) {
+    w!(out, ".Lexit:");
+    w!(out, "    lea rsp, [rbp - 40]");
+    emit_restored_registers(out, fmt, X86_64Abi::SysV);
     w!(out, "    pop rbp");
     if matches!(fmt, ObjectFormat::Elf) {
         w!(out, "    .cfi_restore rbp");
@@ -574,8 +787,9 @@ fn generate_entry_point(out: &mut String, program: &Program, abi: X86_64Abi) {
     w!(out, "    mov rbp, rsp");
     if abi.is_win64() {
         emit_saved_registers(out, abi);
-        w!(out, "    sub rsp, 56");
-        w!(out, "    .seh_stackalloc 56");
+        w!(out, "    sub rsp, {WIN64_STACK_ALLOCATION}");
+        w!(out, "    .seh_stackalloc {WIN64_STACK_ALLOCATION}");
+        w!(out, "    .seh_setframe rbp, {WIN64_FRAME_REGISTER_OFFSET}");
         w!(out, "    .seh_endprologue");
     } else {
         w!(out, "    .cfi_def_cfa_register rbp");
@@ -592,19 +806,26 @@ fn generate_entry_point(out: &mut String, program: &Program, abi: X86_64Abi) {
     w!(out, "    mov r13d, {entry_point}         # pc = entry_point");
     let values_padding = if abi.is_win64() { "           " } else { "          " };
     w!(out, "    mov rbx, {values}{values_padding}# values");
-    let int32_tag_shifted = runtime(program)[KnownLayoutConstant::Int32TagShifted];
-    let int32_tag_shifted_register = int32_tag_shifted_register();
+    let heap_region_base = runtime(program)[KnownLayoutConstant::VmHeapRegionBase];
     w!(
         out,
-        "    movabs {int32_tag_shifted_register}, {int32_tag_shifted}  # INT32_TAG_SHIFTED"
+        "    mov r15, QWORD PTR [{vm} + {heap_region_base}]  # heap region base"
     );
     w!(out, "    mov QWORD PTR {}, {vm}  # save VM*", vm_slot(abi));
-    let vm_breakpoint_controller = runtime(program)[KnownLayoutConstant::VmBreakpointController];
-    w!(out, "    cmp QWORD PTR [{vm} + {vm_breakpoint_controller}], 0");
-    w!(out, "    lea r12, [rip + asm_dispatch_table]");
-    w!(out, "    je .Ldispatch_table_ready");
-    w!(out, "    lea r12, [rip + asm_debug_dispatch_table]");
-    w!(out, ".Ldispatch_table_ready:");
+    // Every executable names the VM's dispatch table its frames run with, so
+    // the handlers reload it whenever they switch to another frame.
+    let exec_executable = runtime(program)[KnownLayoutConstant::ExecutionContextExecutable];
+    let dispatch_table_index = runtime(program)[KnownLayoutConstant::ExecutableDispatchTableIndex];
+    let vm_dispatch_tables = runtime(program)[KnownLayoutConstant::VmDispatchTables];
+    let dispatch_table_index_mask = runtime(program)[KnownLayoutConstant::DispatchTableIndexMask];
+    w!(
+        out,
+        "    mov rax, QWORD PTR [rbx + {}]",
+        exec_executable - values_offset(program)
+    );
+    w!(out, "    movzx eax, BYTE PTR [rax + {dispatch_table_index}]");
+    w!(out, "    and eax, {dispatch_table_index_mask}");
+    w!(out, "    mov r12, QWORD PTR [{vm} + {vm_dispatch_tables} + rax * 8]");
     w!(out, "    # r12 = dispatch table");
     emit_dispatch(out);
     w!(out);
@@ -615,7 +836,7 @@ fn generate_fallback_handler(out: &mut String, program: &Program, abi: X86_64Abi
     w!(out, "asm_debugger_trampoline:");
     emit_sync_pc_to_execution_context(out, program);
     emit_vm_pc_args(out, abi);
-    w!(out, "    call CSYM(asm_debugger_check_breakpoint)");
+    w!(out, "    call CSYM({BREAKPOINT_CHECK})");
     emit_state_reload(out, program, abi);
     // The reload may have picked up a different execution context, so reload its program counter
     // instead of dispatching from the value that r13 held across the C++ call.
@@ -637,7 +858,7 @@ fn generate_fallback_handler(out: &mut String, program: &Program, abi: X86_64Abi
     w!(out, "asm_handler_fallback:");
     emit_sync_pc_to_execution_context(out, program);
     emit_vm_pc_instruction_args(out, abi);
-    w!(out, "    call CSYM(asm_fallback_handler)");
+    w!(out, "    call CSYM({FALLBACK_HANDLER})");
     // Check for exit (return < 0)
     w!(out, "    test rax, rax");
     w!(out, "    js .Lexit");
@@ -674,8 +895,13 @@ fn emit_state_reload(out: &mut String, program: &Program, abi: X86_64Abi) {
     w!(out, "    mov r14, QWORD PTR [rcx + {exec_bytecode}]");
 }
 
-fn vm_slot(abi: X86_64Abi) -> &'static str {
-    if abi.is_win64() { WIN64_VM_SLOT } else { SYSV_VM_SLOT }
+fn vm_slot(abi: X86_64Abi) -> String {
+    let offset = if abi.is_win64() {
+        WIN64_VM_SLOT_OFFSET
+    } else {
+        SYSV_VM_SLOT_OFFSET
+    };
+    format!("[rbp - {}]", -offset)
 }
 
 fn emit_load_vm(out: &mut String, dst: &str, abi: X86_64Abi) {
@@ -731,10 +957,6 @@ fn resolve_op(op: &Operand, _handler: &Handler, _program: &Program) -> String {
 
 fn values_offset(program: &Program) -> i64 {
     runtime(program)[KnownLayoutConstant::SizeOfExecutionContext]
-}
-
-fn int32_tag_shifted_register() -> &'static str {
-    registers::R15.as_str()
 }
 
 fn format_x86_address(terms: &str, offset: i64) -> String {
@@ -819,15 +1041,18 @@ mod tests {
     fn test_program() -> Program {
         Program {
             runtime: RuntimeConstants::from_values([
-                (KnownLayoutConstant::Int32TagShifted, 0x7ffa_0000_0000_0000u64 as i64),
+                (KnownLayoutConstant::VmHeapRegionBase, 16664),
                 (KnownLayoutConstant::SizeOfExecutionContext, 120),
             ]),
             dispatch_handlers: Vec::new(),
+            dispatch: Default::default(),
             target: crate::Target {
                 architecture: Architecture::X86_64,
                 object_format: ObjectFormat::MachO,
             },
             functions: Vec::new(),
+            profile: crate::Profile::JavaScript,
+            profiling: false,
         }
     }
 
@@ -838,6 +1063,7 @@ mod tests {
             is_cold: false,
             hot_instructions: Vec::new(),
             cold_instructions: Vec::new(),
+            assertion_traps: Vec::new(),
         }
     }
 
@@ -915,7 +1141,7 @@ mod tests {
     }
 
     #[test]
-    fn boxes_clean_int32_values_with_the_pinned_tag() {
+    fn formats_or_with_a_physical_register() {
         let output = emit([instruction(
             Opcode::Or64Register,
             vec![

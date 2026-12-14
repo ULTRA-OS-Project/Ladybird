@@ -1,0 +1,20 @@
+row 100px middle-fieldset: legend 0, block 24
+row 100px bottom-fieldset: legend 0, block 24
+row 100px baseline-fieldset: legend 0, block 24
+row 100px middle-markup: block 40, float 50, inline-block 56, table 70, block 70
+row 100px bottom-markup: block 80, float 90, inline-block 96, table 110, block 110
+row 140px middle-fieldset: legend 0, block 24
+row 140px bottom-fieldset: legend 0, block 24
+row 140px baseline-fieldset: legend 0, block 24
+row 140px middle-markup: block 50, float 60, inline-block 66, table 80, block 80
+row 140px bottom-markup: block 100, float 110, inline-block 116, table 130, block 130
+row 60px middle-fieldset: legend 0, block 24
+row 60px bottom-fieldset: legend 0, block 24
+row 60px baseline-fieldset: legend 0, block 24
+row 60px middle-markup: block 40, float 50, inline-block 56, table 70, block 70
+row 60px bottom-markup: block 80, float 90, inline-block 96, table 110, block 110
+row 100px middle-fieldset: legend 0, block 24
+row 100px bottom-fieldset: legend 0, block 24
+row 100px baseline-fieldset: legend 0, block 24
+row 100px middle-markup: block 40, float 50, inline-block 56, table 70, block 70
+row 100px bottom-markup: block 80, float 90, inline-block 96, table 110, block 110

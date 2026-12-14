@@ -1,9 +1,8 @@
 Harness status: OK
 
-Found 309 tests
+Found 356 tests
 
-305 Pass
-4 Fail
+356 Pass
 Pass	accent-color
 Pass	border-collapse
 Pass	border-spacing
@@ -26,8 +25,14 @@ Pass	font-feature-settings
 Pass	font-kerning
 Pass	font-language-override
 Pass	font-optical-sizing
+Pass	font-palette
 Pass	font-size
+Pass	font-size-adjust
 Pass	font-style
+Pass	font-synthesis-position
+Pass	font-synthesis-small-caps
+Pass	font-synthesis-style
+Pass	font-synthesis-weight
 Pass	font-variant-alternates
 Pass	font-variant-caps
 Pass	font-variant-east-asian
@@ -38,9 +43,14 @@ Pass	font-variant-position
 Pass	font-variation-settings
 Pass	font-weight
 Pass	font-width
+Pass	forced-color-adjust
+Pass	hyphenate-character
+Pass	hyphens
 Pass	image-rendering
 Pass	letter-spacing
+Pass	line-break
 Pass	line-height
+Pass	list-style-image
 Pass	list-style-position
 Pass	list-style-type
 Pass	math-depth
@@ -63,11 +73,13 @@ Pass	stroke-opacity
 Pass	stroke-width
 Pass	tab-size
 Pass	text-align
+Pass	text-align-last
 Pass	text-anchor
-Pass	text-decoration-line
 Pass	text-decoration-skip-ink
+Pass	text-emphasis-position
 Pass	text-indent
 Pass	text-justify
+Pass	text-orientation
 Pass	text-rendering
 Pass	text-shadow
 Pass	text-transform
@@ -81,8 +93,10 @@ Pass	widows
 Pass	word-break
 Pass	word-spacing
 Pass	writing-mode
+Pass	align-content
 Pass	align-items
 Pass	align-self
+Pass	alignment-baseline
 Pass	animation-composition
 Pass	animation-delay
 Pass	animation-direction
@@ -91,6 +105,8 @@ Pass	animation-fill-mode
 Pass	animation-iteration-count
 Pass	animation-name
 Pass	animation-play-state
+Pass	animation-range-end
+Pass	animation-range-start
 Pass	animation-timeline
 Pass	animation-timing-function
 Pass	appearance
@@ -101,12 +117,15 @@ Pass	background-attachment
 Pass	background-blend-mode
 Pass	background-clip
 Pass	background-color
+Pass	background-image
 Pass	background-origin
 Pass	background-position-x
 Pass	background-position-y
 Pass	background-repeat
 Pass	background-size
-Fail	block-size
+Pass	baseline-shift
+Pass	baseline-source
+Pass	block-size
 Pass	border-block-end-color
 Pass	border-block-end-style
 Pass	border-block-end-width
@@ -123,6 +142,7 @@ Pass	border-end-start-radius
 Pass	border-image-outset
 Pass	border-image-repeat
 Pass	border-image-slice
+Pass	border-image-source
 Pass	border-image-width
 Pass	border-inline-end-color
 Pass	border-inline-end-style
@@ -144,16 +164,28 @@ Pass	border-top-right-radius
 Pass	border-top-style
 Pass	border-top-width
 Pass	bottom
+Pass	box-decoration-break
 Pass	box-shadow
 Pass	box-sizing
+Pass	break-after
+Pass	break-before
+Pass	break-inside
 Pass	clear
 Pass	clip
 Pass	clip-path
 Pass	column-count
+Pass	column-fill
 Pass	column-gap
+Pass	column-rule-color
+Pass	column-rule-style
+Pass	column-rule-width
 Pass	column-span
 Pass	column-width
 Pass	contain
+Pass	contain-intrinsic-block-size
+Pass	contain-intrinsic-height
+Pass	contain-intrinsic-inline-size
+Pass	contain-intrinsic-width
 Pass	container-name
 Pass	container-type
 Pass	content
@@ -184,8 +216,8 @@ Pass	grid-row-start
 Pass	grid-template-areas
 Pass	grid-template-columns
 Pass	grid-template-rows
-Fail	height
-Fail	inline-size
+Pass	height
+Pass	inline-size
 Pass	inset-block-end
 Pass	inset-block-start
 Pass	inset-inline-end
@@ -222,6 +254,11 @@ Pass	min-width
 Pass	mix-blend-mode
 Pass	object-fit
 Pass	object-position
+Pass	offset-anchor
+Pass	offset-distance
+Pass	offset-path
+Pass	offset-position
+Pass	offset-rotate
 Pass	opacity
 Pass	order
 Pass	outline-color
@@ -236,6 +273,10 @@ Pass	overflow-clip-margin-top
 Pass	overflow-inline
 Pass	overflow-x
 Pass	overflow-y
+Pass	overscroll-behavior-block
+Pass	overscroll-behavior-inline
+Pass	overscroll-behavior-x
+Pass	overscroll-behavior-y
 Pass	padding-block-end
 Pass	padding-block-start
 Pass	padding-bottom
@@ -272,6 +313,9 @@ Pass	scroll-padding-inline-start
 Pass	scroll-padding-left
 Pass	scroll-padding-right
 Pass	scroll-padding-top
+Pass	scroll-snap-align
+Pass	scroll-snap-stop
+Pass	scroll-snap-type
 Pass	scroll-timeline-axis
 Pass	scroll-timeline-name
 Pass	scrollbar-gutter
@@ -283,6 +327,7 @@ Pass	stop-color
 Pass	stop-opacity
 Pass	table-layout
 Pass	text-decoration-color
+Pass	text-decoration-line
 Pass	text-decoration-style
 Pass	text-decoration-thickness
 Pass	text-overflow
@@ -308,8 +353,9 @@ Pass	view-timeline-inset
 Pass	view-timeline-name
 Pass	view-transition-name
 Pass	white-space-trim
-Fail	width
+Pass	width
 Pass	will-change
 Pass	x
 Pass	y
 Pass	z-index
+Pass	zoom

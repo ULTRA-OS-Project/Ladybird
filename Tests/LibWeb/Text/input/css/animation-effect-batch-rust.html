@@ -19,7 +19,7 @@
                 ],
                 100
             ),
-            target.animate({ width: ["10px", "30px"] }, 100),
+            target.animate({ width: ["10px", "30px"] }, { duration: 100, composite: "add" }),
             target.animate({ color: ["black", "white"] }, 100),
         ];
         for (const animation of animations) {
@@ -27,14 +27,26 @@
             animation.currentTime = 50;
         }
 
-        internals.resetStyleFfiCounters();
         internals.updateStyle();
-        const counters = internals.styleFfiCounters();
         const style = getComputedStyle(target);
         println(`opacity: ${style.opacity}`);
         println(`width: ${style.width}`);
         println(`color: ${style.color}`);
 
-        println(`animation evaluations: ${counters.animationEvaluationEntries}`);
+        for (const animation of animations)
+            animation.currentTime = 75;
+
+        internals.updateStyle();
+        println(`resampled opacity: ${style.opacity}`);
+        println(`resampled width: ${style.width}`);
+        println(`resampled color: ${style.color}`);
+
+        target.style.width = "100px";
+        internals.updateStyle();
+        println(`base-mutated width: ${style.width}`);
+
+        animations[2].effect.setKeyframes({ width: ["20px", "40px"] });
+        internals.updateStyle();
+        println(`mutated width: ${style.width}`);
     });
 </script>

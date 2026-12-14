@@ -1,5 +1,5 @@
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-navigationcurrententrychangeevent-interface
-[Exposed=Window]
+[Exposed=Window, ImplementedIn=Rust]
 interface NavigationCurrentEntryChangeEvent : Event {
     constructor(DOMString type, NavigationCurrentEntryChangeEventInit eventInitDict);
 

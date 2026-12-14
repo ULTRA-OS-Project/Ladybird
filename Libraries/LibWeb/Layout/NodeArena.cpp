@@ -5,91 +5,68 @@
  */
 
 #include <AK/Assertions.h>
-#include <LibWeb/Layout/Box.h>
-#include <LibWeb/Layout/LayoutRustBridge.h>
+#include <LibWeb/CSS/StyleComputer.h>
+#include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/Node.h>
+#include <LibWeb/HTML/HTMLEmbedElement.h>
+#include <LibWeb/Layout/Node.h>
 #include <LibWeb/Layout/NodeArena.h>
-#include <LibWeb/Layout/TextNode.h>
+#include <LibWeb/Painting/BoxViews.h>
+#include <LibWeb/Painting/PaintingRustBridge.h>
 
 namespace Web::Layout {
 
-NodeArena::NodeArena()
-    : m_handle(RustFFI::layout_arena_create())
+NodeArena::NodeArena(RenderDocument& render_document)
+    : m_render_document(render_document)
 {
-    VERIFY(m_handle);
+    Painting::register_geometry_host(*this);
 }
 
-NodeArena::~NodeArena()
+NodeArena::~NodeArena() = default;
+
+void NodeArena::free_subtree(Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId root)
 {
-    RustFFI::layout_arena_destroy(m_handle);
+    RustFFI::render_state_drop_subtree(host(), &read, root);
 }
 
-RustFFI::NodeAllocation NodeArena::allocate()
+Node* NodeArena::node_if_live(Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId slot) const
 {
-    auto allocation = RustFFI::layout_arena_allocate(m_handle);
-    VERIFY(allocation.data);
-    return allocation;
+    return static_cast<Node*>(RustFFI::render_state_node_shell_if_live(host(), &read, slot));
 }
 
-void NodeArena::free(RustFFI::NodeSlotId slot, u32 generation)
+void NodeArena::visit_edges(GC::Cell::Visitor& visitor) const
 {
-    RustFFI::layout_arena_free(m_handle, slot, generation);
+    visitor.visit(m_document);
 }
 
-void NodeArena::enroll_text_node_for_content_sync(TextNode const& text_node)
+void NodeArena::start_reporting_box_presence(Badge<DOM::Document>)
 {
-    m_text_nodes_enrolled_for_content_sync.append(text_node.make_weak_ptr<TextNode>());
-}
-
-void NodeArena::sync_enrolled_text_node_content()
-{
-    if (m_text_nodes_enrolled_for_content_sync.is_empty())
-        return;
-    // A node that is alive but detached keeps its enrollment: it cannot
-    // resolve style-dependent text without a parent, and it may be reinserted
-    // by a later tree update without another enrollment trigger.
-    Vector<WeakPtr<TextNode>> still_detached_text_nodes;
-    for (auto& weak_text_node : m_text_nodes_enrolled_for_content_sync) {
-        auto const* text_node = weak_text_node.ptr();
-        if (!text_node)
-            continue;
-        if (!text_node->parent()) {
-            still_detached_text_nodes.append(move(weak_text_node));
-            continue;
+    RustFFI::render_state_set_box_presence_host(host(), this, [](void* context, u32 style_node, u8 bits) {
+        auto& document = *static_cast<NodeArena*>(context)->m_document;
+        // The document has no StyleNodeID; it is named by 0.
+        GC::Ptr<DOM::Node> node = &document;
+        if (style_node != 0)
+            node = document.style_computer().node_for_style_node(CSS::StyleNodeID { style_node });
+        if (node) {
+            bool has_layout_box = bits & RustFFI::BOX_PRESENCE_HAS_LAYOUT_BOX;
+            bool changed = node->has_layout_box() != has_layout_box;
+            node->set_box_presence({}, has_layout_box, bits & RustFFI::BOX_PRESENCE_HAS_COMMITTED_BOX);
+            if (changed && is<HTML::HTMLEmbedElement>(*node))
+                as<HTML::HTMLEmbedElement>(*node).rendering_changed();
         }
-        text_node->sync_text_content_to_arena();
-    }
-    m_text_nodes_enrolled_for_content_sync = move(still_detached_text_nodes);
+    });
 }
 
-void NodeArena::enroll_node_for_replaced_content_facts_sync(Node const& node)
+void NodeArena::stop_reporting_box_presence(Badge<DOM::Document>)
 {
-    m_nodes_enrolled_for_replaced_content_facts_sync.append(node.make_weak_ptr<Node>());
+    RustFFI::render_state_clear_box_presence_host(host());
 }
 
-void NodeArena::sync_enrolled_content_for_layout()
+void NodeArena::commit_box_presence(DOM::Node& node)
 {
-    if (layout_pass_currently_running())
-        return;
-    sync_enrolled_text_node_content();
-    sync_enrolled_replaced_content_facts();
-}
-
-void NodeArena::sync_enrolled_replaced_content_facts()
-{
-    bool any_enrolled_node_died = false;
-    for (auto& weak_node : m_nodes_enrolled_for_replaced_content_facts_sync) {
-        auto const* node = weak_node.ptr();
-        if (!node) {
-            any_enrolled_node_died = true;
-            continue;
-        }
-        RustFFI::FfiReplacedContentFacts facts {};
-        if (auto const* box = as_if<Box>(*node))
-            facts = box->build_replaced_content_facts_for_arena();
-        RustFFI::layout_arena_set_replaced_content_facts(m_handle, Node::slot_id(node), facts);
-    }
-    if (any_enrolled_node_died)
-        m_nodes_enrolled_for_replaced_content_facts_sync.remove_all_matching([](auto& weak_node) { return !weak_node.ptr(); });
+    Layout::ForcedReadScope read { node.document() };
+    auto const* layout_node = node.unsafe_layout_node(read);
+    node.set_box_presence({}, layout_node, layout_node && Painting::has_committed_box(*layout_node));
 }
 
 }

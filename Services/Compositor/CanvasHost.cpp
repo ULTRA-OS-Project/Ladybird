@@ -4,20 +4,41 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <Compositor/BitmapExport.h>
+#include <Compositor/Canvas2DCommandPlayer.h>
 #include <Compositor/CanvasHost.h>
-#include <Compositor/HostWebGLContext.h>
+#include <Compositor/CanvasSurfaceRegistry.h>
+#include <Compositor/OpenGLContext.h>
+#include <Compositor/PaintingSurface.h>
+#include <Compositor/SkiaBackendContext.h>
+#include <Compositor/VideoFrameHolds.h>
+#include <Compositor/VideoFrameSkia.h>
+#include <LibCompositing/CanvasSize.h>
+#include <LibCompositing/DisplayList/RegisteredImageFrames.h>
 #include <LibGfx/Bitmap.h>
-#include <LibGfx/CanvasCommandPlayer.h>
-#include <LibGfx/PaintingSurface.h>
-#include <LibGfx/SkiaBackendContext.h>
-#include <LibWeb/Painting/Canvas2DCommandStream.h>
-#include <LibWeb/Painting/CanvasSurfaceRegistry.h>
+#include <LibGfx/ColorSpace.h>
+#include <LibMediaCodecs/VideoFrame.h>
+#include <core/SkImage.h>
 
 namespace Compositor {
 
-CanvasHost::CanvasHost(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, Web::Painting::CanvasSurfaceRegistry& canvas_surface_registry)
+struct CanvasHost::VideoFrameImage {
+    AK_ALLOC_WITH_KMALLOC;
+
+    u64 generation { 0 };
+    // Kept until replaced, since the GPU samples the image after the commands are played.
+    RefPtr<Media::VideoFrame> frame;
+    sk_sp<SkImage> image_on_gpu;
+    // NB: A canvas that draws in memory does not read back image_on_gpu instead: Skia caches readbacks by image ID,
+    //     and the image of a video surface keeps its ID while the surface shows new frames.
+    sk_sp<SkImage> image_in_memory;
+};
+
+CanvasHost::CanvasHost(RefPtr<Gfx::SkiaBackendContext> skia_backend_context, CanvasSurfaceRegistry& canvas_surface_registry, VideoFrameHolds const& video_frame_holds)
     : m_skia_backend_context(move(skia_backend_context))
     , m_canvas_surface_registry(canvas_surface_registry)
+    , m_canvas_surface_owner_id(canvas_surface_registry.allocate_owner_id())
+    , m_video_frame_holds(video_frame_holds)
 {
 }
 
@@ -27,23 +48,59 @@ CanvasHost::~CanvasHost()
         m_canvas_surface_registry.remove_canvas_surface(canvas_id);
 }
 
-OwnPtr<Gfx::CanvasCommandPlayer> CanvasHost::create_2d_command_player(Gfx::IntSize size, bool alpha)
+OwnPtr<Canvas2DCommandPlayer> CanvasHost::create_2d_command_player(Gfx::IntSize size, bool alpha, bool will_read_frequently, Gfx::ColorSpace const& color_space)
 {
-    if (size.is_empty() || static_cast<i64>(size.width()) * static_cast<i64>(size.height()) > Gfx::max_canvas_area)
+    if (!Compositing::is_valid_canvas_2d_size(size))
         return nullptr;
 
+    // https://html.spec.whatwg.org/multipage/canvas.html#concept-canvas-will-read-frequently
+    // "When a CanvasSettings object's will read frequently is true, the user agent may optimize the canvas for
+    //  readback operations."
+    // NB: The canvas then draws in memory, where a readback copies its pixels instead of waiting for the GPU.
+    auto skia_backend_context_of_canvas = will_read_frequently ? nullptr : m_skia_backend_context;
+
     auto format = alpha ? Gfx::BitmapFormat::BGRA8888 : Gfx::BitmapFormat::BGRx8888;
-    auto player = make<Gfx::CanvasCommandPlayer>(m_skia_backend_context, size, format, Gfx::AlphaType::Premultiplied, [this](u64 canvas_id) -> Gfx::PaintingSurface const* {
+    auto canvas_surface_resolver = [this](u64 canvas_id) -> Gfx::PaintingSurface const* {
         // A 2D source resolves to its live draw surface: the shared command
         // stream replays in recording order, so at this point the surface holds
         // exactly the commands recorded before the referencing DrawCanvas.
-        if (auto* context = this->context(Web::Painting::CanvasId { canvas_id })) {
-            if (auto* canvas_context = context->get_pointer<Canvas2DContext>())
-                return canvas_context->command_player->surface().ptr();
-        }
+        auto* context = this->context(Compositing::CanvasId { canvas_id });
+        if (!context)
+            return nullptr;
+        if (auto* canvas_context = context->get_pointer<Canvas2DContext>())
+            return canvas_context->command_player->surface().ptr();
         // WebGL sources are presented separately and resolve via the registry.
-        return m_canvas_surface_registry.canvas_surface(Web::Painting::CanvasId { canvas_id });
-    });
+        return m_canvas_surface_registry.canvas_surface(m_canvas_surface_owner_id, Compositing::CanvasId { canvas_id });
+    };
+    auto font_resolver = [this](u64 font_id) -> Gfx::Font const* {
+        if (!m_described_canvas_2d_fonts.contains(Compositing::FontResourceId { font_id }))
+            return nullptr;
+        return &m_described_canvas_2d_fonts.font(Compositing::FontResourceId { font_id });
+    };
+    auto image_frame_resolver = [this](u64 frame_id) -> Gfx::DecodedImageFrame const* {
+        if (!m_image_frames_registered_while_painting)
+            return nullptr;
+        auto image_frame = m_image_frames_registered_while_painting->image_frame(Compositing::ImageFrameResourceId { frame_id });
+        if (!image_frame)
+            return nullptr;
+        return &image_frame->frame();
+    };
+    auto video_frame_image_resolver = [this, skia_backend_context_of_canvas](u64 video_sink_handle, u64 generation, Gfx::IntSize& picture_size) {
+        return held_video_frame_image(Media::VideoSinkHandle { video_sink_handle }, generation, skia_backend_context_of_canvas, picture_size);
+    };
+    auto player_or_error = Canvas2DCommandPlayer::create(skia_backend_context_of_canvas, size, format, Gfx::AlphaType::Premultiplied, color_space,
+        Canvas2DCommandPlayer::Resolvers {
+            .canvas_surface = move(canvas_surface_resolver),
+            .font = move(font_resolver),
+            .image_frame = move(image_frame_resolver),
+            .video_frame_image = move(video_frame_image_resolver),
+        });
+    // NB: Memory for a canvas of a size that passed the check above can still run out.
+    if (player_or_error.is_error()) {
+        dbgln("Unable to create a {}x{} 2D canvas context: {}", size.width(), size.height(), player_or_error.error());
+        return nullptr;
+    }
+    auto player = player_or_error.release_value();
 
     // https://html.spec.whatwg.org/multipage/canvas.html#the-canvas-settings:concept-canvas-alpha
     // "Thus, the bitmap of such a context starts off as opaque black instead of transparent black"
@@ -54,69 +111,67 @@ OwnPtr<Gfx::CanvasCommandPlayer> CanvasHost::create_2d_command_player(Gfx::IntSi
     return player;
 }
 
-static void copy_surface_contents(Gfx::PaintingSurface& source, Gfx::PaintingSurface& destination)
+// The pool keeps a surface that the window server shows, or that a frame takes to it, as it is.
+static ErrorOr<NonnullRefPtr<PresentableSurface>> present_into_surface_of_pool(PresentableSurfacePool& pool, Gfx::PaintingSurface& source, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context)
 {
-    destination.copy_from_surface(source);
-}
-
-static NonnullRefPtr<Gfx::PaintingSurface> create_presented_canvas_surface(Gfx::PaintingSurface& source)
-{
-    auto surface = Gfx::PaintingSurface::create_with_size(
-        source.size(),
-        Gfx::BitmapFormat::BGRA8888,
-        Gfx::AlphaType::Premultiplied,
-        source.skia_backend_context());
-    copy_surface_contents(source, *surface);
+    auto surface = TRY(pool.surface_for_next_content(source.size(), skia_backend_context));
+    surface->painting_surface().copy_from_surface(source);
     return surface;
 }
 
-HostWebGLContext& CanvasHost::as_webgl(Context& context)
+bool CanvasHost::create_2d_context(Compositing::CanvasId canvas_id, Gfx::IntSize size, bool alpha, bool will_read_frequently, Gfx::ColorSpace const& color_space)
 {
-    auto* webgl_context = context.get_pointer<WebGLContext>();
-    VERIFY(webgl_context);
-    return **webgl_context;
-}
-
-Optional<Web::Painting::CanvasId> CanvasHost::create_2d_context(Gfx::IntSize size, bool alpha)
-{
-    auto command_player = create_2d_command_player(size, alpha);
+    auto command_player = create_2d_command_player(size, alpha, will_read_frequently, color_space);
     if (!command_player)
-        return {};
+        return false;
 
-    auto presented_surface = create_presented_canvas_surface(command_player->surface());
-    auto canvas_id = m_canvas_surface_registry.create_canvas_surface(presented_surface);
+    // NB: A canvas that draws in memory still presents onto the GPU, if there is one. A present then uploads it once,
+    //     instead of every composited frame uploading a fresh snapshot of it.
+    PresentableSurfacePool presented_surfaces;
+    auto presented_surface_or_error = present_into_surface_of_pool(presented_surfaces, command_player->surface(), m_skia_backend_context);
+    if (presented_surface_or_error.is_error()) {
+        dbgln("Unable to create the presented surface of a {}x{} 2D canvas context: {}", size.width(), size.height(), presented_surface_or_error.error());
+        return false;
+    }
+    auto presented_surface = presented_surface_or_error.release_value();
+    m_canvas_surface_registry.set_canvas_surface(m_canvas_surface_owner_id, canvas_id, *presented_surface);
     Canvas2DContext context {
         .command_player = command_player.release_nonnull(),
-        .presented_surface = move(presented_surface),
+        .presented_surfaces = move(presented_surfaces),
+        .presented_surface = presented_surface->painting_surface(),
     };
     m_contexts.set(canvas_id, move(context));
-    return canvas_id;
+    return true;
 }
 
-CanvasHost::CreateWebGLContextResult CanvasHost::create_webgl_context(Web::WebGL::WebGLVersion version, Gfx::IntSize size, bool depth, bool stencil, bool antialias)
+bool CanvasHost::create_webgl_context(Compositing::CanvasId canvas_id, OpenGLContext::WebGLVersion version, OpenGLContext::DrawingBufferOptions options, Gfx::IntSize size)
 {
-    auto context = HostWebGLContext::create(m_skia_backend_context, version, { .depth = depth, .stencil = stencil, .antialias = antialias }, size);
-    if (!context)
-        return {};
-
-    auto canvas_id = m_canvas_surface_registry.allocate_canvas_id();
-    auto supported_extensions = context->gl_context().get_supported_opengl_extensions();
-    m_contexts.set(canvas_id, context.release_nonnull());
-    return { .success = true, .canvas_id = canvas_id, .supported_extensions = move(supported_extensions) };
+    auto gl_context = OpenGLContext::create(m_skia_backend_context, version, options);
+    if (!gl_context)
+        return false;
+    gl_context->set_size(size);
+    m_contexts.set(canvas_id, gl_context.release_nonnull());
+    return true;
 }
 
-void CanvasHost::destroy_context(Web::Painting::CanvasId canvas_id)
+void CanvasHost::destroy_2d_context(Compositing::CanvasId canvas_id)
 {
+    auto* context = this->context(canvas_id);
+    VERIFY(context && context->has<Canvas2DContext>());
     m_contexts.remove(canvas_id);
     m_canvas_surface_registry.remove_canvas_surface(canvas_id);
 }
 
-bool CanvasHost::has_context(Web::Painting::CanvasId canvas_id) const
+void CanvasHost::destroy_webgl_context(Compositing::CanvasId canvas_id)
 {
-    return m_contexts.contains(canvas_id);
+    auto* context = this->context(canvas_id);
+    if (!context || !context->has<WebGLContext>())
+        return;
+    m_contexts.remove(canvas_id);
+    m_canvas_surface_registry.remove_canvas_surface(canvas_id);
 }
 
-CanvasHost::Context* CanvasHost::context(Web::Painting::CanvasId canvas_id)
+CanvasHost::Context* CanvasHost::context(Compositing::CanvasId canvas_id)
 {
     auto it = m_contexts.find(canvas_id);
     if (it == m_contexts.end())
@@ -124,130 +179,230 @@ CanvasHost::Context* CanvasHost::context(Web::Painting::CanvasId canvas_id)
     return &it->value;
 }
 
-void CanvasHost::present_canvas_2d_context(Web::Painting::CanvasId canvas_id, Canvas2DContext& context)
+CanvasHost::Canvas2DContext& CanvasHost::canvas_2d_context(Compositing::CanvasId canvas_id)
 {
-    copy_surface_contents(context.command_player->surface(), context.presented_surface);
-    m_canvas_surface_registry.set_canvas_surface(canvas_id, context.presented_surface);
-    context.has_uncommitted_commands = false;
+    auto* context = this->context(canvas_id);
+    VERIFY(context);
+    return context->get<Canvas2DContext>();
 }
 
-void CanvasHost::execute_canvas_2d_stream(Vector<Web::Painting::Canvas2DCommandStreamSegment> const& segments)
+bool CanvasHost::try_present_2d_context(Compositing::CanvasId canvas_id)
 {
-    for (auto const& segment : segments) {
-        // The canvas may have been destroyed while this segment was pending in
-        // WebContent, so a missing context is not a protocol violation.
-        auto* context = this->context(segment.canvas_id);
-        auto* canvas_context = context ? context->get_pointer<Canvas2DContext>() : nullptr;
-        if (!canvas_context)
-            continue;
-
-        if (!segment.commands.is_empty()) {
-            canvas_context->command_player->play(segment.commands);
-            canvas_context->has_uncommitted_commands = true;
-        }
-
-        if (segment.present && canvas_context->has_uncommitted_commands)
-            present_canvas_2d_context(segment.canvas_id, *canvas_context);
+    auto& context = canvas_2d_context(canvas_id);
+    auto presented_surface_or_error = present_into_surface_of_pool(context.presented_surfaces, context.command_player->surface(), m_skia_backend_context);
+    // The canvas goes on showing what it presented before, and presents again with its next commands.
+    if (presented_surface_or_error.is_error()) {
+        dbgln("Unable to present a 2D canvas context: {}", presented_surface_or_error.error());
+        return false;
     }
-}
-
-void CanvasHost::execute_webgl_commands(Web::Painting::CanvasId canvas_id, ReadonlyBytes commands, Vector<Gfx::DecodedImageFrame> const& bitmaps)
-{
-    auto* context = this->context(canvas_id);
-    VERIFY(context);
-    auto& webgl_context = as_webgl(*context);
-    MUST(webgl_context.execute_commands(commands, bitmaps));
-    if (auto surface = webgl_context.surface())
-        m_canvas_surface_registry.set_canvas_surface(canvas_id, surface.release_nonnull());
-}
-
-void CanvasHost::set_webgl_shared_command_buffer(Web::Painting::CanvasId canvas_id, Web::WebGL::WebGLSharedCommandBuffer shared_command_buffer)
-{
-    auto* context = this->context(canvas_id);
-    VERIFY(context);
-    as_webgl(*context).set_shared_command_buffer(move(shared_command_buffer));
-}
-
-bool CanvasHost::execute_webgl_commands_from_shared_buffer(Web::Painting::CanvasId canvas_id, u64 offset, u64 size_in_bytes, u64 flush_sequence_number, Vector<Gfx::DecodedImageFrame> const& bitmaps)
-{
-    auto* context = this->context(canvas_id);
-    VERIFY(context);
-    auto& webgl_context = as_webgl(*context);
-
-    auto commands = webgl_context.shared_command_buffer_range(offset, size_in_bytes);
-    if (!commands.has_value())
-        return false;
-
-    // WebContent can rewrite shared bytes while they execute, so a malformed stream is
-    // a misbehaving peer rather than a Compositor bug; report instead of crashing.
-    if (webgl_context.execute_commands(*commands, bitmaps).is_error())
-        return false;
-    webgl_context.store_executed_flush_sequence_number(flush_sequence_number);
-
-    if (auto surface = webgl_context.surface())
-        m_canvas_surface_registry.set_canvas_surface(canvas_id, surface.release_nonnull());
+    auto presented_surface = presented_surface_or_error.release_value();
+    m_canvas_surface_registry.set_canvas_surface(m_canvas_surface_owner_id, canvas_id, *presented_surface);
+    context.presented_surface = presented_surface->painting_surface();
     return true;
 }
 
-ErrorOr<ByteBuffer> CanvasHost::execute_webgl_sync_call(Web::Painting::CanvasId canvas_id, ByteBuffer request)
+bool CanvasHost::describe_canvas_2d_fonts(Vector<Compositing::DisplayListFontDescription> const& fonts, Compositing::RegisteredTypefaces const& registered_typefaces)
+{
+    if (!m_described_canvas_2d_fonts.add_described_fonts_made_of_registered_typefaces(fonts, registered_typefaces))
+        return false;
+    Vector<u64> described_font_ids;
+    described_font_ids.ensure_capacity(fonts.size());
+    for (auto const& font : fonts)
+        described_font_ids.unchecked_append(font.id.value());
+    (void)m_described_canvas_2d_fonts.retain_only(described_font_ids);
+    return true;
+}
+
+Canvas2DCommandPlayer& CanvasHost::begin_2d_painting(Compositing::CanvasId canvas_id, Compositing::RegisteredImageFrames const& registered_image_frames)
+{
+    VERIFY(!m_image_frames_registered_while_painting);
+    m_image_frames_registered_while_painting = &registered_image_frames;
+    m_painting_sampled_video_frame_on_gpu = false;
+    return *canvas_2d_context(canvas_id).command_player;
+}
+
+bool CanvasHost::end_2d_painting_reporting_whether_video_frames_were_sampled_on_gpu()
+{
+    m_image_frames_registered_while_painting = nullptr;
+    return m_painting_sampled_video_frame_on_gpu;
+}
+
+void CanvasHost::flush_2d_contexts(ReadonlySpan<Compositing::CanvasId> canvas_ids)
+{
+    if (!m_skia_backend_context)
+        return;
+    for (auto canvas_id : canvas_ids)
+        m_skia_backend_context->flush_and_submit(canvas_2d_context(canvas_id).command_player->surface());
+}
+
+sk_sp<SkImage> CanvasHost::held_video_frame_image(Media::VideoSinkHandle handle, u64 generation, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context_of_canvas, Gfx::IntSize& picture_size)
+{
+    auto* video_frame_image = m_video_frame_images.get(handle).value_or(nullptr);
+    if (!video_frame_image || video_frame_image->generation != generation) {
+        auto frame = m_video_frame_holds.held_frame(handle, generation);
+        if (!frame)
+            return nullptr;
+        auto new_video_frame_image = make<VideoFrameImage>(generation, move(frame), sk_sp<SkImage> {}, sk_sp<SkImage> {});
+        video_frame_image = new_video_frame_image.ptr();
+        m_video_frame_images.set(handle, move(new_video_frame_image));
+    }
+    picture_size = video_frame_image->frame->size().to_type<int>();
+
+    if (!skia_backend_context_of_canvas) {
+        if (!video_frame_image->image_in_memory)
+            video_frame_image->image_in_memory = sk_image_in_memory_from_video_frame(*video_frame_image->frame, m_skia_backend_context);
+        return video_frame_image->image_in_memory;
+    }
+
+    if (!video_frame_image->image_on_gpu) {
+        video_frame_image->image_on_gpu = sk_image_from_video_frame(*video_frame_image->frame, skia_backend_context_of_canvas);
+        if (video_frame_image->image_on_gpu)
+            m_painting_sampled_video_frame_on_gpu = true;
+    }
+    return video_frame_image->image_on_gpu;
+}
+
+void CanvasHost::forget_video_sink(Media::VideoSinkHandle handle)
+{
+    m_video_frame_images.remove(handle);
+}
+
+OpenGLContext& CanvasHost::webgl_context(Compositing::CanvasId canvas_id)
 {
     auto* context = this->context(canvas_id);
     VERIFY(context);
-    return as_webgl(*context).execute_sync_call(request);
+    return *context->get<WebGLContext>();
 }
 
-Web::WebGL::ReadPixelsResult CanvasHost::webgl_read_pixels_robust_angle(Web::Painting::CanvasId canvas_id, Web::WebGL::GLint x, Web::WebGL::GLint y, Web::WebGL::GLsizei width, Web::WebGL::GLsizei height, Web::WebGL::GLenum format, Web::WebGL::GLenum type, Web::WebGL::GLsizei buf_size, Core::AnonymousBuffer pixels)
+RustFFI::PresentOutcome CanvasHost::present_webgl_context(Compositing::CanvasId canvas_id, bool preserve_drawing_buffer, bool show_presented_frame)
 {
-    auto* context = this->context(canvas_id);
-    VERIFY(context);
-    return as_webgl(*context).read_pixels_robust_angle(x, y, width, height, format, type, buf_size, move(pixels));
+    auto& gl_context = webgl_context(canvas_id);
+    auto outcome = RustFFI::PresentOutcome::ShowedPresentedFrame;
+    auto surface = show_presented_frame ? gl_context.presented_surface() : nullptr;
+    if (!surface) {
+        gl_context.present_drawing_buffer(preserve_drawing_buffer);
+        surface = gl_context.presented_surface();
+        if (!surface)
+            return RustFFI::PresentOutcome::NoDrawingBuffer;
+        outcome = RustFFI::PresentOutcome::Presented;
+    }
+    if (auto presentable_surface = gl_context.presented_presentable_surface(); presentable_surface && &presentable_surface->painting_surface() == surface.ptr())
+        m_canvas_surface_registry.set_canvas_surface(m_canvas_surface_owner_id, canvas_id, *presentable_surface);
+    else
+        m_canvas_surface_registry.set_canvas_surface(m_canvas_surface_owner_id, canvas_id, surface.release_nonnull());
+    return outcome;
 }
 
-bool CanvasHost::webgl_read_buffer_sub_data(Web::Painting::CanvasId canvas_id, Web::WebGL::GLenum target, Web::WebGL::GLintptr offset, Web::WebGL::GLintptr size, Core::AnonymousBuffer data)
+Optional<Gfx::IntSize> CanvasHost::read_back_webgl_drawing_buffer(Compositing::CanvasId canvas_id, bool from_presented_frame, Gfx::IntRect rect, Bytes pixels)
 {
-    auto* context = this->context(canvas_id);
-    VERIFY(context);
-    return as_webgl(*context).read_buffer_sub_data(target, offset, size, move(data));
+    auto& gl_context = webgl_context(canvas_id);
+    gl_context.make_current();
+    gl_context.flush_drawing_buffer();
+    auto surface = from_presented_frame ? gl_context.presented_surface() : gl_context.drawing_buffer_surface();
+    if (!surface)
+        return {};
+    return read_back_surface_into(*surface, rect, Gfx::AlphaType::Premultiplied, {}, pixels);
 }
 
-void CanvasHost::present_webgl_canvas(Web::Painting::CanvasId canvas_id, bool preserve_drawing_buffer)
+RefPtr<Media::VideoFrame> CanvasHost::held_video_frame(Media::VideoSinkHandle handle, u64 generation) const
 {
-    auto* context = this->context(canvas_id);
-    VERIFY(context);
-
-    auto surface = MUST(as_webgl(*context).prepare_for_compositing(preserve_drawing_buffer));
-    m_canvas_surface_registry.set_canvas_surface(canvas_id, move(surface));
+    return m_video_frame_holds.held_frame(handle, generation);
 }
 
-static Gfx::ShareableBitmap read_back_surface(Gfx::PaintingSurface& surface, Gfx::IntRect rect)
+RustFFI::FfiImageConversionOutcome CanvasHost::convert_image_for_webgl_upload(RustFFI::FfiImageSource source, Compositing::RegisteredImageFrames const& registered_image_frames, Gfx::ExportFormat format, int export_flags, Optional<Gfx::IntSize> target_size, Gfx::BitmapExportResult& out_pixels) const
+{
+    Optional<BitmapInColorSpace> bitmap;
+    if (!source.is_held_video_frame) {
+        auto image_frame = registered_image_frames.image_frame(Compositing::ImageFrameResourceId { source.id });
+        if (!image_frame)
+            return RustFFI::FfiImageConversionOutcome::UnknownImageFrame;
+        bitmap = BitmapInColorSpace { image_frame->frame().bitmap_sharing_pixels(), image_frame->frame().color_space() };
+    } else if (auto video_frame = held_video_frame(Media::VideoSinkHandle { source.id }, source.generation)) {
+        auto video_bitmap = bitmap_from_video_frame(*video_frame, m_skia_backend_context);
+        if (video_bitmap.is_error())
+            return RustFFI::FfiImageConversionOutcome::Failed;
+        bitmap = video_bitmap.release_value();
+    } else {
+        auto missing_frame_bitmap = Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, { 1, 1 });
+        if (missing_frame_bitmap.is_error())
+            return RustFFI::FfiImageConversionOutcome::Failed;
+        bitmap = BitmapInColorSpace { missing_frame_bitmap.release_value(), {} };
+    }
+
+    Optional<int> target_width;
+    Optional<int> target_height;
+    if (target_size.has_value()) {
+        target_width = target_size->width();
+        target_height = target_size->height();
+    }
+    auto pixels = Gfx::export_bitmap_to_byte_buffer(*bitmap->bitmap, bitmap->color_space, format, export_flags, target_width, target_height);
+    if (pixels.is_error())
+        return RustFFI::FfiImageConversionOutcome::Failed;
+    out_pixels = pixels.release_value();
+    return RustFFI::FfiImageConversionOutcome::Converted;
+}
+
+Gfx::ShareableBitmap CanvasHost::read_back_surface(Gfx::PaintingSurface& surface, Gfx::IntRect rect, Gfx::AlphaType alpha_type, Gfx::ColorSpace const& color_space)
 {
     auto clipped_rect = rect.intersected(surface.rect());
     if (clipped_rect.is_empty())
         return {};
 
-    auto bitmap_or_error = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, clipped_rect.size());
+    // Unpremultiplied pixels are for ImageData, which stores them as RGBA8888. Reading into that format lets the
+    // surface do the conversion.
+    auto format = alpha_type == Gfx::AlphaType::Unpremultiplied ? Gfx::BitmapFormat::RGBA8888 : Gfx::BitmapFormat::BGRA8888;
+    auto bitmap_or_error = Gfx::Bitmap::create_shareable(format, alpha_type, clipped_rect.size());
     if (bitmap_or_error.is_error())
         return {};
 
     auto bitmap = bitmap_or_error.release_value();
     surface.flush();
-    surface.read_into_bitmap(*bitmap, clipped_rect.location());
+    surface.read_into_bitmap(*bitmap, clipped_rect.location(), color_space);
     return Gfx::ShareableBitmap { move(bitmap), Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap };
 }
 
-Gfx::ShareableBitmap CanvasHost::read_back_pixels(Web::Painting::CanvasId canvas_id, Gfx::IntRect rect)
+Optional<Gfx::IntSize> CanvasHost::read_back_surface_into(Gfx::PaintingSurface& surface, Gfx::IntRect rect, Gfx::AlphaType alpha_type, Gfx::ColorSpace const& color_space, Bytes pixels)
+{
+    auto clipped_rect = rect.intersected(surface.rect());
+    if (clipped_rect.is_empty())
+        return {};
+    auto pitch = static_cast<size_t>(clipped_rect.width()) * sizeof(u32);
+    if (pitch * static_cast<size_t>(clipped_rect.height()) > pixels.size())
+        return {};
+
+    auto format = alpha_type == Gfx::AlphaType::Unpremultiplied ? Gfx::BitmapFormat::RGBA8888 : Gfx::BitmapFormat::BGRA8888;
+    auto bitmap = Gfx::Bitmap::create_wrapper(format, alpha_type, clipped_rect.size(), pitch, pixels.data());
+    if (bitmap.is_error())
+        return {};
+    surface.flush();
+    surface.read_into_bitmap(*bitmap.value(), clipped_rect.location(), color_space);
+    return clipped_rect.size();
+}
+
+RefPtr<Gfx::PaintingSurface> CanvasHost::presented_surface(Compositing::CanvasId canvas_id)
+{
+    auto* context = this->context(canvas_id);
+    if (!context)
+        return nullptr;
+
+    return context->visit(
+        [](Canvas2DContext& canvas_context) -> RefPtr<Gfx::PaintingSurface> {
+            return canvas_context.presented_surface;
+        },
+        [](WebGLContext& gl_context) -> RefPtr<Gfx::PaintingSurface> {
+            return gl_context->presented_surface();
+        });
+}
+
+Optional<Gfx::IntSize> CanvasHost::read_back_canvas_2d_pixels(Compositing::CanvasId canvas_id, Gfx::IntRect rect, Gfx::AlphaType alpha_type, Gfx::ColorSpace const& color_space, Bytes pixels)
 {
     auto* context = this->context(canvas_id);
     if (!context)
         return {};
-
-    return context->visit(
-        [rect](Canvas2DContext& canvas_context) {
-            return read_back_surface(canvas_context.command_player->surface(), rect);
-        },
-        [rect](WebGLContext& webgl_context) {
-            return webgl_context->read_back_drawing_buffer(rect);
-        });
+    auto* canvas_context = context->get_pointer<Canvas2DContext>();
+    if (!canvas_context)
+        return {};
+    return read_back_surface_into(canvas_context->command_player->surface(), rect, alpha_type, color_space, pixels);
 }
 
 }

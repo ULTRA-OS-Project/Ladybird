@@ -5,62 +5,72 @@
  */
 
 #include <AK/ByteBuffer.h>
+#include <LibFetch/ContentSecurityPolicy/Directives/DirectiveOperations.h>
 #include <LibGC/Heap.h>
+#include <LibJS/Runtime/VM.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/DirectiveOperations.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWeb/ContentSecurityPolicy/SecurityPolicyViolationEvent.h>
 #include <LibWeb/ContentSecurityPolicy/Violation.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOMURL/DOMURL.h>
+#include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
-#include <LibWeb/Fetch/Infrastructure/URL.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/JSON.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
+#include <LibWebCommon/Fetch/Infrastructure/URL.h>
 
 namespace Web::ContentSecurityPolicy {
 
 GC_DEFINE_ALLOCATOR(Violation);
 
-Violation::Violation(GC::Ptr<DOM::EventTarget> global_scope, GC::Ref<Policy const> policy, String directive)
+Violation::Violation(GC::Ptr<DOM::EventTarget> global_scope, NonnullRefPtr<Policy const> policy, String directive)
     : m_global_scope(global_scope)
     , m_policy(policy)
     , m_effective_directive(Utf16String::from_utf8(directive))
 {
 }
 
-static GC::Ptr<DOM::EventTarget> global_scope_from_global_object(GC::Ptr<JS::Object> global_object)
+static GC::Ptr<DOM::EventTarget> global_scope_from_settings_object(GC::Ptr<HTML::EnvironmentSettingsObject> settings_object)
 {
-    if (!global_object)
+    if (!settings_object)
         return nullptr;
 
-    auto* global_scope = HTML::window_or_worker_global_scope_from_global_object(*global_object);
+    auto* global_scope = HTML::window_or_worker_global_scope_from_global_object(settings_object->global_object());
     if (!global_scope)
         return nullptr;
     return global_scope->this_impl();
 }
 
 // https://w3c.github.io/webappsec-csp/#create-violation-for-global
-GC::Ref<Violation> Violation::create_a_violation_object_for_global_policy_and_directive(GC::Ptr<JS::Object> global_object, GC::Ref<Policy const> policy, String directive)
+GC::Ref<Violation> Violation::create_a_violation_object_for_global_policy_and_directive(GC::Ptr<HTML::EnvironmentSettingsObject> global_settings_object, NonnullRefPtr<Policy const> policy, String directive)
 {
     // 1. Let violation be a new violation whose global object is global, policy is policy, effective directive is
     //    directive, and resource is null.
-    auto violation = GC::Heap::the().allocate<Violation>(global_scope_from_global_object(global_object), policy, move(directive));
+    auto violation = GC::Heap::the().allocate<Violation>(global_scope_from_settings_object(global_settings_object), policy, move(directive));
 
-    // FIXME: 2. If the user agent is currently executing script, and can extract a source file’s URL, line number,
-    //           and column number from the global, set violation’s source file, line number, and column number
-    //           accordingly.
+    // 2. If the user agent is currently executing script, and can extract a source file’s URL, line number,
+    //    and column number from the global, set violation’s source file, line number, and column number
+    //    accordingly.
     // SPEC ISSUE 1:  Is this kind of thing specified anywhere? I didn’t see anything that looked useful in [ECMA262].
+    // NOTE: User agents need to ensure that the source file is the URL requested by the page, pre-redirects. If that’s
+    //       not possible, user agents need to strip the URL down to an origin to avoid unintentional leakage.
+    // NB: We use the innermost stack frame that has a source location.
+    if (auto source_range = JS::VM::the().innermost_source_range(); source_range.has_value()) {
+        if (auto source_file = URL::Parser::basic_parse(source_range->filename().utf16_view()); source_file.has_value()) {
+            violation->m_source_file = source_file.release_value();
+            violation->m_line_number = source_range->start.line;
+            violation->m_column_number = source_range->start.column;
+        }
+    }
 
     // 3. If global is a Window object, set violation’s referrer to global’s document's referrer.
-    if (auto* global = global_object.ptr()) {
-        if (auto* window = HTML::window_from_global_object(*global))
+    if (global_settings_object) {
+        if (auto* window = Bindings::window_from_global_object(global_settings_object->global_object()))
             violation->m_referrer = URL::Parser::basic_parse(window->associated_document().referrer());
     }
 
@@ -71,34 +81,10 @@ GC::Ref<Violation> Violation::create_a_violation_object_for_global_policy_and_di
     return violation;
 }
 
-// https://w3c.github.io/webappsec-csp/#create-violation-for-request
-GC::Ref<Violation> Violation::create_a_violation_object_for_request_and_policy(GC::Ref<Fetch::Infrastructure::Request> request, GC::Ref<Policy const> policy)
-{
-    // 1. Let directive be the result of executing § 6.8.1 Get the effective directive for request on request.
-    auto directive = Directives::get_the_effective_directive_for_request(request);
-
-    // NOTE: The spec assumes that the effective directive of a Violation is a non-empty string.
-    //       See the definition of m_effective_directive.
-    VERIFY(directive.has_value());
-
-    // 2. Let violation be the result of executing § 2.4.1 Create a violation object for global, policy, and directive
-    //      on request’s client’s global object, policy, and directive.
-    auto violation = create_a_violation_object_for_global_policy_and_directive(request->client()->global_object(), policy, String { directive->view().to_utf8_but_should_be_ported_to_utf16() });
-
-    // 3. Set violation’s resource to request’s url.
-    // Spec Note: We use request’s url, and not its current url, as the latter might contain information about redirect
-    //            targets to which the page MUST NOT be given access.
-    violation->m_resource = request->url();
-
-    // 4. Return violation.
-    return violation;
-}
-
 void Violation::visit_edges(Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
     visitor.visit(m_global_scope);
-    visitor.visit(m_policy);
     visitor.visit(m_element);
 }
 
@@ -128,7 +114,7 @@ URL::URL Violation::url() const
 {
     // 1. If url’s scheme is not an HTTP(S) scheme, then return url’s scheme.
     if (!Fetch::Infrastructure::is_http_or_https_scheme(url.scheme()))
-        return url.scheme();
+        return MUST(String::from_utf8(url.scheme()));
 
     // 2. Set url’s fragment to the empty string.
     // FIXME: File spec issue about potentially meaning `null` here, as using empty string leaves a stray # at the end.
@@ -183,7 +169,7 @@ String Violation::obtain_the_blocked_uri_of_resource() const
 }
 
 // https://w3c.github.io/webappsec-csp/#deprecated-serialize-violation
-ByteBuffer Violation::obtain_the_deprecated_serialization(JS::Realm& realm) const
+ByteBuffer Violation::obtain_the_deprecated_serialization(HTML::EnvironmentSettingsObject& settings_object) const
 {
     // 1. Let body be a map with its keys initialized as follows:
     Infra::JSONObject body;
@@ -215,7 +201,7 @@ ByteBuffer Violation::obtain_the_deprecated_serialization(JS::Realm& realm) cons
 
     // "original-policy"
     //    The serialization of violation's policy
-    body.value.set("original-policy"_string, Infra::JSONValue { m_policy->pre_parsed_policy_string({}) });
+    body.value.set("original-policy"_string, Infra::JSONValue { m_policy->pre_parsed_policy_string() });
 
     // "disposition"
     //    The disposition of violation's policy
@@ -259,12 +245,11 @@ ByteBuffer Violation::obtain_the_deprecated_serialization(JS::Realm& realm) cons
     Infra::JSONObject csp_report;
     csp_report.value.set("csp-report"_string, Infra::JSONObject { move(body) });
 
-    HTML::TemporaryExecutionContext execution_context { realm };
-    return Infra::serialize_an_infra_value_to_json_bytes(realm, move(csp_report));
+    return Infra::serialize_an_infra_value_to_json_bytes(settings_object, move(csp_report));
 }
 
 // https://w3c.github.io/webappsec-csp/#report-violation
-void Violation::report_a_violation(JS::Realm& realm)
+void Violation::report_a_violation(HTML::EnvironmentSettingsObject& settings_object)
 {
     dbgln("Content Security Policy violation{}: Refusing access to resource '{}' because it does not appear in the '{}' directive.",
         disposition() == Policy::Disposition::Report ? " (report only)"sv : ""sv,
@@ -280,7 +265,7 @@ void Violation::report_a_violation(JS::Realm& realm)
     // 3. Queue a task to run the following steps:
     // Spec Note: We "queue a task" here to ensure that the event targeting and dispatch happens after JavaScript
     //            completes execution of the task responsible for a given violation (which might manipulate the DOM).
-    HTML::queue_a_task(HTML::Task::Source::Unspecified, nullptr, nullptr, GC::create_function(GC::Heap::the(), [this, global_scope, target, &realm] {
+    HTML::queue_a_task(HTML::Task::Source::Unspecified, nullptr, nullptr, GC::create_function<void()>(GC::Heap::the(), GC::captures(*this, global_scope, target, GC::Ref { settings_object }), [](Violation& self, GC::Ptr<DOM::EventTarget>& global_scope, GC::Ptr<DOM::Element>& target, auto& settings_object) {
         GC::Ptr<DOM::EventTarget> event_target = target;
 
         // 1. If target is not null, and global is a Window, and target’s shadow-including root is not global’s
@@ -327,72 +312,71 @@ void Violation::report_a_violation(JS::Realm& realm)
 
             // documentURI
             //    The result of executing § 5.4 Strip URL for use in reports on violation's url.
-            event_init.document_uri = Utf16String::from_utf8(strip_url_for_use_in_reports(url()));
+            event_init.document_uri = Utf16String::from_utf8(strip_url_for_use_in_reports(self.url()));
 
             // referrer
             //    The result of executing § 5.4 Strip URL for use in reports on violation's referrer.
             // FIXME: File spec issue for referrer being potentially null.
-            event_init.referrer = m_referrer.has_value() ? Utf16String::from_utf8(strip_url_for_use_in_reports(m_referrer.value())) : Utf16String {};
+            event_init.referrer = self.m_referrer.has_value() ? Utf16String::from_utf8(strip_url_for_use_in_reports(self.m_referrer.value())) : Utf16String {};
 
             // blockedURI
             //    The result of executing § 5.2 Obtain the blockedURI of a violation's resource on violation’s
             //    resource.
-            event_init.blocked_uri = Utf16String::from_utf8(obtain_the_blocked_uri_of_resource());
+            event_init.blocked_uri = Utf16String::from_utf8(self.obtain_the_blocked_uri_of_resource());
 
             // effectiveDirective
             //    violation's effective directive
-            event_init.effective_directive = m_effective_directive;
+            event_init.effective_directive = self.m_effective_directive;
 
             // violatedDirective
             //    violation's effective directive
             // Spec Note: Both effectiveDirective and violatedDirective are the same value. This is intentional
             //            to maintain backwards compatibility.
-            event_init.violated_directive = m_effective_directive;
+            event_init.violated_directive = self.m_effective_directive;
 
             // originalPolicy
             //    The serialization of violation's policy
-            event_init.original_policy = Utf16String::from_utf8(m_policy->pre_parsed_policy_string({}));
+            event_init.original_policy = Utf16String::from_utf8(self.m_policy->pre_parsed_policy_string());
 
             // disposition
             //    violation's disposition
-            event_init.disposition = disposition();
+            event_init.disposition = self.disposition();
 
             // sourceFile
             //    The result of executing § 5.4 Strip URL for use in reports on violation’s source file, if
             //    violation's source file is not null, or null otherwise.
-            event_init.source_file = m_source_file.has_value() ? Utf16String::from_utf8(strip_url_for_use_in_reports(m_source_file.value())) : Utf16String {};
+            event_init.source_file = self.m_source_file.has_value() ? Utf16String::from_utf8(strip_url_for_use_in_reports(self.m_source_file.value())) : Utf16String {};
 
             // statusCode
             //    violation's status
-            event_init.status_code = m_status;
+            event_init.status_code = self.m_status;
 
             // lineNumber
             //    violation’s line number
-            event_init.line_number = m_line_number;
+            event_init.line_number = self.m_line_number;
 
             // columnNumber
             //    violation’s column number
-            event_init.column_number = m_column_number;
+            event_init.column_number = self.m_column_number;
 
             // sample
             //    violation's sample
-            event_init.sample = m_sample;
+            event_init.sample = self.m_sample;
 
-            auto event = SecurityPolicyViolationEvent::create(HTML::EventNames::securitypolicyviolation, event_init, HighResolutionTime::current_high_resolution_time(realm.global_object()));
-            event->set_is_trusted(true);
+            auto event = create_security_policy_violation_event(HighResolutionTime::current_high_resolution_time(*settings_object), HTML::EventNames::securitypolicyviolation, event_init);
             event_target->dispatch_event(event);
         }
 
         // 4. If violation’s policy’s directive set contains a directive named "report-uri" directive:
-        if (auto report_uri_directive = m_policy->get_directive_by_name(Directives::Names::ReportUri)) {
+        if (auto report_uri_directive = self.m_policy->get_directive_by_name(Directives::Names::ReportUri)) {
             // 1. If violation’s policy’s directive set contains a directive named "report-to", skip the remaining
             //    substeps.
-            if (!m_policy->contains_directive_with_name(Directives::Names::ReportTo)) {
+            if (!self.m_policy->contains_directive_with_name(Directives::Names::ReportTo)) {
                 // 1. For each token of directive’s value:
                 for (auto const& token : report_uri_directive->value()) {
                     // 1. Let endpoint be the result of executing the URL parser with token as the input, and
                     //    violation’s url as the base URL.
-                    auto endpoint = DOMURL::parse(token, url());
+                    auto endpoint = DOMURL::parse(token, self.url());
 
                     // 2. If endpoint is not a valid URL, skip the remaining substeps.
                     if (endpoint.has_value()) {
@@ -410,8 +394,8 @@ void Violation::report_a_violation(JS::Realm& realm)
 
                         // origin
                         //    violation's global object's relevant settings object's origin
-                        // FIXME: File spec issue that global object can be null, so we use the realm to get the ESO instead.
-                        auto& environment_settings_object = Bindings::principal_host_defined_environment_settings_object(realm);
+                        // FIXME: File spec issue that global object can be null, so we use the settings object we report with instead.
+                        auto& environment_settings_object = *settings_object;
                         request->set_origin(environment_settings_object.origin());
 
                         // traversable for user prompts
@@ -420,7 +404,7 @@ void Violation::report_a_violation(JS::Realm& realm)
 
                         // client
                         //    violation's global object's relevant settings object
-                        request->set_client(&environment_settings_object);
+                        request->set_client(environment_settings_object.address());
 
                         // destination
                         //    "report"
@@ -448,20 +432,20 @@ void Violation::report_a_violation(JS::Realm& realm)
                         // body
                         //    The result of executing § 5.3 Obtain the deprecated serialization of violation on
                         //    violation
-                        request->set_body(obtain_the_deprecated_serialization(realm));
+                        request->set_body(self.obtain_the_deprecated_serialization(*settings_object));
 
                         // redirect mode
                         //    "error"
                         request->set_redirect_mode(Fetch::Infrastructure::Request::RedirectMode::Error);
 
                         // 4. Fetch request. The result will be ignored.
-                        (void)Fetch::Fetching::fetch(realm, request, Fetch::Infrastructure::FetchAlgorithms::create({}));
+                        (void)Fetch::Fetching::fetch(*settings_object, request, Fetch::Infrastructure::FetchAlgorithms::create(Fetch::Infrastructure::FetchAlgorithms::Input { Fetch::Engine::BodyIntent::DrainAndDiscard }));
                     }
                 }
             }
 
             // 5. If violation's policy's directive set contains a directive named "report-to" directive:
-            if (auto report_to_directive = m_policy->get_directive_by_name(Directives::Names::ReportTo)) {
+            if (auto report_to_directive = self.m_policy->get_directive_by_name(Directives::Names::ReportTo)) {
                 (void)report_to_directive;
                 dbgln("FIXME: Implement report-to directive in violation reporting");
             }

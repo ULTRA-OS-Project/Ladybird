@@ -6,17 +6,19 @@
 
 #pragma once
 
+#include <AK/Array.h>
 #include <AK/HashTable.h>
 #include <AK/Optional.h>
 #include <AK/String.h>
+#include <AK/Time.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/PixelUnits.h>
-#include <LibWeb/UIEvents/KeyCode.h>
-#include <LibWeb/UIEvents/MouseButton.h>
-#include <LibWeb/WebDriver/Error.h>
+#include <LibWebCommon/PixelUnits.h>
+#include <LibWebCommon/UIEvents/KeyCode.h>
+#include <LibWebCommon/UIEvents/MouseButton.h>
+#include <LibWebCommon/WebDriver/Error.h>
 
 namespace Web::WebDriver {
 
@@ -54,6 +56,14 @@ struct PointerInputSource {
     u32 pointer_id { 0 };
     UIEvents::MouseButton pressed { UIEvents::MouseButton::None };
     CSSPixelPoint position;
+
+    // A press of the same button, at the same place, soon after the last release continues that release's click sequence.
+    // Each press's click count is kept by its button number until its release, which carries the same count.
+    Array<int, 5> pressed_click_counts {};
+    int last_release_click_count { 0 };
+    UIEvents::MouseButton last_released_button { UIEvents::MouseButton::None };
+    CSSPixelPoint last_release_position;
+    MonotonicTime last_release_time { MonotonicTime::now_coarse() };
 };
 
 // https://w3c.github.io/webdriver/#dfn-wheel-input-source

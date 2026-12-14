@@ -1,461 +1,281 @@
 /*
  * Copyright (c) 2024, Jelle Raaijmakers <jelle@ladybird.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
 #include <LibGC/Heap.h>
-#include <LibMedia/PlaybackManager.h>
-#include <LibWeb/DOM/Event.h>
+#include <LibMedia/MediaSourceExtensions/ISOBMFFByteStreamParser.h>
+#include <LibMedia/MediaSourceExtensions/WebMByteStreamParser.h>
+#include <LibMediaClient/Client.h>
+#include <LibMediaClient/RemotePlaybackManager.h>
+#include <LibMediaCodecs/CodecParameters.h>
+#include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/AudioTrackList.h>
+#include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/TextTrackList.h>
+#include <LibWeb/HTML/TrackEvent.h>
 #include <LibWeb/HTML/VideoTrackList.h>
-#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
 #include <LibWeb/HighResolutionTime/TimeOrigin.h>
-#include <LibWeb/MediaSourceExtensions/EventNames.h>
 #include <LibWeb/MediaSourceExtensions/MediaSource.h>
-#include <LibWeb/MediaSourceExtensions/SourceBuffer.h>
-#include <LibWeb/MediaSourceExtensions/SourceBufferList.h>
-#include <LibWeb/MimeSniff/MimeType.h>
 
 namespace Web::MediaSourceExtensions {
 
-GC_DEFINE_ALLOCATOR(MediaSource);
+// The kinds of track lists, as Bindings/Rust/src/media_source_extensions/media_source.rs numbers them.
+enum class TrackListKind : u8 {
+    Audio,
+    Video,
+    Text,
+};
 
-GC::Ref<MediaSource> MediaSource::create(GC::Ref<DOM::EventTarget> relevant_global_object)
-{
-    return GC::Heap::the().allocate<MediaSource>(relevant_global_object);
-}
+extern "C" {
+// Defined in Bindings/Rust/src/media_source_extensions/media_source.rs.
+bool web_rust_media_source_ready_state_is_closed(MediaSource const*);
+void web_rust_media_source_set_has_ever_been_attached(MediaSource*);
+void web_rust_media_source_set_assigned_to_media_element(MediaSource*, HTML::HTMLMediaElement*);
+void web_rust_media_source_set_ready_state_to_open_and_fire_sourceopen_event(MediaSource*);
+void web_rust_media_source_detach_from_media_element(MediaSource*);
 
-GC::Ref<MediaSource> MediaSource::create_for_constructor(JS::Object& relevant_global_object)
-{
-    auto* global_scope = HTML::window_or_worker_global_scope_from_global_object(relevant_global_object);
-    VERIFY(global_scope);
-    return create(global_scope->this_impl());
-}
-
-MediaSource::MediaSource(GC::Ref<DOM::EventTarget> relevant_global_object)
-    : DOM::EventTarget()
-    , m_source_buffers(GC::Heap::the().allocate<SourceBufferList>(*this))
-    , m_active_source_buffers(GC::Heap::the().allocate<SourceBufferList>(*this))
-    , m_global_object(relevant_global_object)
-{
-}
-
-GC::Ptr<Bindings::Wrappable> MediaSource::relevant_global_impl() const
-{
-    return m_global_object;
-}
-
-MediaSource::~MediaSource() = default;
-
-void MediaSource::visit_edges(Visitor& visitor)
-{
-    Base::visit_edges(visitor);
-    visitor.visit(m_media_element_assigned_to);
-    visitor.visit(m_source_buffers);
-    visitor.visit(m_active_source_buffers);
-    visitor.visit(m_global_object);
-}
-
-JS::Object& MediaSource::relevant_global_object() const
-{
-    return HTML::relevant_global_object(HTML::relevant_window_or_worker_global_scope(*m_global_object));
-}
-
-GC::Ref<DOM::Event> MediaSource::create_associated_event(Utf16FlyString const& event_name) const
-{
-    return DOM::Event::create(event_name,
-        HighResolutionTime::current_high_resolution_time(relevant_global_object()));
-}
-
-void MediaSource::queue_a_media_source_task(GC::Ref<GC::Function<void()>> task)
-{
-    // FIXME: The MSE spec does not say what task source to use for its tasks. Should this use the media element's
-    //        task source? We may not have access to it if we're in a worker.
-    GC::Ptr<DOM::Document> document = nullptr;
-    if (media_element_assigned_to() != nullptr)
-        document = media_element_assigned_to()->document();
-
-    HTML::queue_a_task(HTML::Task::Source::Unspecified, HTML::main_thread_event_loop(), document, task);
+// Declared in Bindings/Rust/src/media_source_extensions/media_source.rs.
+bool web_media_source_is_type_supported(FlatPtr type);
+void web_media_source_queue_a_media_source_task(HTML::HTMLMediaElement*, GC::Cell*, void (*steps)(void*));
+void web_media_source_set_live_seekable_range(HTML::HTMLMediaElement&, bool has_range, double start, double end);
+void web_media_source_run_media_element_duration_change(HTML::HTMLMediaElement&, double new_duration);
+bool web_media_source_media_element_has_error(HTML::HTMLMediaElement&);
+void web_media_source_media_element_update_ready_state(HTML::HTMLMediaElement&);
+void web_media_source_media_element_metadata_available(HTML::HTMLMediaElement&);
+void* web_media_source_media_element_track_list(HTML::HTMLMediaElement&, TrackListKind);
+void web_media_source_media_element_add_track(HTML::HTMLMediaElement&, TrackListKind, void* track);
+void web_media_source_media_element_remove_track(HTML::HTMLMediaElement&, TrackListKind, void* track);
+void web_media_source_queue_media_element_track_event(HTML::HTMLMediaElement&, TrackListKind, bool added, void* track);
+MediaSource* web_media_source_attached_media_source(HTML::HTMLMediaElement&);
 }
 
 bool MediaSource::ready_state_is_closed() const
 {
-    return m_ready_state == ReadyState::Closed;
+    return web_rust_media_source_ready_state_is_closed(this);
 }
 
 void MediaSource::set_has_ever_been_attached()
 {
-    m_has_ever_been_attached = true;
+    web_rust_media_source_set_has_ever_been_attached(this);
+}
+
+void MediaSource::set_assigned_to_media_element(HTML::HTMLMediaElement& media_element)
+{
+    web_rust_media_source_set_assigned_to_media_element(this, &media_element);
 }
 
 void MediaSource::set_ready_state_to_open_and_fire_sourceopen_event()
 {
-    m_ready_state = ReadyState::Open;
+    web_rust_media_source_set_ready_state_to_open_and_fire_sourceopen_event(this);
+}
 
-    // AD-HOC: Notify all demuxers that we have new data coming in and cannot consider the end of the buffer to be
-    //         the end of the stream.
-    for (size_t i = 0; i < m_source_buffers->length(); i++) {
-        auto& source_buffer = *m_source_buffers->item(i);
-        source_buffer.clear_reached_end_of_stream({});
-    }
+void MediaSource::detach_from_media_element()
+{
+    web_rust_media_source_detach_from_media_element(this);
+}
 
-    queue_a_media_source_task(GC::create_function(GC::Heap::the(), [this] {
-        auto event = create_associated_event(EventNames::sourceopen);
-        dispatch_event(event);
+void web_media_source_queue_a_media_source_task(HTML::HTMLMediaElement* media_element, GC::Cell* cell, void (*steps)(void*))
+{
+    GC::Ptr<DOM::Document> document = nullptr;
+    if (media_element)
+        document = media_element->document();
+
+    // NB: The task's captures, which the collector traces, keep the cell alive until the steps run.
+    HTML::queue_a_task(HTML::Task::Source::Unspecified, HTML::current_event_loop(), document, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *cell }, steps), [](auto& cell, auto& steps) {
+        steps(cell.ptr());
     }));
 }
 
-void MediaSource::set_assigned_to_media_element(Badge<HTML::HTMLMediaElement>, HTML::HTMLMediaElement& media_element)
+void web_media_source_set_live_seekable_range(HTML::HTMLMediaElement& media_element, bool has_range, double start, double end)
 {
-    m_media_element_assigned_to = media_element;
+    Optional<Media::TimeRanges::Range> range;
+    if (has_range)
+        range = Media::TimeRanges::Range { AK::Duration::from_seconds_f64(start), AK::Duration::from_seconds_f64(end) };
+    media_element.playback_manager().set_live_seekable_range(range);
 }
 
-// https://w3c.github.io/media-source/#mediasource-detach
-void MediaSource::detach_from_media_element(Badge<HTML::HTMLMediaElement>)
+void web_media_source_run_media_element_duration_change(HTML::HTMLMediaElement& media_element, double new_duration)
 {
-    // FIXME: 1. If the MediaSource was constructed in a DedicatedWorkerGlobalScope:
-    //               1. Notify the MediaSource using an internal detach message posted to [[port to worker]].
-    //               2. Set [[port to worker]] null.
-    //               3. Set [[channel with worker]] null.
-    //               4. The implicit message handler for this detach notification runs the remainder of these
-    //                  steps in the DedicatedWorkerGlobalScope MediaSource.
-    //           Otherwise, the MediaSource was constructed in a Window:
-    //               Continue the remainder of these steps on the Window MediaSource.
-    // FIXME: 2. Set [[port to main]] null.
-
-    // 3. Set the readyState attribute to "closed".
-    m_ready_state = ReadyState::Closed;
-
-    // FIXME: 4. If this is a ManagedMediaSource, then set streaming attribute to false.
-
-    // 5. Update duration to NaN.
-    m_duration = NAN;
-
-    // AD-HOC: Abort the buffer-append algorithm of every SourceBuffer removed below. The spec steps (copied in below)
-    //         don't say to do that, but other engines implement them by running the removeSourceBuffer() steps on every
-    //         SourceBuffer — and those steps abort the buffer-append algorithm when the updating attribute is true.
-    //         Without this, a buffer-append task queued before detaching would still run afterwards — against a media
-    //         element that the media element load algorithm has reset.
-    //         https://github.com/w3c/media-source/issues/378
-    for (size_t i = 0; i < m_source_buffers->length(); i++)
-        m_source_buffers->item(i)->abort_if_updating({});
-
-    // 6. Remove all the SourceBuffer objects from activeSourceBuffers.
-    m_active_source_buffers->remove_all_buffers({});
-
-    // 7. Queue a task to fire an event named removesourcebuffer at activeSourceBuffers.
-    queue_a_media_source_task(GC::create_function(GC::Heap::the(), [media_source = GC::Ref(*this), source_buffers = m_active_source_buffers] {
-        source_buffers->dispatch_event(media_source->create_associated_event(EventNames::removesourcebuffer));
-    }));
-
-    // 8. Remove all the SourceBuffer objects from sourceBuffers.
-    m_source_buffers->remove_all_buffers({});
-
-    // 9. Queue a task to fire an event named removesourcebuffer at sourceBuffers.
-    queue_a_media_source_task(GC::create_function(GC::Heap::the(), [media_source = GC::Ref(*this), source_buffers = m_source_buffers] {
-        source_buffers->dispatch_event(media_source->create_associated_event(EventNames::removesourcebuffer));
-    }));
-
-    // 10. Queue a task to fire an event named sourceclose at the MediaSource.
-    queue_a_media_source_task(GC::create_function(GC::Heap::the(), [this] {
-        dispatch_event(create_associated_event(EventNames::sourceclose));
-    }));
-
-    // AD-HOC: Sever the media element assignment that was established when this MediaSource was attached.
-    m_media_element_assigned_to = nullptr;
+    // NB: The element seeks if its playback position is past the new duration, and that seek reads the seekable ranges,
+    //     which the playback manager computes from the duration. So the playback manager gets the new duration first,
+    //     but the element compares the position from before the change: The playback manager caps a pending seek's
+    //     target at its duration. An infinite duration, a live stream's, is unbounded for the playback manager.
+    auto playback_position = media_element.current_playback_position();
+    media_element.playback_manager().set_duration(isinf(new_duration) ? AK::Duration::max() : AK::Duration::from_seconds_f64(new_duration));
+    media_element.media_source_duration_changed(new_duration, playback_position);
 }
 
-GC::Ref<SourceBufferList> MediaSource::source_buffers()
+bool web_media_source_media_element_has_error(HTML::HTMLMediaElement& media_element)
 {
-    return m_source_buffers;
+    return media_element.error() != nullptr;
 }
 
-GC::Ref<SourceBufferList> MediaSource::active_source_buffers()
+void web_media_source_media_element_update_ready_state(HTML::HTMLMediaElement& media_element)
 {
-    return m_active_source_buffers;
+    media_element.update_ready_state();
 }
 
-Utf16String MediaSource::next_track_id()
+void web_media_source_media_element_metadata_available(HTML::HTMLMediaElement& media_element)
 {
-    return Utf16String::number(m_next_track_id++);
+    // If the HTMLMediaElement's readyState attribute is HAVE_NOTHING, then set the HTMLMediaElement's readyState
+    // attribute to HAVE_METADATA.
+    // NB: The media data processing steps for when "enough of the media data has been fetched to determine the
+    //     duration of the media resource, its dimensions, and other metadata" set the readyState, and also apply to a
+    //     media source.
+    if (media_element.ready_state() == HTML::HTMLMediaElement::ReadyState::HaveNothing)
+        media_element.media_source_metadata_available();
 }
 
-// https://w3c.github.io/media-source/#dom-mediasource-onsourceopen
-void MediaSource::set_onsourceopen(GC::Ptr<WebIDL::CallbackType> event_handler)
+void* web_media_source_media_element_track_list(HTML::HTMLMediaElement& media_element, TrackListKind kind)
 {
-    set_event_handler_attribute(EventNames::sourceopen, event_handler);
-}
-
-// https://w3c.github.io/media-source/#dom-mediasource-onsourceopen
-GC::Ptr<WebIDL::CallbackType> MediaSource::onsourceopen()
-{
-    return event_handler_attribute(EventNames::sourceopen);
-}
-
-// https://w3c.github.io/media-source/#dom-mediasource-onsourceended
-void MediaSource::set_onsourceended(GC::Ptr<WebIDL::CallbackType> event_handler)
-{
-    set_event_handler_attribute(EventNames::sourceended, event_handler);
-}
-
-// https://w3c.github.io/media-source/#dom-mediasource-onsourceended
-GC::Ptr<WebIDL::CallbackType> MediaSource::onsourceended()
-{
-    return event_handler_attribute(EventNames::sourceended);
-}
-
-// https://w3c.github.io/media-source/#dom-mediasource-onsourceclose
-void MediaSource::set_onsourceclose(GC::Ptr<WebIDL::CallbackType> event_handler)
-{
-    set_event_handler_attribute(EventNames::sourceclose, event_handler);
-}
-
-// https://w3c.github.io/media-source/#dom-mediasource-onsourceclose
-GC::Ptr<WebIDL::CallbackType> MediaSource::onsourceclose()
-{
-    return event_handler_attribute(EventNames::sourceclose);
-}
-
-// https://w3c.github.io/media-source/#addsourcebuffer-method
-WebIDL::ExceptionOr<GC::Ref<SourceBuffer>> MediaSource::add_source_buffer(Utf16String const& type)
-{
-    // 1. If type is an empty string then throw a TypeError exception and abort these steps.
-    if (type.is_empty()) {
-        return WebIDL::SimpleException {
-            WebIDL::SimpleExceptionType::TypeError,
-            "SourceBuffer type must not be empty"_utf16
-        };
+    switch (kind) {
+    case TrackListKind::Audio:
+        return media_element.audio_tracks().ptr();
+    case TrackListKind::Video:
+        return media_element.video_tracks().ptr();
+    case TrackListKind::Text:
+        return media_element.text_tracks().ptr();
     }
-
-    // 2. If type contains a MIME type that is not supported or contains a MIME type that is not
-    //    supported with the types specified for the other SourceBuffer objects in sourceBuffers,
-    //    then throw a NotSupportedError exception and abort these steps.
-    if (!is_type_supported(type.utf16_view())) {
-        return WebIDL::NotSupportedError::create("Unsupported MIME type"_utf16);
-    }
-
-    // FIXME: 3. If the user agent can't handle any more SourceBuffer objects or if creating a SourceBuffer
-    //           based on type would result in an unsupported SourceBuffer configuration, then throw a
-    //           QuotaExceededError exception and abort these steps.
-
-    // 4. If the readyState attribute is not in the "open" state then throw an InvalidStateError exception and abort these steps.
-    if (m_ready_state != ReadyState::Open)
-        return WebIDL::InvalidStateError::create("MediaSource is not open"_utf16);
-
-    // 5. Let buffer be a new instance of a ManagedSourceBuffer if this is a ManagedMediaSource, or
-    //    a SourceBuffer otherwise, with their respective associated resources.
-    auto buffer = SourceBuffer::create(
-        *this,
-        HTML::AudioTrackList::create(),
-        HTML::VideoTrackList::create(),
-        HTML::TextTrackList::create());
-    buffer->set_content_type(type.utf16_view());
-
-    // FIXME: 6. Set buffer's [[generate timestamps flag]] to the value in the "Generate Timestamps Flag"
-    //           column of the Media Source Extensions™ Byte Stream Format Registry entry that is
-    //           associated with type.
-    // FIXME: 7. If buffer's [[generate timestamps flag]] is true, set buffer's mode to "sequence".
-    //           Otherwise, set buffer's mode to "segments".
-    // 8. Append buffer to this's sourceBuffers.
-    // 9. Queue a task to fire an event named addsourcebuffer at this's sourceBuffers.
-    m_source_buffers->append(buffer);
-
-    // 10. Return buffer.
-    return buffer;
+    VERIFY_NOT_REACHED();
 }
 
-// https://w3c.github.io/media-source/#dom-mediasource-endofstream
-WebIDL::ExceptionOr<void> MediaSource::end_of_stream(Optional<EndOfStreamError> const& error)
+void web_media_source_media_element_add_track(HTML::HTMLMediaElement& media_element, TrackListKind kind, void* track)
 {
-    // 1. If the readyState attribute is not in the "open" state then throw an InvalidStateError exception
-    //    and abort these steps.
-    if (m_ready_state != ReadyState::Open)
-        return WebIDL::InvalidStateError::create("MediaSource is not open"_utf16);
-
-    // 2. If the updating attribute equals true on any SourceBuffer in sourceBuffers, then throw an
-    //    InvalidStateError exception and abort these steps.
-    for (size_t i = 0; i < m_source_buffers->length(); i++) {
-        if (m_source_buffers->item(i)->updating())
-            return WebIDL::InvalidStateError::create("A SourceBuffer is still updating"_utf16);
-    }
-
-    // 3. Run the end of stream algorithm with the error parameter set to error.
-    run_end_of_stream_algorithm(error);
-
-    return {};
+    if (kind == TrackListKind::Audio)
+        media_element.add_audio_track(*static_cast<HTML::AudioTrack*>(track));
+    else
+        media_element.add_video_track(*static_cast<HTML::VideoTrack*>(track));
 }
 
-// https://w3c.github.io/media-source/#end-of-stream-algorithm
-void MediaSource::run_end_of_stream_algorithm(Optional<EndOfStreamError> const& error)
+void web_media_source_media_element_remove_track(HTML::HTMLMediaElement& media_element, TrackListKind kind, void* track)
 {
-    // 1. Change the readyState attribute value to "ended".
-    m_ready_state = ReadyState::Ended;
+    if (kind == TrackListKind::Audio)
+        media_element.remove_audio_track(*static_cast<HTML::AudioTrack*>(track));
+    else
+        media_element.remove_video_track(*static_cast<HTML::VideoTrack*>(track));
+}
 
-    // 2. Queue a task to fire an event named sourceended at the MediaSource.
-    queue_a_media_source_task(GC::create_function(GC::Heap::the(), [this] {
-        dispatch_event(create_associated_event(EventNames::sourceended));
+template<TrackListKind kind, typename Track>
+static void queue_media_element_track_event(HTML::HTMLMediaElement& media_element, bool added, Track& track)
+{
+    media_element.queue_a_media_element_task(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { track }, added), [](auto& track, auto& added, HTML::HTMLMediaElement& media_element) {
+        auto const& type = added ? HTML::EventNames::addtrack : HTML::EventNames::removetrack;
+        auto event = HTML::create_track_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(media_element)), type, track);
+        if constexpr (kind == TrackListKind::Audio)
+            media_element.audio_tracks()->event_target()->dispatch_event(event);
+        else if constexpr (kind == TrackListKind::Video)
+            media_element.video_tracks()->event_target()->dispatch_event(event);
+        else
+            media_element.text_tracks()->event_target()->dispatch_event(event);
     }));
+}
 
-    // AD-HOC: Notify all demuxers that end of stream was reached, so that they can return the requisite error and
-    //         allow decoders to flush all their frames.
-    for (size_t i = 0; i < m_source_buffers->length(); i++) {
-        auto& source_buffer = *m_source_buffers->item(i);
-        source_buffer.set_reached_end_of_stream({});
-    }
-
-    // 3. If error is not set:
-    if (!error.has_value()) {
-        // 1. Run the duration change algorithm with new duration set to the largest track buffer ranges
-        //    end time across all the track buffers across all SourceBuffer objects in sourceBuffers.
-        // FIXME: Implement duration change based on track buffer ranges.
-
-        // 2. Notify the media element that it now has all of the media data.
-        // FIXME: Signal to the HTMLMediaElement that all data has been provided.
+void web_media_source_queue_media_element_track_event(HTML::HTMLMediaElement& media_element, TrackListKind kind, bool added, void* track)
+{
+    switch (kind) {
+    case TrackListKind::Audio:
+        queue_media_element_track_event<TrackListKind::Audio>(media_element, added, *static_cast<HTML::AudioTrack*>(track));
         return;
-    }
-
-    // 4. If error is set to "network":
-    if (error.value() == EndOfStreamError::Network) {
-        // FIXME: If the HTMLMediaElement's readyState attribute equals HAVE_NOTHING:
-        //            Run the "If the media data cannot be fetched at all" steps of the resource fetch algorithm.
-        //        Otherwise:
-        //            Run the "If the connection is interrupted after some media data has been received" steps
-        //            of the resource fetch algorithm.
+    case TrackListKind::Video:
+        queue_media_element_track_event<TrackListKind::Video>(media_element, added, *static_cast<HTML::VideoTrack*>(track));
         return;
-    }
-
-    // 5. If error is set to "decode":
-    if (error.value() == EndOfStreamError::Decode) {
-        // FIXME: If the HTMLMediaElement's readyState attribute equals HAVE_NOTHING:
-        //            Run the "If the media data can be fetched but is found by inspection to be in an
-        //            unsupported format" steps of the resource fetch algorithm.
-        //        Otherwise:
-        //            Run the "If the media data can be fetched but has fatal network errors" steps of the
-        //            resource fetch algorithm.
+    case TrackListKind::Text:
+        queue_media_element_track_event<TrackListKind::Text>(media_element, added, *static_cast<HTML::TextTrack*>(track));
         return;
     }
 }
 
-// https://w3c.github.io/media-source/#dom-mediasource-duration
-double MediaSource::duration() const
+MediaSource* web_media_source_attached_media_source(HTML::HTMLMediaElement& media_element)
 {
-    // 1. If the readyState attribute is "closed" then return NaN and abort these steps.
-    if (m_ready_state == ReadyState::Closed)
-        return NAN;
-
-    // 2. Return the current value of the attribute.
-    return m_duration;
-}
-
-// https://w3c.github.io/media-source/#dom-mediasource-duration
-WebIDL::ExceptionOr<void> MediaSource::set_duration(double new_duration)
-{
-    // 1. If the value being set is negative or NaN then throw a TypeError exception and abort these steps.
-    if (new_duration < 0 || isnan(new_duration))
-        return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "duration must not be negative or NaN"_utf16 };
-
-    // 2. If the readyState attribute is not in the "open" state then throw an InvalidStateError exception
-    //    and abort these steps.
-    if (m_ready_state != ReadyState::Open)
-        return WebIDL::InvalidStateError::create("MediaSource is not open"_utf16);
-
-    // 3. If the updating attribute equals true on any SourceBuffer in sourceBuffers, then throw an
-    //    InvalidStateError exception and abort these steps.
-    for (size_t i = 0; i < m_source_buffers->length(); i++) {
-        if (m_source_buffers->item(i)->updating())
-            return WebIDL::InvalidStateError::create("A SourceBuffer is still updating"_utf16);
-    }
-
-    // 4. Run the duration change algorithm with new duration set to the value being assigned to this attribute.
-    run_duration_change_algorithm(new_duration);
-
-    return {};
-}
-
-// https://w3c.github.io/media-source/#duration-change-algorithm
-void MediaSource::run_duration_change_algorithm(double new_duration)
-{
-    // 1. If the current value of duration is equal to new duration, then return.
-    if (m_duration == new_duration)
-        return;
-
-    // 2. If new duration is less than the highest presentation timestamp of any buffered coded frames
-    //    for all SourceBuffer objects in sourceBuffers, then throw an InvalidStateError exception and
-    //    abort these steps.
-    // FIXME: Check highest presentation timestamp across all track buffers.
-
-    // 3. Let highest end time be the largest track buffer ranges end time across all the track buffers
-    //    across all SourceBuffer objects in sourceBuffers.
-    // 4. If new duration is less than highest end time, then update new duration to equal highest end time.
-    // FIXME: Clamp new_duration to highest end time.
-
-    // 5. Update duration to new duration.
-    m_duration = new_duration;
-
-    // 6. Use the mirror if necessary algorithm to run the following steps in Window to update the
-    //    media element's duration:
-    // FIXME: Mirror to the Window when workers are supported.
-    //        Update the media element's duration to new duration.
-    //        Run the HTMLMediaElement duration change algorithm.
-    media_element_assigned_to()->set_duration({}, new_duration);
-    media_element_assigned_to()->playback_manager().set_duration(AK::Duration::from_seconds_f64(new_duration));
+    return media_element.attached_media_source().ptr();
 }
 
 // https://w3c.github.io/media-source/#dom-mediasource-istypesupported
-static bool is_type_supported(Utf16View type)
+bool MediaSource::mime_type_is_supported_in_a_byte_stream(MimeSniff::MimeType const& mime_type)
 {
+    // 3. If type contains a media type or media subtype that the MediaSource does not support, then return false.
+    if (mime_type.type() != "video" && mime_type.type() != "audio")
+        return false;
+
+    using SupportsCodec = bool (*)(StringView, Media::CodecID);
+    auto supports_codec = [&]() -> SupportsCodec {
+        if (mime_type.subtype() == "webm")
+            return Media::MediaSourceExtensions::WebMByteStreamParser::supports_codec;
+        if (mime_type.subtype() == "mp4")
+            return Media::MediaSourceExtensions::ISOBMFFByteStreamParser::supports_codec;
+        return nullptr;
+    }();
+    // NB: A subtype that no byte stream format handles is the media subtype half of the step above.
+    if (!supports_codec)
+        return false;
+
+    // 4. If type contains a codec that the MediaSource does not support, then return false.
+    // 5. If the MediaSource does not support the specified combination of media type, media subtype, and codecs then
+    //    return false.
+    auto codecs_iter = mime_type.parameters().find("codecs"sv);
+    if (codecs_iter == mime_type.parameters().end())
+        return false;
+
+    auto codec_strings = codecs_iter->value.bytes_as_string_view().split_view(',', SplitBehavior::KeepEmpty);
+    if (codec_strings.is_empty())
+        return false;
+
+    for (auto codec_string : codec_strings) {
+        codec_string = codec_string.trim_whitespace();
+        auto codec = Media::parse_codec_parameters_string(codec_string);
+        if (!codec.has_value())
+            return false;
+
+        // AD-HOC: An underspecified codec string names a family rather than a specific codec, so we cannot confirm
+        //         support in this case.
+        if (!codec->is_fully_specified())
+            return false;
+
+        if (mime_type.type() == "audio" && Media::track_type_from_codec_id(codec->codec_id()) != Media::TrackType::Audio)
+            return false;
+
+        if (!supports_codec(codec_string, codec->codec_id()))
+            return false;
+    }
+
+    // NB: Steps 4 and 5 also ask whether the codecs can be decoded, which the caller answers.
+    return true;
+}
+
+// https://w3c.github.io/media-source/#dom-mediasource-istypesupported
+bool web_media_source_is_type_supported(FlatPtr raw_type)
+{
+    auto type = Utf16String::from_raw(raw_type);
+
     // 1. If type is an empty string, then return false.
     if (type.is_empty())
         return false;
 
     // 2. If type does not contain a valid MIME type string, then return false.
-    auto mime_type = MimeSniff::MimeType::parse(type);
+    auto mime_type = MimeSniff::MimeType::parse(type.utf16_view());
     if (!mime_type.has_value())
         return false;
 
-    // FIXME: Ask LibMedia about what it supports instead of hardcoding this.
-
-    // 3. If type contains a media type or media subtype that the MediaSource does not support, then
-    //    return false.
-    auto type_and_subtype_are_supported = [&] {
-        if (mime_type->type() == "video" && mime_type->subtype() == "webm")
-            return true;
-        if (mime_type->type() == "audio" && mime_type->subtype() == "webm")
-            return true;
-        return false;
-    }();
-    if (!type_and_subtype_are_supported)
-        return false;
-
+    // 3. If type contains a media type or media subtype that the MediaSource does not support, then return false.
     // 4. If type contains a codec that the MediaSource does not support, then return false.
-    // 5. If the MediaSource does not support the specified combination of media type, media
-    //    subtype, and codecs then return false.
-    auto codecs_iter = mime_type->parameters().find("codecs"sv);
-    if (codecs_iter == mime_type->parameters().end())
+    // 5. If the MediaSource does not support the specified combination of media type, media subtype, and codecs then
+    //    return false.
+    if (!MediaSource::mime_type_is_supported_in_a_byte_stream(*mime_type))
         return false;
-    auto codecs = codecs_iter->value.bytes_as_string_view();
-    auto had_unsupported_codec = false;
-    codecs.for_each_split_view(',', SplitBehavior::Nothing, [&](auto const& codec) {
-        if (!codec.starts_with("vp9"sv) && !codec.starts_with("vp09"sv) && !codec.starts_with("opus"sv)) {
-            had_unsupported_codec = true;
-            return IterationDecision::Break;
-        }
-        return IterationDecision::Continue;
-    });
-    if (had_unsupported_codec)
+
+    auto media_client = MediaClient::Client::acquire();
+    if (media_client.is_error())
+        return false;
+    if (!media_client.value()->query_decoder_capabilities(mime_type->parameters().get("codecs"sv)->bytes_as_string_view()).has_value())
         return false;
 
     // 6. Return true.
     return true;
-}
-
-bool MediaSource::is_type_supported(Utf16View type)
-{
-    return MediaSourceExtensions::is_type_supported(type);
 }
 
 }

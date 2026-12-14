@@ -6,469 +6,219 @@
 
 #include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
 
-#include <LibGC/Heap.h>
 #include <LibGC/Ptr.h>
-#include <LibJS/Runtime/Value.h>
-#include <LibWeb/Bindings/Wrappable.h>
+#include <LibWeb/Bindings/Sanitizer.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/HTML/SanitizerConfiguration.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
-#include <LibWeb/HTML/TagNames.h>
-#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
-#include <LibWeb/Namespace.h>
-#include <LibWeb/SVG/TagNames.h>
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
 #include <LibWeb/TrustedTypes/TrustedHTML.h>
+#include <LibWeb/TrustedTypes/TrustedHTMLParserOptions.h>
 #include <LibWeb/TrustedTypes/TrustedScript.h>
 #include <LibWeb/TrustedTypes/TrustedScriptURL.h>
-#include <LibWeb/TrustedTypes/TrustedTypePolicyFactory.h>
-#include <LibWeb/WebIDL/AbstractOperations.h>
-#include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 
 namespace Web::TrustedTypes {
 
-GC_DEFINE_ALLOCATOR(TrustedTypePolicy);
+// NB: CompliantParserOptionsResultAbi in trusted_type_policy.rs matches this.
+enum class CompliantParserOptionsResult : u8 {
+    Input,
+    TrustedHTMLParserOptions,
+    Thrown,
+    TypeError,
+};
 
-TrustedTypePolicy::TrustedTypePolicy(Utf16String const& name, TrustedTypePolicyOptions const& options)
-    : m_name(name)
-    , m_create_html(options.create_html)
-    , m_create_script(options.create_script)
-    , m_create_script_url(options.create_script_url)
-{
+// NB: ParserOptionsInputAbi in trusted_type_policy.rs matches this.
+struct ParserOptionsInput {
+    bool run_scripts { false };
+    HTML::SanitizerInputKind sanitizer_kind { HTML::SanitizerInputKind::None };
+    void const* sanitizer { nullptr };
+};
+
+extern "C" {
+// Defined in Bindings/Rust/src/trusted_types/trusted_type_policy.rs.
+CompliantParserOptionsResult web_rust_trusted_types_get_trusted_type_compliant_parser_options(HTML::EnvironmentSettingsObject& global_settings_object, ParserOptionsInput const*, bool throw_if_missing, FlatPtr sink, bool options_from_author, TrustedHTMLParserOptions** options, FlatPtr* message);
+u8 web_rust_trusted_types_get_trusted_type_compliant_string(u8 expected_type, HTML::EnvironmentSettingsObject& global_settings_object, u8 input_kind, void* input_cell, FlatPtr input_string, FlatPtr sink, FlatPtr sink_group, FlatPtr* string);
+u8 web_rust_trusted_types_get_trusted_types_compliant_attribute_value(FlatPtr attribute_name, FlatPtr attribute_ns, FlatPtr element_local_name, FlatPtr element_namespace, HTML::EnvironmentSettingsObject& global_settings_object, u8 input_kind, void* input_cell, FlatPtr input_string, FlatPtr* string);
+bool web_rust_trusted_types_process_value_with_a_default_policy(u8 trusted_type_name, HTML::EnvironmentSettingsObject& global_settings_object, u8 input_kind, void* input_cell, FlatPtr input_string, FlatPtr sink, void** result);
 }
 
-void TrustedTypePolicy::visit_edges(GC::Cell::Visitor& visitor)
+template<typename Options>
+WebIDL::ExceptionOr<CompliantParserOptions<Options>> get_trusted_type_compliant_parser_options(HTML::EnvironmentSettingsObject& global_settings_object, CompliantParserOptions<Options> const& input, ThrowIfCallbackMissing throw_if_missing, InjectionSink sink, OptionsFromAuthor options_from_author)
 {
-    Base::visit_edges(visitor);
-    visitor.visit(m_create_html);
-    visitor.visit(m_create_script);
-    visitor.visit(m_create_script_url);
-}
+    // NB: Steps 1 to 3, so that pages that don't require Trusted Types never call into Rust.
+    if (input.template has<GC::Ref<TrustedHTMLParserOptions>>() || !does_sink_require_trusted_types(global_settings_object, Script.view(), IncludeReportOnlyPolicies::Yes))
+        return input;
+    auto const& dictionary = input.template get<Options>();
 
-Utf16String to_string(TrustedTypeName trusted_type_name)
-{
-    switch (trusted_type_name) {
-    case TrustedTypeName::TrustedHTML:
-        return "TrustedHTML"_utf16;
-    case TrustedTypeName::TrustedScript:
-        return "TrustedScript"_utf16;
-    case TrustedTypeName::TrustedScriptURL:
-        return "TrustedScriptURL"_utf16;
-    default:
-        VERIFY_NOT_REACHED();
-    }
-}
-
-TrustedHTML* trusted_html_from_value(JS::Value value)
-{
-    if (!value.is_object())
-        return nullptr;
-    return Bindings::impl_from<TrustedHTML>(&value.as_object());
-}
-
-TrustedScript* trusted_script_from_value(JS::Value value)
-{
-    if (!value.is_object())
-        return nullptr;
-    return Bindings::impl_from<TrustedScript>(&value.as_object());
-}
-
-TrustedScriptURL* trusted_script_url_from_value(JS::Value value)
-{
-    if (!value.is_object())
-        return nullptr;
-    return Bindings::impl_from<TrustedScriptURL>(&value.as_object());
-}
-
-bool is_trusted_html_value(JS::Value value)
-{
-    return trusted_html_from_value(value);
-}
-
-bool is_trusted_script_value(JS::Value value)
-{
-    return trusted_script_from_value(value);
-}
-
-bool is_trusted_script_url_value(JS::Value value)
-{
-    return trusted_script_url_from_value(value);
-}
-
-bool trusted_script_value_matches(JS::Value value, StringView expected)
-{
-    auto* trusted_script = trusted_script_from_value(value);
-    return trusted_script && trusted_script->to_string() == expected;
-}
-
-bool trusted_script_values_match(ReadonlySpan<JS::Value> values, ReadonlySpan<String> expected)
-{
-    if (values.size() != expected.size())
-        return false;
-
-    for (size_t i = 0; i < values.size(); ++i) {
-        if (!trusted_script_value_matches(values[i], expected[i]))
-            return false;
+    TrustedHTMLParserOptions* options = nullptr;
+    FlatPtr message = 0;
+    auto result = CompliantParserOptionsResult::Input;
+    auto get_compliant_parser_options = [&](ParserOptionsInput const& input_abi) {
+        result = web_rust_trusted_types_get_trusted_type_compliant_parser_options(global_settings_object, &input_abi, throw_if_missing == ThrowIfCallbackMissing::Yes, to_string(sink).into_raw(), options_from_author == OptionsFromAuthor::Yes, &options, &message);
+    };
+    bool run_scripts = false;
+    if constexpr (requires { dictionary.run_scripts; })
+        run_scripts = dictionary.run_scripts;
+    if (dictionary.sanitizer.has_value()) {
+        HTML::lend_sanitizer_input(*dictionary.sanitizer, [&](HTML::SanitizerInputKind kind, void const* sanitizer) {
+            get_compliant_parser_options({ .run_scripts = run_scripts, .sanitizer_kind = kind, .sanitizer = sanitizer });
+        });
+    } else {
+        get_compliant_parser_options({ .run_scripts = run_scripts });
     }
 
-    return true;
-}
-
-JS::Completion invoke_trusted_type_policy_callback(WebIDL::CallbackType& callback, GC::RootVector<JS::Value> const& arguments)
-{
-    return WebIDL::invoke_callback(callback, {}, WebIDL::ExceptionBehavior::Rethrow, arguments);
-}
-
-// https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicy-createhtml
-WebIDL::ExceptionOr<GC::Ref<TrustedHTML>> TrustedTypePolicy::create_html(JS::VM& vm, Utf16String const& input, GC::RootVector<JS::Value> const& arguments)
-{
-    // 1. Returns the result of executing the Create a Trusted Type algorithm, with the following arguments:
-    //    policy
-    //      this value
-    //    trustedTypeName
-    //      "TrustedHTML"
-    //    value
-    //      input
-    //    arguments
-    //      arguments
-    auto const trusted_type = TRY(create_a_trusted_type(vm, TrustedTypeName::TrustedHTML, input, arguments));
-    return trusted_type.get<GC::Ref<TrustedHTML>>();
-}
-
-// https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicy-createscript
-WebIDL::ExceptionOr<GC::Ref<TrustedScript>> TrustedTypePolicy::create_script(JS::VM& vm, Utf16String const& input, GC::RootVector<JS::Value> const& arguments)
-{
-    // 1. Returns the result of executing the Create a Trusted Type algorithm, with the following arguments:
-    //    policy
-    //      this value
-    //    trustedTypeName
-    //      "TrustedScript"
-    //    value
-    //      input
-    //    arguments
-    //      arguments
-    auto const trusted_type = TRY(create_a_trusted_type(vm, TrustedTypeName::TrustedScript, input, arguments));
-    return trusted_type.get<GC::Ref<TrustedScript>>();
-}
-
-// https://w3c.github.io/trusted-types/dist/spec/#dom-trustedtypepolicy-createscripturl
-WebIDL::ExceptionOr<GC::Ref<TrustedScriptURL>> TrustedTypePolicy::create_script_url(JS::VM& vm, Utf16String const& input, GC::RootVector<JS::Value> const& arguments)
-{
-    // 1. Returns the result of executing the Create a Trusted Type algorithm, with the following arguments:
-    //    policy
-    //      this value
-    //    trustedTypeName
-    //      "TrustedScriptURL"
-    //    value
-    //      input
-    //    arguments
-    //      arguments
-    auto const trusted_type = TRY(create_a_trusted_type(vm, TrustedTypeName::TrustedScriptURL, input, arguments));
-    return trusted_type.get<GC::Ref<TrustedScriptURL>>();
-}
-
-// https://w3c.github.io/trusted-types/dist/spec/#create-a-trusted-type-algorithm
-TrustedTypesVariants TrustedTypePolicy::create_a_trusted_type(JS::VM& vm, TrustedTypeName trusted_type_name, Utf16String const& value, GC::RootVector<JS::Value> const& arguments)
-{
-    // 1. Let policyValue be the result of executing Get Trusted Type policy value with the same arguments
-    // as this algorithm and additionally true as throwIfMissing.
-    // 2. If the algorithm threw an error, rethrow the error and abort the following steps.
-    auto const policy_value = TRY(get_trusted_type_policy_value(vm, trusted_type_name, value, arguments, ThrowIfCallbackMissing::Yes));
-
-    // 3. Let dataString be the result of stringifying policyValue.
-    Utf16String data_string;
-    switch (trusted_type_name) {
-    case TrustedTypeName::TrustedHTML:
-    case TrustedTypeName::TrustedScript:
-        data_string = TRY(WebIDL::to_utf16_string(vm, policy_value));
-        break;
-    case TrustedTypeName::TrustedScriptURL:
-        data_string = TRY(WebIDL::to_utf16_usv_string(vm, policy_value));
-        break;
-    default:
-        VERIFY_NOT_REACHED();
-    }
-
-    // 4. If policyValue is null or undefined, set dataString to the empty string.
-    if (policy_value.is_nullish())
-        data_string = ""_utf16;
-
-    // 5. Return a new instance of an interface with a type name trustedTypeName, with its associated data value set to dataString.
-    switch (trusted_type_name) {
-    case TrustedTypeName::TrustedHTML:
-        return TrustedType { GC::Heap::the().allocate<TrustedHTML>(move(data_string)) };
-    case TrustedTypeName::TrustedScript:
-        return TrustedType { GC::Heap::the().allocate<TrustedScript>(move(data_string)) };
-    case TrustedTypeName::TrustedScriptURL:
-        return TrustedType { GC::Heap::the().allocate<TrustedScriptURL>(move(data_string)) };
-    default:
-        VERIFY_NOT_REACHED();
-    }
-}
-
-// https://w3c.github.io/trusted-types/dist/spec/#get-trusted-type-policy-value
-WebIDL::ExceptionOr<JS::Value> TrustedTypePolicy::get_trusted_type_policy_value(JS::VM& vm, TrustedTypeName trusted_type_name, Utf16String const& value, GC::RootVector<JS::Value> const& values, ThrowIfCallbackMissing throw_if_missing)
-{
-    // 1. Let functionName be a function name for the given trustedTypeName, based on the following table:
-    // 2. Let function be policy’s options[functionName].
-    GC::Ptr<WebIDL::CallbackType> function;
-    switch (trusted_type_name) {
-    case TrustedTypeName::TrustedHTML:
-        function = m_create_html;
-        break;
-    case TrustedTypeName::TrustedScript:
-        function = m_create_script;
-        break;
-    case TrustedTypeName::TrustedScriptURL:
-        function = m_create_script_url;
-        break;
-    default:
-        VERIFY_NOT_REACHED();
-    }
-
-    // 3. If function is null, then:
-    if (!function) {
-        // 1. If throwIfMissing throw a TypeError.
-        if (throw_if_missing == ThrowIfCallbackMissing::Yes)
-            return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "Trying to create a trusted type without a callback"_utf16 };
-
-        // 2. Else return null
-        return JS::js_null();
-    }
-
-    // 4. Let args be << value >>.
-    GC::RootVector<JS::Value> args;
-    args.append(JS::PrimitiveString::create(vm, value));
-
-    // 5. Append each item in arguments to args.
-    args.extend(values);
-
-    // 6. Let policyValue be the result of invoking function with args and "rethrow".
-    auto const policy_value = TRY(invoke_trusted_type_policy_callback(*function, args));
-
-    // 7. Return policyValue.
-    return policy_value;
-}
-
-// https://www.w3.org/TR/trusted-types/#process-value-with-a-default-policy-algorithm
-WebIDL::ExceptionOr<Optional<TrustedType>> process_value_with_a_default_policy(TrustedTypeName trusted_type_name, JS::Object& global, Variant<GC::Ref<TrustedHTML>, GC::Ref<TrustedScript>, GC::Ref<TrustedScriptURL>, Utf16String> input, InjectionSink sink)
-{
-    auto& vm = global.vm();
-    // 1. Let defaultPolicy be the value of global’s trusted type policy factory’s default policy.
-    auto* global_scope = HTML::window_or_worker_global_scope_from_global_object(global);
-    VERIFY(global_scope);
-    auto const& default_policy = global_scope->trusted_types()->default_policy();
-
-    // This algorithm routes a value to be assigned to an injection sink through a default policy, should one exist.
-    // FIXME: Open an issue upstream. It is not immediately clear what to do if the default policy does not exist.
-    // Ref: https://github.com/w3c/trusted-types/issues/595
-    if (!default_policy)
-        return Optional<TrustedType> {};
-
-    // 2. Let policyValue be the result of executing Get Trusted Type policy value, with the following arguments:
-    //    policy:
-    //      defaultPolicy
-    //    value:
-    //      stringified input
-    //    trustedTypeName:
-    //      expectedType’s type name
-    //    arguments:
-    //      « trustedTypeName, sink »
-    //    throwIfMissing:
-    //      false
-    //  3. If the algorithm threw an error, rethrow the error and abort the following steps.
-    auto arguments = GC::RootVector<JS::Value> {};
-    arguments.append(JS::PrimitiveString::create(vm, to_string(trusted_type_name)));
-    arguments.append(JS::PrimitiveString::create(vm, to_string(sink)));
-    auto policy_value = TRY(default_policy->get_trusted_type_policy_value(
-        vm,
-        trusted_type_name,
-        input.visit(
-            [](auto& value) { return value->to_string(); },
-            [](Utf16String& value) { return value; }),
-        arguments,
-        ThrowIfCallbackMissing::No));
-
-    //  4. If policyValue is null or undefined, return policyValue.
-    if (policy_value.is_nullish())
-        return Optional<TrustedType> {};
-
-    //  5. Let dataString be the result of stringifying policyValue.
-    Utf16String data_string;
-    switch (trusted_type_name) {
-    case TrustedTypeName::TrustedHTML:
-    case TrustedTypeName::TrustedScript:
-        data_string = TRY(WebIDL::to_utf16_string(vm, policy_value));
-        break;
-    case TrustedTypeName::TrustedScriptURL:
-        data_string = TRY(WebIDL::to_utf16_usv_string(vm, policy_value));
-        break;
-    default:
-        VERIFY_NOT_REACHED();
-    }
-
-    //  6. Return a new instance of an interface with a type name trustedTypeName, with its associated data value set to dataString.
-    switch (trusted_type_name) {
-    case TrustedTypeName::TrustedHTML:
-        return TrustedType { GC::Heap::the().allocate<TrustedHTML>(move(data_string)) };
-    case TrustedTypeName::TrustedScript:
-        return TrustedType { GC::Heap::the().allocate<TrustedScript>(move(data_string)) };
-    case TrustedTypeName::TrustedScriptURL:
-        return TrustedType { GC::Heap::the().allocate<TrustedScriptURL>(move(data_string)) };
+    switch (result) {
+    case CompliantParserOptionsResult::Input:
+        return input;
+    case CompliantParserOptionsResult::TrustedHTMLParserOptions:
+        return CompliantParserOptions<Options> { GC::Ref { *options } };
+    case CompliantParserOptionsResult::Thrown:
+        return WebIDL::PendingJavaScriptException {};
+    case CompliantParserOptionsResult::TypeError:
+        return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::adopt_raw(message) };
     }
     VERIFY_NOT_REACHED();
 }
 
-// https://www.w3.org/TR/trusted-types/#get-trusted-type-compliant-string-algorithm
-WebIDL::ExceptionOr<Utf16String> get_trusted_type_compliant_string(TrustedTypeName expected_type, JS::Object& global, Variant<GC::Ref<TrustedHTML>, GC::Ref<TrustedScript>, GC::Ref<TrustedScriptURL>, Utf16String> input, InjectionSink sink, Utf16View sink_group)
+// https://w3c.github.io/trusted-types/dist/spec/#get-trusted-type-compliant-input
+template<typename Options>
+WebIDL::ExceptionOr<CompliantInput<Options>> get_trusted_type_compliant_input(HTML::EnvironmentSettingsObject& global_settings_object, TrustedHTMLOrString const& input, CompliantParserOptions<Options> const& options, InjectionSink sink, DocumentType document_type, OptionsFromAuthor options_from_author)
 {
-    // 1. If input is an instance of expectedType, return stringified input and abort these steps.
-    switch (expected_type) {
+    // 1. Let compliantOptions be options.
+    auto compliant_options = options;
+
+    // 2. If documentType is "html":
+    if (document_type == DocumentType::HTML) {
+        // 1. Set compliantOptions to the result of calling get trusted type compliant parser options, passing global,
+        //    options, false, sink, and optionsFromAuthor.
+        // NOTE: Sinks that construct options themselves, rather than taking them from the author, pass false for
+        //       optionsFromAuthor. For example, createContextualFragment() sets runScripts to true.
+        compliant_options = TRY(get_trusted_type_compliant_parser_options(global_settings_object, options, ThrowIfCallbackMissing::No, sink, options_from_author));
+
+        // 2. If compliantOptions is an instance of TrustedHTMLParserOptions, return (stringified input,
+        //    compliantOptions).
+        if (compliant_options.template has<GC::Ref<TrustedHTMLParserOptions>>()) {
+            auto stringified_input = input.visit(
+                [](GC::Ref<TrustedHTML> const& trusted_html) { return trusted_html->to_string(); },
+                [](Utf16String const& string) { return string; });
+            return CompliantInput<Options> { move(stringified_input), move(compliant_options) };
+        }
+    }
+
+    // 3. Let compliantHTML be the result of calling get trusted type compliant string, passing TrustedHTML, global,
+    //    input, sink, and "script".
+    // 4. If the algorithm threw an error, rethrow the error.
+    auto compliant_html = TRY(get_trusted_type_compliant_string(TrustedTypeName::TrustedHTML, global_settings_object, input, sink, Script.view()));
+
+    // 5. Return (compliantHTML, compliantOptions).
+    return CompliantInput<Options> { move(compliant_html), move(compliant_options) };
+}
+
+template WebIDL::ExceptionOr<CompliantInput<Bindings::SetHTMLUnsafeOptions>> get_trusted_type_compliant_input(HTML::EnvironmentSettingsObject&, TrustedHTMLOrString const&, CompliantParserOptions<Bindings::SetHTMLUnsafeOptions> const&, InjectionSink, DocumentType, OptionsFromAuthor);
+template WebIDL::ExceptionOr<CompliantInput<Bindings::ParseHTMLUnsafeOptions>> get_trusted_type_compliant_input(HTML::EnvironmentSettingsObject&, TrustedHTMLOrString const&, CompliantParserOptions<Bindings::ParseHTMLUnsafeOptions> const&, InjectionSink, DocumentType, OptionsFromAuthor);
+
+// The kind is 0 for a string, or the TrustedTypeName plus one.
+struct InputABI {
+    u8 kind { 0 };
+    void* cell { nullptr };
+    FlatPtr string { 0 };
+};
+
+static InputABI input_to_abi(Variant<GC::Ref<TrustedHTML>, GC::Ref<TrustedScript>, GC::Ref<TrustedScriptURL>, Utf16String> const& input)
+{
+    return input.visit(
+        [](GC::Ref<TrustedHTML> const& value) { return InputABI { 1, value.ptr(), 0 }; },
+        [](GC::Ref<TrustedScript> const& value) { return InputABI { 2, value.ptr(), 0 }; },
+        [](GC::Ref<TrustedScriptURL> const& value) { return InputABI { 3, value.ptr(), 0 }; },
+        [](Utf16String const& value) { return InputABI { 0, nullptr, Utf16String { value }.into_raw() }; });
+}
+
+static Utf16String stringified(Variant<GC::Ref<TrustedHTML>, GC::Ref<TrustedScript>, GC::Ref<TrustedScriptURL>, Utf16String> const& input)
+{
+    return input.visit(
+        [](Utf16String const& value) { return value; },
+        [](auto const& value) { return value->to_string(); });
+}
+
+static WebIDL::ExceptionOr<Utf16String> result_from_abi(u8 result, FlatPtr string)
+{
+    switch (result) {
+    case 0:
+        return Utf16String::adopt_raw(string);
+    case 1:
+        return WebIDL::PendingJavaScriptException {};
+    case 2:
+        return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::adopt_raw(string) };
+    default:
+        VERIFY_NOT_REACHED();
+    }
+}
+
+// https://w3c.github.io/trusted-types/dist/spec/#process-value-with-a-default-policy-algorithm
+WebIDL::ExceptionOr<Optional<TrustedType>> process_value_with_a_default_policy(TrustedTypeName trusted_type_name, HTML::EnvironmentSettingsObject& global_settings_object, Variant<GC::Ref<TrustedHTML>, GC::Ref<TrustedScript>, GC::Ref<TrustedScriptURL>, Utf16String> input, InjectionSink sink)
+{
+    auto input_abi = input_to_abi(input);
+    void* result = nullptr;
+    if (web_rust_trusted_types_process_value_with_a_default_policy(to_underlying(trusted_type_name), global_settings_object, input_abi.kind, input_abi.cell, input_abi.string, to_string(sink).into_raw(), &result))
+        return WebIDL::PendingJavaScriptException {};
+    if (!result)
+        return Optional<TrustedType> {};
+    switch (trusted_type_name) {
     case TrustedTypeName::TrustedHTML:
-        if (auto* const value = input.get_pointer<GC::Ref<TrustedHTML>>(); value)
-            return (*value)->to_string();
-        break;
+        return TrustedType { GC::Ref { *static_cast<TrustedHTML*>(result) } };
     case TrustedTypeName::TrustedScript:
-        if (auto* const value = input.get_pointer<GC::Ref<TrustedScript>>(); value)
-            return (*value)->to_string();
-        break;
+        return TrustedType { GC::Ref { *static_cast<TrustedScript*>(result) } };
     case TrustedTypeName::TrustedScriptURL:
-        if (auto* const value = input.get_pointer<GC::Ref<TrustedScriptURL>>(); value)
-            return (*value)->to_string();
-        break;
+        return TrustedType { GC::Ref { *static_cast<TrustedScriptURL*>(result) } };
     }
+    VERIFY_NOT_REACHED();
+}
 
-    // 2. Let requireTrustedTypes be the result of executing Does sink type require trusted types? algorithm, passing global, sinkGroup, and true.
-    auto const require_trusted_types = does_sink_require_trusted_types(global, sink_group, IncludeReportOnlyPolicies::Yes);
+// https://w3c.github.io/trusted-types/dist/spec/#get-trusted-type-compliant-string-algorithm
+WebIDL::ExceptionOr<Utf16String> get_trusted_type_compliant_string(TrustedTypeName expected_type, HTML::EnvironmentSettingsObject& global_settings_object, Variant<GC::Ref<TrustedHTML>, GC::Ref<TrustedScript>, GC::Ref<TrustedScriptURL>, Utf16String> input, InjectionSink sink, Utf16View sink_group)
+{
+    // NB: Steps 1 to 3, so that pages that don't require Trusted Types never call into Rust.
+    auto input_is_expected_type = input.visit(
+        [&](GC::Ref<TrustedHTML> const&) { return expected_type == TrustedTypeName::TrustedHTML; },
+        [&](GC::Ref<TrustedScript> const&) { return expected_type == TrustedTypeName::TrustedScript; },
+        [&](GC::Ref<TrustedScriptURL> const&) { return expected_type == TrustedTypeName::TrustedScriptURL; },
+        [](Utf16String const&) { return false; });
+    if (input_is_expected_type || !does_sink_require_trusted_types(global_settings_object, sink_group, IncludeReportOnlyPolicies::Yes))
+        return stringified(input);
 
-    // 3. If requireTrustedTypes is false, return stringified input and abort these steps.
-    if (!require_trusted_types)
-        return input.visit(
-            [](auto const& value) {
-                return value->to_string();
-            },
-            [](Utf16String const& value) {
-                return value;
-            });
+    auto input_abi = input_to_abi(input);
+    FlatPtr string = 0;
+    auto result = web_rust_trusted_types_get_trusted_type_compliant_string(to_underlying(expected_type), global_settings_object, input_abi.kind, input_abi.cell, input_abi.string, to_string(sink).into_raw(), Utf16String::from_utf16(sink_group).into_raw(), &string);
+    return result_from_abi(result, string);
+}
 
-    // 4. Let convertedInput be the result of executing Process value with a default policy with the same arguments as this algorithm.
-    // 5. If the algorithm threw an error, rethrow the error and abort the following steps.
-    auto const converted_input = TRY(process_value_with_a_default_policy(expected_type, global, input, sink));
-
-    // 6. If convertedInput is null or undefined, execute the following steps:
-    if (!converted_input.has_value()) {
-        // 1. Let disposition be the result of executing Should sink type mismatch violation be blocked by Content Security Policy?
-        //    algorithm, passing global, stringified input as source, sinkGroup and sink.
-        auto const disposition = should_sink_type_mismatch_violation_be_blocked_by_content_security_policy(
-            global,
-            sink,
-            sink_group,
-            input.visit(
-                [](auto const& value) {
-                    return value->to_string();
-                },
-                [](Utf16String const& value) {
-                    return value;
-                }));
-
-        // 2. If disposition is “Allowed”, return stringified input and abort further steps.
-        if (disposition == ContentSecurityPolicy::Directives::Directive::Result::Allowed) {
-            return input.visit(
-                [](auto const& value) {
-                    return value->to_string();
-                },
-                [](Utf16String const& value) {
-                    return value;
-                });
-        }
-
-        // 3. Throw a TypeError and abort further steps.
-        return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::formatted("Sink {} of type {} requires a TrustedType to be used", to_string(sink), sink_group) };
-    }
-
-    // 7. Assert: convertedInput is an instance of expectedType.
-    // 8. Return stringified convertedInput.
-    VERIFY(converted_input.has_value());
-    return converted_input.value().visit([&]<typename Type>(Type const& trusted_type) {
-        switch (expected_type) {
-        case TrustedTypeName::TrustedHTML:
-            VERIFY(IsSame<Type, GC::Ref<TrustedHTML>>);
-            break;
-        case TrustedTypeName::TrustedScript:
-            VERIFY(IsSame<Type, GC::Ref<TrustedScript>>);
-            break;
-        case TrustedTypeName::TrustedScriptURL:
-            VERIFY(IsSame<Type, GC::Ref<TrustedScriptURL>>);
-            break;
-        }
-        return trusted_type->to_string();
-    });
+// NB: Unless 'script' requires Trusted Types, every step of get_trusted_types_compliant_attribute_value() returns
+//     stringified newValue.
+static bool attribute_values_require_trusted_types(DOM::Element const& element)
+{
+    return does_sink_require_trusted_types(HTML::relevant_settings_object(element.document()), Script.view(), IncludeReportOnlyPolicies::Yes);
 }
 
 // https://w3c.github.io/trusted-types/dist/spec/#validate-attribute-mutation
 WebIDL::ExceptionOr<Utf16String> get_trusted_types_compliant_attribute_value(Utf16FlyString const& attribute_name, Optional<Utf16FlyString> attribute_ns, DOM::Element const& element, Variant<GC::Ref<TrustedHTML>, GC::Ref<TrustedScript>, GC::Ref<TrustedScriptURL>, Utf16String> const& new_value)
 {
-    // 1. If attributeNs is the empty string, set attributeNs to null.
-    if (attribute_ns.has_value() && attribute_ns.value().is_empty())
-        attribute_ns.clear();
+    // NB: Unless 'script' requires Trusted Types, every step returns stringified newValue.
+    if (!attribute_values_require_trusted_types(element))
+        return stringified(new_value);
 
-    // 2. Set attributeData to the result of Get Trusted Type data for attribute algorithm, with the following arguments:
-    //    element
-    //    attributeName
-    //    attributeNs
-    auto const attribute_data = get_trusted_type_data_for_attribute(
-        element_interface(
-            element.local_name(),
-            element.namespace_uri().value_or(Namespace::HTML)),
-        attribute_name,
-        attribute_ns);
-
-    // 3. If attributeData is null, then:
-    if (!attribute_data.has_value()) {
-        // 1. If newValue is a string, return newValue.
-        if (new_value.has<Utf16String>())
-            return new_value.get<Utf16String>();
-
-        // 2. Assert: newValue is TrustedHTML or TrustedScript or TrustedScriptURL.
-        VERIFY(new_value.has<GC::Ref<TrustedHTML>>() || new_value.has<GC::Ref<TrustedScript>>() || new_value.has<GC::Ref<TrustedScriptURL>>());
-
-        // 3. Return value’s associated data.
-        // FIXME: This is badly worded in the spec it should say "Return stringified newvalues's"
-        return new_value.downcast<TrustedType>().visit([](auto& value) { return value->to_string(); });
-    }
-
-    // 4. Let expectedType be the value of the fourth member of attributeData.
-    auto const expected_type = attribute_data->trusted_type;
-
-    // 5. Let sink be the value of the fifth member of attributeData.
-    auto const sink = attribute_data->sink;
-
-    // 6. Return the result of executing Get Trusted Type compliant string with the following arguments:
-    //      expectedType
-    //      newValue as input
-    //      element’s node document’s relevant global object as global
-    //      sink
-    //      'script' as sinkGroup
-    return get_trusted_type_compliant_string(
-        expected_type,
-        HTML::relevant_global_object(element.document()),
-        new_value,
-        sink,
-        Script.view());
-}
-
-ElementInterface element_interface(Utf16FlyString const& local_name, Utf16FlyString const& element_ns)
-{
-    // FIXME: We don't have a method in ElementFactory that can give us the interface name but these are all the cases
-    // we care about in the table in get_trusted_type_data_for_attribute function
-    if (local_name == HTML::TagNames::iframe && element_ns == Namespace::HTML)
-        return { "HTMLIFrameElement"_utf16, element_ns };
-    if (local_name == HTML::TagNames::script && element_ns == Namespace::HTML)
-        return { "HTMLScriptElement"_utf16, element_ns };
-    if (local_name == SVG::TagNames::script && element_ns == Namespace::SVG)
-        return { "SVGScriptElement"_utf16, element_ns };
-
-    return { "Element"_utf16, element_ns };
+    auto input_abi = input_to_abi(new_value);
+    FlatPtr string = 0;
+    auto result = web_rust_trusted_types_get_trusted_types_compliant_attribute_value(attribute_name.to_utf16_string().into_raw(),
+        attribute_ns.has_value() ? attribute_ns->to_utf16_string().into_raw() : 0,
+        element.local_name().to_utf16_string().into_raw(),
+        element.namespace_uri().has_value() ? element.namespace_uri()->to_utf16_string().into_raw() : 0,
+        HTML::relevant_settings_object(element.document()),
+        input_abi.kind,
+        input_abi.cell,
+        input_abi.string,
+        &string);
+    return result_from_abi(result, string);
 }
 
 }

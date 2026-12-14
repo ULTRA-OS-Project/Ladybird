@@ -10,7 +10,7 @@
 <script>
     // This selection and its expected replacement were recorded from Chromium using the SCEditor-derived fixture.
     // Its final paragraph ends partway through a legacy font and is merged with the destination paragraph.
-    asyncTest(async done => {
+    promiseTest(async () => {
         await new Promise(resolve => frame.addEventListener("load", resolve, { once: true }));
 
         const platformControl = internals.MOD_CTRL | internals.MOD_SUPER;
@@ -32,7 +32,7 @@
 <div><font color="#ff00">Red text and </font><font color="#3399ff">blue text!</font><br></div>
 <div><br></div>
 <ul><li>A simple list<br></li><li>With two items<br></li></ul><div><br></div>
-<div><img src="../../../Screenshot/data/smiley.png" data-sceditor-emoticon=":)" alt=":)" title=":)"><br></div><div><br></div><div><span style="color: rgb(255, 0, 0);">Red text and</span>Just type <strong>:</strong>) and it will be converted into <img src="../../../Screenshot/data/smiley.png" data-sceditor-emoticon=":)" alt=":)" title=":)"> as you type.</div>
+<div><img src="../../../Screenshot/data/smiley.png" data-sceditor-emoticon=":)" alt=":)" title=":)"><br></div><div><br></div><div><span style="color: rgba(255, 255, 0, 0);">Red text and</span>Just type <strong>:</strong>) and it will be converted into <img src="../../../Screenshot/data/smiley.png" data-sceditor-emoticon=":)" alt=":)" title=":)"> as you type.</div>
 `;
 
         function path(node) {
@@ -60,8 +60,7 @@
         const firstLine = host.firstChild.firstChild;
         selection.setBaseAndExtent(redText, 12, firstLine, 15);
         internals.sendKey(host, "C", platformControl);
-        internals.dispatchUserActivatedEvent(host, new Event("mousedown"));
-        await frame.contentWindow.navigator.clipboard.read();
+        await readClipboardFromPaste(host);
 
         selection.collapse(host.lastElementChild, 0);
         const pasteInput = new Promise(resolve => host.addEventListener("input", event => {
@@ -90,8 +89,7 @@
         const tailText = host.children[2].firstChild;
         selection.setBaseAndExtent(blueText, 1, tailText, tailText.length);
         internals.sendKey(host, "C", platformControl);
-        internals.dispatchUserActivatedEvent(host, new Event("mousedown"));
-        await frame.contentWindow.navigator.clipboard.read();
+        await readClipboardFromPaste(host);
 
         const destinationText = host.children[0].querySelector("font").firstChild;
         selection.collapse(destinationText, 1);
@@ -121,8 +119,7 @@
         const matchingTailText = host.children[2].firstChild;
         selection.setBaseAndExtent(redSourceText, 0, matchingTailText, matchingTailText.length);
         internals.sendKey(host, "C", platformControl);
-        internals.dispatchUserActivatedEvent(host, new Event("mousedown"));
-        await frame.contentWindow.navigator.clipboard.read();
+        await readClipboardFromPaste(host);
 
         const blueDestinationText = host.children[0].querySelector("font").firstChild;
         selection.collapse(blueDestinationText, 1);
@@ -157,8 +154,7 @@
         const partialRedText = host.querySelector('font[color="#ff00"]').firstChild;
         selection.setBaseAndExtent(firstListItemText, 12, partialRedText, 13);
         internals.sendKey(host, "C", platformControl);
-        internals.dispatchUserActivatedEvent(host, new Event("mousedown"));
-        await frame.contentWindow.navigator.clipboard.read();
+        await readClipboardFromPaste(host);
 
         selection.collapse(host, 13);
         const partialAncestorPasteInput = new Promise(resolve => host.addEventListener("input", event => {
@@ -192,8 +188,7 @@
         const finalParagraphText = host.lastElementChild.childNodes[2];
         selection.setBaseAndExtent(blueFont, 1, finalParagraphText, 13);
         internals.sendKey(host, "C", platformControl);
-        internals.dispatchUserActivatedEvent(host, new Event("mousedown"));
-        await frame.contentWindow.navigator.clipboard.read();
+        await readClipboardFromPaste(host);
 
         selection.collapse(finalParagraphText, 14);
         const emptyInlineEdgePasteInput = new Promise(resolve => host.addEventListener("input", event => {
@@ -227,8 +222,7 @@
         const integratedFinalParagraph = host.lastElementChild;
         selection.setBaseAndExtent(integratedRedText, 6, integratedFinalParagraph, 5);
         internals.sendKey(host, "C", platformControl);
-        internals.dispatchUserActivatedEvent(host, new Event("mousedown"));
-        await frame.contentWindow.navigator.clipboard.read();
+        await readClipboardFromPaste(host);
 
         selection.collapse(integratedRedText, 13);
         const integratedPasteInput = new Promise(resolve => host.addEventListener("input", event => {
@@ -252,6 +246,5 @@
             println(`FAIL: ${failures.length}/${assertionCount} partial-font assertions failed\n${failures.join("\n")}`);
         else
             println(`PASS: ${assertionCount} partial-font assertions match Chromium`);
-        done();
     });
 </script>

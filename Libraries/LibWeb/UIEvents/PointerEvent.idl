@@ -10,7 +10,7 @@ dictionary PointerEventInit : MouseEventInit {
     long twist = 0;
     double altitudeAngle;
     double azimuthAngle;
-    [Utf16FlyString] Utf16DOMString pointerType = "";
+    DOMString pointerType = "";
     boolean isPrimary = false;
     long persistentDeviceId = 0;
     sequence<PointerEvent> coalescedEvents = [];
@@ -18,7 +18,7 @@ dictionary PointerEventInit : MouseEventInit {
 };
 
 // https://w3c.github.io/pointerevents/#pointerevent-interface
-[Exposed=Window]
+[Exposed=Window, ImplementedIn=Rust]
 interface PointerEvent : MouseEvent {
     constructor(DOMString type, optional PointerEventInit eventInitDict = {});
     readonly attribute long pointerId;
@@ -31,9 +31,16 @@ interface PointerEvent : MouseEvent {
     readonly attribute long twist;
     readonly attribute double altitudeAngle;
     readonly attribute double azimuthAngle;
-    readonly attribute [Utf16FlyString] Utf16DOMString pointerType;
+    readonly attribute [FlyString] DOMString pointerType;
     readonly attribute boolean isPrimary;
     readonly attribute long persistentDeviceId;
     [SecureContext] sequence<PointerEvent> getCoalescedEvents();
     sequence<PointerEvent> getPredictedEvents();
+};
+
+// https://w3c.github.io/pointerevents/#extensions-to-the-element-interface
+partial interface Element {
+    [ImplementedIn=Rust] undefined setPointerCapture (long pointerId);
+    [ImplementedIn=Rust] undefined releasePointerCapture (long pointerId);
+    [ImplementedIn=Rust] boolean hasPointerCapture (long pointerId);
 };

@@ -11,7 +11,6 @@
 #include <AK/Forward.h>
 #include <LibGfx/Forward.h>
 #include <LibGfx/Matrix.h>
-#include <LibIPC/Forward.h>
 
 namespace Gfx {
 
@@ -37,11 +36,6 @@ public:
         return m_values[0] == 1 && m_values[1] == 0 && m_values[2] == 0 && m_values[3] == 1;
     }
 
-    [[nodiscard]] bool is_identity_or_translation_or_scale() const
-    {
-        return m_values[1] == 0 && m_values[2] == 0;
-    }
-
     void map(float unmapped_x, float unmapped_y, float& mapped_x, float& mapped_y) const;
 
     template<Arithmetic T>
@@ -52,8 +46,6 @@ public:
 
     template<Arithmetic T>
     Rect<T> map(Rect<T> const&) const;
-
-    Quad<float> map_to_quad(Rect<float> const&) const;
 
     [[nodiscard]] ALWAYS_INLINE float a() const { return m_values[0]; }
     [[nodiscard]] ALWAYS_INLINE float b() const { return m_values[1]; }
@@ -67,7 +59,6 @@ public:
     [[nodiscard]] FloatPoint scale() const;
     [[nodiscard]] float x_translation() const;
     [[nodiscard]] float y_translation() const;
-    [[nodiscard]] FloatPoint translation() const;
     [[nodiscard]] float rotation() const;
 
     AffineTransform& scale(float sx, float sy);
@@ -81,9 +72,6 @@ public:
     AffineTransform& rotate_radians(float);
     AffineTransform& skew_radians(float x_radians, float y_radians);
     AffineTransform& multiply(AffineTransform const&);
-
-    float determinant() const;
-    Optional<AffineTransform> inverse() const;
 
     Matrix<4, float> to_matrix() const;
 
@@ -100,13 +88,3 @@ struct AK::Formatter<Gfx::AffineTransform> : Formatter<FormatString> {
         return Formatter<FormatString>::format(builder, "[{} {} {} {} {} {}]"sv, value.a(), value.b(), value.c(), value.d(), value.e(), value.f());
     }
 };
-
-namespace IPC {
-
-template<>
-ErrorOr<void> encode(Encoder&, Gfx::AffineTransform const&);
-
-template<>
-ErrorOr<Gfx::AffineTransform> decode(Decoder&);
-
-}

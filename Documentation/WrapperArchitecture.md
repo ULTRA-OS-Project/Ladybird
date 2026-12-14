@@ -5,9 +5,10 @@ three-layer wrapper model:
 
 1. `Web::Bindings::Wrappable` is the implementation-side base for objects that
    can be reflected into JavaScript.
-2. The WebIDL generator emits `PlatformObject` wrapper classes in
-   `Web::Bindings`. These wrappers hold the implementation object and implement
-   the Web-facing object behavior.
+2. Wrappers are `JS::HostObject`s that hold the implementation object in their
+   wrappable slot. For each interface, the WebIDL generator emits a host class
+   table, whose hooks implement the Web-facing object behavior, and a
+   `create_*_wrapper()` function in `Web::Bindings`.
 3. `Web::Bindings::WrapperWorld` owns wrapper identity for one observable world.
    Wrapping an implementation object means looking up or creating the wrapper in
    the caller's `WrapperWorld`.
@@ -27,19 +28,15 @@ process currently share its `SimilarOriginWindowAgent`, so they also share this
 cell; proper agent-cluster separation is future work (including the same-process
 COOP/`noopener` popup case noted in `PageClient.cpp`).
 
-Non-main worlds are realm-local wrapper-cache cells. The current concrete types
-are `Internal` and `Extension`; each has its own wrapper cache and must not
-share main-world slots. Non-main worlds that may preserve wrappers must be
-explicitly detached before the embedder drops them. The destructor verifies
-this unconditionally, except during `CollectEverything` collection where weak
-wrappable references cannot be walked safely. Wrapping, preserving, or cache
-insertion through a detached world is likewise rejected by unconditional
-`VERIFY`s, including in release builds.
+Non-main worlds are realm-local: a non-main world has one realm. The current
+concrete types are `Internal` and `Extension`; each has its own wrapper cache
+and must not share main-world slots.
 
-`Wrappable` keeps an inline weak main-world wrapper as a fast-path
-representative, but the authoritative cache is the `WrapperWorld` map. This is
-important because the same implementation object can be visible through
-different realms in the same agent without splitting identity. A main-world
+The Rust bindings own the storage of wrappers
+(`Libraries/LibWeb/Bindings/Rust/src/bindings/wrapper.rs`). The wrapper of an
+implementation object in the main world is in an inline weak slot of its
+`Wrappable`, which Rust reads and writes in place. The wrappers of a non-main
+world are in a weak map in the Rust data of the world's realm. A main-world
 wrapper cache hit from a different main-world cell is treated as an invariant
 violation; cross-agent object graphs are not directly shared.
 
@@ -114,13 +111,11 @@ the local wrapper reference, then re-acquires through the implementation object.
 Ordinary wrapper/implementation edges are:
 
 - wrapper to implementation: strong, generated wrapper member;
-- implementation to cached wrapper: weak, through `WrapperWorld` and the
-  inline main-world representative;
-- implementation to preserved wrapper: strong, visited by `Wrappable`.
-
-Pending activity is explicit. Objects such as timers, XHR, WebSocket, and
-ResizeObserver take and release `GC::ActivityRoot`s at their state transitions
-instead of relying on silent GC virtual predicates.
+- implementation to cached wrapper: weak, through the inline main-world slot
+  and the map of a non-main world;
+- implementation to preserved wrapper: strong, visited by `Wrappable` in the
+  main world, and an ephemeron of the implementation in the Rust data of the
+  realm of any other world.
 
 LibGC finalization clears wrapper cache entries before weak pointers are
 observed as live again. Code that depends on weak wrapper caches relies on that
@@ -130,12 +125,14 @@ clear.
 ## Window and Location cross-origin descriptors
 
 Cross-origin property descriptor maps live on the per-world wrapper, not on the
-implementation object. `WindowWrapper` and `LocationWrapper` both follow this
-pattern. Descriptor cache reachability is ordinary wrapper reachability: cached
-descriptor values and accessors are traced through the wrapper, but they are not
-roots, so a wrapper/realm cycle can still be collected when nothing outside the
-cycle reaches it. This removes the need for world serials or detach-time pruning
-of implementation-owned maps.
+implementation object. The Window and Location wrappers both keep theirs in a
+companion cell in the wrapper's host data slot, created on the first
+cross-origin property access and reached through
+`HTML::cross_origin_property_descriptor_map()`. Descriptor cache reachability is
+ordinary wrapper reachability: cached descriptor values and accessors are traced
+through the wrapper, but they are not roots, so a wrapper/realm cycle can still
+be collected when nothing outside the cycle reaches it. This removes the need
+for world serials or detach-time pruning of implementation-owned maps.
 
 Each world's wrapper has its own descriptor map. A descriptor cached for one
 world cannot alias another world's descriptor because it is stored in a
@@ -173,14 +170,13 @@ Keep new wrapper work behind the narrow binding surface:
 - `wrap()`;
 - `impl_from<T>()` / `wrappable_impl()`;
 - `preserve_wrapper()`;
-- `WrapperWorld` caches;
+- the wrapper caches of the worlds;
 - the generated root wrapper's implementation member.
 
 Do not add ad-hoc implementation-pointer plumbing or new GC-specific liveness
 side channels outside that surface. When non-GC implementation objects arrive,
 the migration points are the generated implementation handle, weak
-implementation-to-wrapper caches, preserved-wrapper roots, and the current
-`ActivityRoot` model.
+implementation-to-wrapper caches, and preserved-wrapper roots.
 
 ## Testing wrapper and GC behavior (mandatory rules)
 

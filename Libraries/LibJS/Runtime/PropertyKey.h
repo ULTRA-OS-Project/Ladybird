@@ -9,14 +9,20 @@
 
 #include <AK/CharacterTypes.h>
 #include <AK/Utf16FlyString.h>
+#include <AK/kmalloc.h>
 #include <LibJS/Runtime/Completion.h>
 #include <LibJS/Runtime/PrimitiveString.h>
 #include <LibJS/Runtime/Symbol.h>
 
 namespace JS {
 
+// The Rust runtime's property keys have exactly these bits, so a PropertyKey crosses the embedding ABI as a
+// JSPropertyKey unchanged, and a string key names the same property on both sides of it because AK interns fly
+// strings process-wide.
 class PropertyKey {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     enum class StringMayBeNumber {
         Yes,
         No,
@@ -212,8 +218,11 @@ template<>
 struct Traits<JS::PropertyKey> : public DefaultTraits<JS::PropertyKey> {
     static unsigned hash(JS::PropertyKey const& name)
     {
-        if (name.is_string())
+        if (name.is_string()) {
+            if (name.as_string().has_short_ascii_storage())
+                return u64_hash(name.as_string().raw_identity());
             return name.as_string().hash();
+        }
         if (name.is_symbol())
             return ptr_hash(name.as_symbol());
         if (name.is_number())

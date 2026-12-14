@@ -11,10 +11,8 @@
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGFEGaussianBlurElement);
-
-SVGFEGaussianBlurElement::SVGFEGaussianBlurElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGElement(document, qualified_name)
+SVGFEGaussianBlurElement::SVGFEGaussianBlurElement(DOM::RustMadePrefix prefix)
+    : SVGElement(prefix)
 {
 }
 
@@ -30,7 +28,7 @@ void SVGFEGaussianBlurElement::visit_edges(Cell::Visitor& visitor)
 GC::Ref<SVGAnimatedString> SVGFEGaussianBlurElement::in1()
 {
     if (!m_in1)
-        m_in1 = SVGAnimatedString::create(*this, DOM::QualifiedName { AttributeNames::in, OptionalNone {}, OptionalNone {} });
+        m_in1 = SVGAnimatedString::create(*this, AttributeNames::in);
 
     return *m_in1;
 }
@@ -39,7 +37,7 @@ GC::Ref<SVGAnimatedString> SVGFEGaussianBlurElement::in1()
 GC::Ref<SVGAnimatedNumber> SVGFEGaussianBlurElement::std_deviation_x()
 {
     if (!m_std_deviation_x) {
-        m_std_deviation_x = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::stdDeviation, OptionalNone {}, OptionalNone {} }, 0.f,
+        m_std_deviation_x = SVGAnimatedNumber::create(*this, AttributeNames::stdDeviation, 0.f,
             SVGAnimatedNumber::SupportsSecondValue::Yes, SVGAnimatedNumber::ValueRepresented::First);
     }
     return *m_std_deviation_x;
@@ -49,16 +47,21 @@ GC::Ref<SVGAnimatedNumber> SVGFEGaussianBlurElement::std_deviation_x()
 GC::Ref<SVGAnimatedNumber> SVGFEGaussianBlurElement::std_deviation_y()
 {
     if (!m_std_deviation_y) {
-        m_std_deviation_y = SVGAnimatedNumber::create(*this, DOM::QualifiedName { AttributeNames::stdDeviation, OptionalNone {}, OptionalNone {} }, 0.f,
+        m_std_deviation_y = SVGAnimatedNumber::create(*this, AttributeNames::stdDeviation, 0.f,
             SVGAnimatedNumber::SupportsSecondValue::Yes, SVGAnimatedNumber::ValueRepresented::Second);
     }
     return *m_std_deviation_y;
 }
 
-GC::Ref<SVGAnimatedEnumeration> SVGFEGaussianBlurElement::edge_mode() const
+// https://drafts.fxtf.org/filter-effects/#dom-svgfegaussianblurelement-edgemode
+GC::Ref<SVGAnimatedEnumeration> SVGFEGaussianBlurElement::edge_mode()
 {
-    // FIXME: Resolve the actual value from AttributeNames::edgeMode.
-    return SVGAnimatedEnumeration::create(0);
+    static constexpr Array keywords {
+        SVGAnimatedEnumeration::Keyword { "duplicate"sv, SVG_EDGEMODE_DUPLICATE },
+        SVGAnimatedEnumeration::Keyword { "wrap"sv, SVG_EDGEMODE_WRAP },
+        SVGAnimatedEnumeration::Keyword { "none"sv, SVG_EDGEMODE_NONE },
+    };
+    return svg_animated_enumeration_for_attribute(AttributeNames::edgeMode, keywords, SVG_EDGEMODE_NONE);
 }
 
 }

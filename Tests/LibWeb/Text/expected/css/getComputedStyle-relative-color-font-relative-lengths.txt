@@ -1,0 +1,8 @@
+box color: color(srgb 0.117647 0.078431 0.117647)
+box border-top-color: color(srgb 0.196078 0.078431 0.117647)
+box background-color: color(srgb 0.117647 0.196078 0.117647)
+box outline-color: color(srgb 0.117647 0.078431 0.27451)
+boxless color: color(srgb 0.117647 0.078431 0.117647)
+boxless border-top-color: color(srgb 0.196078 0.078431 0.117647)
+boxless background-color: color(srgb 0.117647 0.196078 0.117647)
+boxless outline-color: color(srgb 0.117647 0.078431 0.27451)

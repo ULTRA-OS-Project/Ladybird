@@ -1,19 +1,17 @@
 AccumulatedVisualContext Tree:
-  [0] transform=[1,0,0,1,0,0] origin=(0,0) (ViewportPaintable(Viewport<#document>))
-    [1] scroll (PaintableWithLines(BlockContainer<PRE>#out))
+  spatial:
+    [s0] transform=[1,0,0,1,0,0] origin=(0,0) (Viewport<#document>)
+      [s1] scroll (Viewport<#document>)
+  effects:
+    [e0 in s0] effects=[]
+
+Layers (for a window server that shows tiles and filters what is below layers):
+  [L0] base space=viewport
 
 DisplayList:
-SaveLayer@0
-  CompositorWheelHitTestTarget@0 target_scroll_node_index=0 rect=[0,0 800x600]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=0 rect=[0,0 800x37]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=0 rect=[8,8 784x16]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=0 rect=[8,8 784x16]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=0 rect=[8,8 27.15625x16]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=0 rect=[43.15625,8 27.640625x16]
-  DrawGlyphRun@1 rect=[8,8 28x16] translation=[8,20.796875] color=rgb(0, 0, 0)
-  DrawLine@1 from=[8,24] to=[35,24] color=rgb(0, 0, 0) thickness=2 style=Solid
-  DrawGlyphRun@1 rect=[35,8 8x16] translation=[35.15625,20.796875] color=rgb(0, 0, 0)
-  DrawGlyphRun@1 rect=[43,8 28x16] translation=[43.15625,20.796875] color=rgb(0, 0, 0)
-  DrawLine@1 from=[43,27] to=[71,27] color=rgb(0, 0, 0) thickness=2 style=Solid
-Restore@0
+L0 FillRect@s1/e0 rect=[8,23 27x2] color=rgb(0, 0, 0) owner=BlockContainer<DIV> phase=text-fragment
+L0 DrawGlyphRun@s1/e0 font_id=font1 glyphs=3 rect=[8,8 28x16] glyph_bounding_rect=[8,8 30x15] translation=[8,21] color=rgb(0, 0, 0) text="foo" owner=BlockContainer<DIV> phase=text-fragment
+L0 DrawGlyphRun@s1/e0 font_id=font1 glyphs=1 rect=[35,8 9x16] glyph_bounding_rect=[35,8 13x15] translation=[35.15625,21] color=rgb(0, 0, 0) text=" " owner=BlockContainer<DIV> phase=text-fragment
+L0 FillRect@s1/e0 rect=[43,26 28x2] color=rgb(0, 0, 0) owner=BlockContainer<DIV> phase=text-fragment
+L0 DrawGlyphRun@s1/e0 font_id=font1 glyphs=3 rect=[43,8 28x16] glyph_bounding_rect=[43,8 32x15] translation=[43.15625,21] color=rgb(0, 0, 0) text="bar" owner=BlockContainer<DIV> phase=text-fragment
 

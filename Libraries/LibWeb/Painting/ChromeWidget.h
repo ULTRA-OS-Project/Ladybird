@@ -7,32 +7,55 @@
 #pragma once
 
 #include <AK/Badge.h>
-#include <AK/EnumBits.h>
+#include <AK/HashMap.h>
 #include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
 #include <AK/Utf16FlyString.h>
-#include <AK/WeakPtr.h>
 #include <AK/Weakable.h>
 #include <LibGC/Cell.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/PixelUnits.h>
-
-namespace Web {
-
-struct ChromeMetrics;
-
-}
+#include <LibWeb/Layout/NodeArena.h>
+#include <LibWeb/Painting/Scrolling.h>
+#include <LibWebCommon/PixelUnits.h>
 
 namespace Web::Painting {
 
 enum class MouseAction : u8 {
-    None = 0,
-    CaptureInput = 1 << 0,
-    SwallowEvent = 1 << 1,
+    None,
+    CaptureInput,
 };
 
-AK_ENUM_BITWISE_OPERATORS(MouseAction);
+enum class ChromeWidgetKind : u8 {
+    None,
+    ResizeHandle,
+    HorizontalScrollbar,
+    VerticalScrollbar,
+};
+
+struct PhysicalResizeAxes {
+    bool horizontal;
+    bool vertical;
+};
+
+PhysicalResizeAxes physical_resize_axes(Layout::Node const&);
+
+class ResizeHandle;
+
+// The compositor takes the pointer input of scrollbars, so the resize handle is the only chrome widget the main thread
+// keeps.
+class ChromeWidgetRegistry : public RefCounted<ChromeWidgetRegistry> {
+public:
+    ChromeWidgetRegistry();
+    ~ChromeWidgetRegistry();
+
+    NonnullRefPtr<ResizeHandle> get_or_create_resize_handle(Layout::NodeArena&, Compositing::RustFFI::NodeSlotId);
+    void drop_widgets_for_slot(Compositing::RustFFI::NodeSlotId);
+    void clear();
+
+private:
+    HashMap<u32, NonnullRefPtr<ResizeHandle>> m_resize_handles;
+};
 
 class ChromeWidget
     : public RefCounted<ChromeWidget>
@@ -40,25 +63,25 @@ class ChromeWidget
 public:
     virtual ~ChromeWidget() = default;
 
-    virtual bool contains(CSSPixelPoint, ChromeMetrics const&) const = 0;
     virtual MouseAction handle_pointer_event(Utf16FlyString const& type, unsigned button, CSSPixelPoint visual_viewport_position) = 0;
-    virtual void mouse_enter() = 0;
-    virtual void mouse_leave() = 0;
 
     virtual Optional<CSS::CursorPredefined> cursor() const { return {}; }
 
-protected:
-    explicit ChromeWidget(Paintable&);
+    void visit_edges(GC::Cell::Visitor& visitor) const { m_arena->visit_edges(visitor); }
 
-    RefPtr<Paintable> paintable() const;
+protected:
+    ChromeWidget(Layout::NodeArena&, Compositing::RustFFI::NodeSlotId);
+
+    Layout::Node* layout_node() const;
 
 private:
-    friend class Paintable;
+    friend class ChromeWidgetRegistry;
 
-    void detach_from_paintable(Badge<Paintable>);
-    virtual void did_detach_from_paintable() { }
+    void detach(Badge<ChromeWidgetRegistry>);
+    virtual void did_detach() { }
 
-    WeakPtr<Paintable> m_paintable;
+    NonnullRefPtr<Layout::NodeArena> m_arena;
+    Compositing::RustFFI::NodeSlotId m_slot;
 };
 
 }

@@ -547,45 +547,6 @@ static Color color_from_linear_srgb(ColorComponents const& linear)
         clamp(lroundf(srgb.alpha() * 255.0f), 0, 255));
 }
 
-Color Color::from_linear_srgb(float red, float green, float blue, float alpha)
-{
-    return color_from_linear_srgb({ red, green, blue, alpha });
-}
-
-Color Color::from_linear_display_p3(float r, float g, float b, float alpha)
-{
-    auto xyz = linear_display_p3_to_xyz65({ r, g, b, alpha });
-    return from_xyz65(xyz[0], xyz[1], xyz[2], xyz.alpha());
-}
-
-// https://www.w3.org/TR/css-color-4/#predefined-a98-rgb
-Color Color::from_a98rgb(float r, float g, float b, float alpha)
-{
-    auto xyz = a98rgb_to_xyz65({ r, g, b, alpha });
-    return from_xyz65(xyz[0], xyz[1], xyz[2], xyz.alpha());
-}
-
-// https://www.w3.org/TR/css-color-4/#predefined-a98-rgb
-Color Color::from_display_p3(float r, float g, float b, float alpha)
-{
-    auto linear = display_p3_to_linear_display_p3({ r, g, b, alpha });
-    return from_linear_display_p3(linear[0], linear[1], linear[2], linear.alpha());
-}
-
-// https://www.w3.org/TR/css-color-4/#predefined-prophoto-rgb
-Color Color::from_pro_photo_rgb(float r, float g, float b, float alpha)
-{
-    auto xyz = pro_photo_rgb_to_xyz50({ r, g, b, alpha });
-    return from_xyz50(xyz[0], xyz[1], xyz[2], xyz.alpha());
-}
-
-// https://www.w3.org/TR/css-color-4/#predefined-rec2020
-Color Color::from_rec2020(float r, float g, float b, float alpha)
-{
-    auto xyz = rec2020_to_xyz65({ r, g, b, alpha });
-    return from_xyz65(xyz[0], xyz[1], xyz[2], xyz.alpha());
-}
-
 Color Color::from_xyz50(float x, float y, float z, float alpha)
 {
     auto linear = xyz50_to_linear_srgb({ x, y, z, alpha });
@@ -624,17 +585,7 @@ ErrorOr<void> AK::Formatter<Gfx::Color>::format(FormatBuilder& builder, Gfx::Col
     return Formatter<StringView>::format(builder, value.to_byte_string());
 }
 
-ErrorOr<void> AK::Formatter<Gfx::YUV>::format(FormatBuilder& builder, Gfx::YUV value)
-{
-    return Formatter<FormatString>::format(builder, "{} {} {}"sv, value.y, value.u, value.v);
-}
-
 ErrorOr<void> AK::Formatter<Gfx::HSV>::format(FormatBuilder& builder, Gfx::HSV value)
 {
     return Formatter<FormatString>::format(builder, "{} {} {}"sv, value.hue, value.saturation, value.value);
-}
-
-ErrorOr<void> AK::Formatter<Gfx::Oklab>::format(FormatBuilder& builder, Gfx::Oklab value)
-{
-    return Formatter<FormatString>::format(builder, "{} {} {}"sv, value.L, value.a, value.b);
 }

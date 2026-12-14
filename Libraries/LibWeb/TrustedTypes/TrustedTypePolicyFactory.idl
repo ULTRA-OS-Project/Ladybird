@@ -1,22 +1,26 @@
+// https://w3c.github.io/trusted-types/dist/spec/#extensions-to-the-windoworworkerglobalscope-interface
+partial interface mixin WindowOrWorkerGlobalScope {
+    [ImplementedIn=Rust, ReturnsJSValue] readonly attribute TrustedTypePolicyFactory trustedTypes;
+};
+
 // https://w3c.github.io/trusted-types/dist/spec/#trustedtypepolicyfactory
-[Exposed=(Window,Worker)]
+[Exposed=(Window,Worker), ImplementedIn=Rust]
 interface TrustedTypePolicyFactory {
-    [NeedsCallerRealm]
     TrustedTypePolicy createPolicy(
-        Utf16DOMString policyName, optional TrustedTypePolicyOptions policyOptions = {});
+        DOMString policyName, optional TrustedTypePolicyOptions policyOptions = {});
     boolean isHTML(any value);
     boolean isScript(any value);
     boolean isScriptURL(any value);
     readonly attribute TrustedHTML emptyHTML;
     readonly attribute TrustedScript emptyScript;
-    Utf16DOMString? getAttributeType(
-        [Utf16FlyString] Utf16DOMString tagName,
-        [Utf16FlyString] Utf16DOMString attribute,
-        optional [Utf16FlyString] Utf16DOMString? elementNs = "",
-        optional [Utf16FlyString] Utf16DOMString? attrNs = "");
-    Utf16DOMString? getPropertyType(
-        [Utf16FlyString] Utf16DOMString tagName,
-        [Utf16FlyString] Utf16DOMString property,
-        optional [Utf16FlyString] Utf16DOMString? elementNs = "");
+    DOMString? getAttributeType(
+        DOMString tagName,
+        DOMString attribute,
+        optional DOMString? elementNs = "",
+        optional DOMString? attrNs = "");
+    DOMString? getPropertyType(
+        DOMString tagName,
+        DOMString property,
+        optional DOMString? elementNs = "");
     readonly attribute TrustedTypePolicy? defaultPolicy;
 };

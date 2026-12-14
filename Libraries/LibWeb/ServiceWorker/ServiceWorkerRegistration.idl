@@ -1,5 +1,5 @@
 // https://w3c.github.io/ServiceWorker/#serviceworkerregistration-interface
-[SecureContext, Exposed=(Window,Worker)]
+[SecureContext, Exposed=(Window,Worker), Experimental, ImplementedIn=Rust]
 interface ServiceWorkerRegistration : EventTarget {
     readonly attribute ServiceWorker? installing;
     readonly attribute ServiceWorker? waiting;
@@ -7,7 +7,7 @@ interface ServiceWorkerRegistration : EventTarget {
     [FIXME, SameObject] readonly attribute NavigationPreloadManager navigationPreload;
 
     readonly attribute USVString scope;
-    [ImplementedAs=update_via_cache] readonly attribute ServiceWorkerUpdateViaCache updateViaCache;
+    readonly attribute ServiceWorkerUpdateViaCache updateViaCache;
 
     [FIXME, NewObject] Promise<undefined> update();
     [FIXME, NewObject] Promise<boolean> unregister();

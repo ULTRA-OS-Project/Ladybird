@@ -15,15 +15,14 @@
 
 namespace Requests {
 
+// A message this size or larger crosses between WebContent and RequestServer in shared memory, in either direction —
+// since a single IPC message can't carry more than IPC::MAX_MESSAGE_PAYLOAD_SIZE.
+static constexpr size_t WEBSOCKET_SHARED_MEMORY_THRESHOLD = 16 * MiB;
+
 class RequestClient;
 
 class WebSocket : public RefCounted<WebSocket> {
 public:
-    struct CertificateAndKey {
-        ByteString certificate;
-        ByteString key;
-    };
-
     struct Message {
         ByteBuffer data;
         bool is_text { false };
@@ -61,16 +60,16 @@ public:
 
     Function<void()> on_open;
     Function<void(Message)> on_message;
+    Function<void(u64 message_byte_count)> on_message_bytes_transmitted;
     Function<void(Error)> on_error;
     Function<void(u16 code, ByteString reason, bool was_clean)> on_close;
     Function<void()> on_ready_state_change;
-    Function<CertificateAndKey()> on_certificate_requested;
 
     void did_open(Badge<RequestClient>);
     void did_receive(Badge<RequestClient>, ByteBuffer, bool);
+    void did_transmit(Badge<RequestClient>, u64 message_byte_count);
     void did_error(Badge<RequestClient>, i32);
     void did_close(Badge<RequestClient>, u16, ByteString, bool);
-    void did_request_certificates(Badge<RequestClient>);
     void detach_from_client(Badge<RequestClient>);
 
 private:

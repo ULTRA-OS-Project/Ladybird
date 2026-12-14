@@ -27,7 +27,6 @@ from Utils.webidl_parser import OperationParameter
 
 class ContainedStorageType(Enum):
     Vector = "Vector"
-    ConservativeVector = "GC::ConservativeVector"
     RootVector = "GC::RootVector"
 
 
@@ -96,6 +95,11 @@ def idl_implementation_cpp_name(identifier: IDLNamed) -> str:
     return identifier.extended_attributes.get("ImplementedAs", idl_identifier_cpp_name(identifier))
 
 
+def static_utf16_fly_string(variable_name: str, string: str) -> str:
+    # Names longer than a short string would otherwise be interned again every time the generated code runs.
+    return f'static auto const& {variable_name} = *new Utf16FlyString("{string}"_utf16_fly_string);'
+
+
 def is_optional_without_default(member: DictionaryMemberOrAttribute) -> bool:
     return isinstance(member, DictionaryMember) and not member.required and member.default_value is None
 
@@ -123,32 +127,19 @@ def is_string_type(type_name: str) -> bool:
         "DOMString",
         "USVString",
         "ByteString",
-        "Utf16CSSOMString",
-        "Utf16DOMString",
-        "Utf16USVString",
     )
 
 
 def cpp_type_name_for_string(type_name: str, extended_attributes: Optional[dict[str, str]] = None) -> str:
-    is_fly_string = extended_attributes is not None and (
-        "FlyString" in extended_attributes or "Utf16FlyString" in extended_attributes
-    )
-    if type_name in (
-        "CSSOMString",
-        "DOMString",
-        "USVString",
-        "Utf16CSSOMString",
-        "Utf16DOMString",
-        "Utf16USVString",
-    ):
-        return "Utf16FlyString" if is_fly_string else "Utf16String"
-    return "FlyString" if is_fly_string else "String"
+    if type_name == "ByteString":
+        return "String"
+
+    is_fly_string = extended_attributes is not None and "FlyString" in extended_attributes
+    return "Utf16FlyString" if is_fly_string else "Utf16String"
 
 
 def add_include_for_string_cpp_type(cpp_type_name: str, includes: GeneratedIncludes) -> None:
-    if cpp_type_name == "FlyString":
-        includes.add("AK/FlyString.h")
-    elif cpp_type_name == "Utf16FlyString":
+    if cpp_type_name == "Utf16FlyString":
         includes.add("AK/Utf16FlyString.h")
     elif cpp_type_name == "Utf16String":
         includes.add("AK/Utf16String.h")
@@ -195,9 +186,7 @@ def add_include_for_contained_storage_type(
     contained_storage_type: ContainedStorageType,
     includes: GeneratedIncludes,
 ) -> None:
-    if contained_storage_type is ContainedStorageType.ConservativeVector:
-        includes.add("LibGC/ConservativeVector.h")
-    elif contained_storage_type is ContainedStorageType.RootVector:
+    if contained_storage_type is ContainedStorageType.RootVector:
         includes.add("LibGC/RootVector.h")
     else:
         includes.add("AK/Vector.h")
@@ -238,7 +227,7 @@ def type_contains_gc_like_value(context: GenerationContext, idl_type: IDLType) -
 
 def contained_storage_type_for_aggregate_type(context: GenerationContext, idl_type: IDLType) -> ContainedStorageType:
     if type_contains_gc_like_value(context, idl_type):
-        return ContainedStorageType.ConservativeVector
+        return ContainedStorageType.RootVector
     return ContainedStorageType.Vector
 
 
@@ -331,14 +320,6 @@ def cpp_type_for_non_nullable_idl_type(
         if type_name == "record":
             key_cpp_type = cpp_type_for_idl_type_details(idl_type.parameters[0], context)
             value_cpp_type = cpp_type_for_idl_type_details(idl_type.parameters[1], context)
-            if (
-                key_cpp_type.contained_storage_type == ContainedStorageType.ConservativeVector
-                or value_cpp_type.contained_storage_type == ContainedStorageType.ConservativeVector
-            ):
-                return CppType(
-                    f"GC::ConservativeHashMap<{key_cpp_type.name}, {value_cpp_type.name}>",
-                    ContainedStorageType.ConservativeVector,
-                )
             if (
                 key_cpp_type.contained_storage_type == ContainedStorageType.RootVector
                 or value_cpp_type.contained_storage_type == ContainedStorageType.RootVector
@@ -477,9 +458,7 @@ def add_header_includes_for_idl_type(
             return
         if idl_type.name == "record":
             cpp_type = cpp_type_for_idl_type_details(idl_type, context)
-            if cpp_type.contained_storage_type is ContainedStorageType.ConservativeVector:
-                includes.add("LibGC/ConservativeHashMap.h")
-            elif cpp_type.contained_storage_type is ContainedStorageType.RootVector:
+            if cpp_type.contained_storage_type is ContainedStorageType.RootVector:
                 includes.add("LibGC/RootHashMap.h")
             else:
                 includes.add("AK/HashMap.h")
@@ -506,7 +485,7 @@ def add_header_includes_for_idl_type(
         "long long",
         "unsigned long long",
     ):
-        includes.add("LibWeb/WebIDL/Types.h")
+        includes.add("LibWebCommon/WebIDL/Types.h")
         return
     if is_string_type(type_name):
         add_include_for_string_cpp_type(cpp_type_name_for_string(type_name), includes)

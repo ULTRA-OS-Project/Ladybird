@@ -1,0 +1,7 @@
+// https://drafts.fxtf.org/filter-effects/#InterfaceSVGFEPointLightElement
+[Exposed=Window]
+interface SVGFEPointLightElement : SVGElement {
+    [ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedNumber x;
+    [ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedNumber y;
+    [ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedNumber z;
+};

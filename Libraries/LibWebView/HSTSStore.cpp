@@ -18,14 +18,19 @@ static constexpr u32 HSTS_SCHEMA_BASELINE_VERSION = 1u;
 
 ErrorOr<Database::MigrationOutcome> HSTSStore::migrate_schema(Database::Database& database, Database::MigrationMode mode)
 {
-    Array<Database::Migration, 1> migrations { {
-        { .version = HSTS_SCHEMA_BASELINE_VERSION, .sql = "CREATE TABLE IF NOT EXISTS HSTSPolicies ("
-                                                          "    domain TEXT PRIMARY KEY,"
-                                                          "    expiry_time INTEGER NOT NULL,"
-                                                          "    include_sub_domains BOOLEAN NOT NULL,"
-                                                          "    last_observed_time INTEGER NOT NULL"
-                                                          ");"sv },
-    } };
+    auto migrations = to_array<Database::Migration>({
+        {
+            .version = HSTS_SCHEMA_BASELINE_VERSION,
+            .sql = R"#(
+                CREATE TABLE IF NOT EXISTS HSTSPolicies (
+                    domain TEXT PRIMARY KEY,
+                    expiry_time INTEGER NOT NULL,
+                    include_sub_domains BOOLEAN NOT NULL,
+                    last_observed_time INTEGER NOT NULL
+                );
+           )#"sv,
+        },
+    });
 
     return database.migrate("HSTSPolicies"sv, migrations, mode);
 }
@@ -56,13 +61,28 @@ HSTSStore::HSTSStore(Optional<PersistedStorage> persisted_storage)
     m_transient_storage.set_policies(move(policies));
 
     m_persisted_storage->synchronization_timer = Core::Timer::create_repeating(
-        static_cast<int>(DATABASE_SYNCHRONIZATION_TIMER.to_milliseconds()),
+        DATABASE_SYNCHRONIZATION_TIMER,
         [this]() {
-            for (auto const& it : m_transient_storage.take_dirty_policies())
-                m_persisted_storage->insert_policy(it.key, it.value);
+            // A write that fails, e.g. while another process holds the database's lock, leaves its policy and the ones
+            // not yet written dirty, and the expired policies in the database, for the next synchronization to try
+            // again. Each write would wait out the busy timeout, so this one stops at the first failure.
+            bool write_failed = false;
+            for (auto& [domain, policy] : m_transient_storage.take_dirty_policies()) {
+                if (!write_failed) {
+                    auto result = m_persisted_storage->insert_policy(domain, policy);
+                    if (!result.is_error())
+                        continue;
+                    dbgln("Failed to save HSTS policies: {}", result.error());
+                    write_failed = true;
+                }
+                m_transient_storage.restore_dirty_policy(domain, policy);
+            }
 
             auto now = m_transient_storage.purge_expired_policies();
-            m_persisted_storage->database.execute_statement(m_persisted_storage->statements.delete_expired, {}, now.milliseconds_since_epoch());
+            if (write_failed)
+                return;
+            if (auto result = m_persisted_storage->database->try_execute_statement(m_persisted_storage->statements.delete_expired, {}, now.milliseconds_since_epoch()); result.is_error())
+                dbgln("Failed to delete expired HSTS policies: {}", result.error());
         });
     m_persisted_storage->synchronization_timer->start();
 }
@@ -154,6 +174,12 @@ void HSTSStore::TransientStorage::set_policies(Policies policies)
     purge_expired_policies();
 }
 
+void HSTSStore::TransientStorage::restore_dirty_policy(String const& domain, StoredPolicy const& policy)
+{
+    // A policy that changed again since it was taken is dirty already, and in its newer state.
+    m_dirty_policies.ensure(domain, [&] { return policy; });
+}
+
 void HSTSStore::TransientStorage::set_policy(String const& domain, StoredPolicy const& policy)
 {
     auto now = UnixDateTime::now();
@@ -206,23 +232,24 @@ UnixDateTime HSTSStore::TransientStorage::purge_expired_policies()
     return now;
 }
 
-void HSTSStore::PersistedStorage::insert_policy(String const& domain, StoredPolicy const& policy)
+ErrorOr<void> HSTSStore::PersistedStorage::insert_policy(String const& domain, StoredPolicy const& policy)
 {
-    database.execute_statement(statements.insert_policy, {}, domain, policy.expiry, policy.include_sub_domains, policy.last_observed_time);
+    return database->try_execute_statement(statements.insert_policy, {}, domain, policy.expiry, policy.include_sub_domains, policy.last_observed_time);
 }
 
 HSTSStore::TransientStorage::Policies HSTSStore::PersistedStorage::select_all_policies()
 {
     TransientStorage::Policies policies;
 
-    database.execute_statement(statements.select_all_policies, [&](auto row) {
-        auto domain = database.result_column<String>(row, 0);
+    database->execute_statement(statements.select_all_policies, [&](auto row) -> ErrorOr<void> {
+        auto domain = database->result_column<String>(row, 0);
         StoredPolicy stored_policy {
-            .expiry = database.result_column<UnixDateTime>(row, 1),
-            .include_sub_domains = database.result_column<bool>(row, 2),
-            .last_observed_time = database.result_column<UnixDateTime>(row, 3),
+            .expiry = database->result_column<UnixDateTime>(row, 1),
+            .include_sub_domains = database->result_column<bool>(row, 2),
+            .last_observed_time = database->result_column<UnixDateTime>(row, 3),
         };
         policies.set(move(domain), stored_policy);
+        return {};
     });
 
     return policies;

@@ -6,15 +6,32 @@
 
 #include <UI/Qt/MacWindow.h>
 
+#include <AK/ScopeGuard.h>
+#include <AK/Vector.h>
 #include <LibGfx/Color.h>
 #include <LibGfx/Point.h>
+#include <LibGfx/Size.h>
 #include <QAbstractNativeEventFilter>
+#include <QApplication>
+#include <QColor>
 #include <QCoreApplication>
+#include <QDrag>
+#include <QGuiApplication>
+#include <QMargins>
+#include <QMetaObject>
+#include <QMouseEvent>
+#include <QPointer>
+#include <QWheelEvent>
 #include <QWidget>
+#include <QWindow>
 #include <UI/Qt/WebContentView.h>
+#include <qpa/qplatformwindow_p.h>
 
 #import <Cocoa/Cocoa.h>
-#import <UI/AppKit/Utilities/DictionaryLookup.h>
+#import <IOSurface/IOSurface.h>
+#import <QuartzCore/QuartzCore.h>
+#import <UI/Qt/DictionaryLookup.h>
+#import <dlfcn.h>
 #import <objc/runtime.h>
 
 @interface LadybirdWindowControlOffsetObserver : NSObject
@@ -29,6 +46,7 @@
 
 - (instancetype)initWithWindow:(NSWindow*)window xOffset:(int)x_offset yOffset:(int)y_offset;
 - (void)applyWindowControlOffsets;
+- (void)updateTargetOriginForButton:(NSButton*)button;
 - (void)scheduleWindowControlOffsetUpdate:(NSButton*)button;
 - (void)windowControlFrameDidChange:(NSNotification*)notification;
 - (void)windowDidResize:(NSNotification*)notification;
@@ -48,14 +66,19 @@
 
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowDidResize:) name:NSWindowDidResizeNotification object:window];
 
+    // NB: Lay out the title bar now, so the controls are in their default place to offset them from, and move them
+    //     right away. Before a window is first shown, this keeps it from ever appearing with its controls unmoved.
+    [window.contentView.superview layoutSubtreeIfNeeded];
+
     constexpr NSWindowButton button_types[] = { NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton };
     for (size_t i = 0; i < std::size(button_types); ++i) {
         auto* button = [window standardWindowButton:button_types[i]];
         m_buttons[i] = [button retain];
         button.postsFrameChangedNotifications = YES;
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowControlFrameDidChange:) name:NSViewFrameDidChangeNotification object:button];
-        [self scheduleWindowControlOffsetUpdate:button];
+        [self updateTargetOriginForButton:button];
     }
+    [self applyWindowControlOffsets];
 
     return self;
 }
@@ -73,11 +96,12 @@
     m_is_applying_offset = true;
     for (size_t i = 0; i < std::size(m_buttons); ++i)
         [m_buttons[i] setFrameOrigin:m_target_origins[i]];
+    [m_buttons[0].superview updateTrackingAreas];
     m_is_applying_offset = false;
     m_update_scheduled = false;
 }
 
-- (void)scheduleWindowControlOffsetUpdate:(NSButton*)button
+- (void)updateTargetOriginForButton:(NSButton*)button
 {
     for (size_t i = 0; i < std::size(m_buttons); ++i) {
         if (m_buttons[i] != button)
@@ -89,6 +113,11 @@
         m_target_origins[i] = origin;
         break;
     }
+}
+
+- (void)scheduleWindowControlOffsetUpdate:(NSButton*)button
+{
+    [self updateTargetOriginForButton:button];
 
     if (m_update_scheduled)
         return;
@@ -115,23 +144,22 @@
 
 @end
 
+@interface LadybirdShadowView : NSView
+@end
+
+@implementation LadybirdShadowView
+
+- (NSView*)hitTest:(NSPoint)point
+{
+    return nil;
+}
+
+@end
+
 namespace Ladybird {
 
 static NSEvent* s_latest_window_drag_event;
 static NSInteger s_last_pressure_stage;
-
-static Gfx::Color ns_color_to_gfx_color(NSColor* color)
-{
-    auto* rgb_color = [color colorUsingColorSpace:NSColorSpace.genericRGBColorSpace];
-    if (rgb_color != nil)
-        return {
-            static_cast<u8>([rgb_color redComponent] * 255),
-            static_cast<u8>([rgb_color greenComponent] * 255),
-            static_cast<u8>([rgb_color blueComponent] * 255),
-            static_cast<u8>([rgb_color alphaComponent] * 255)
-        };
-    return {};
-}
 
 static bool is_window_drag_on_gesture_enabled()
 {
@@ -190,33 +218,38 @@ static NSPoint widget_position_to_ns_point(QWidget& widget, Gfx::IntPoint positi
     return point;
 }
 
-static Optional<Gfx::IntPoint> widget_position_for_appkit_event(QWidget& widget, NSEvent* event)
+static Optional<QPointF> widget_point_at(QWidget& widget, NSPoint location_in_window)
 {
     auto* view = reinterpret_cast<NSView*>(widget.winId());
-    if (!view || !event.window)
+    if (!view)
         return {};
 
-    auto point = [view convertPoint:event.locationInWindow fromView:nil];
+    auto point = [view convertPoint:location_in_window fromView:nil];
     if (![view isFlipped])
         point.y = NSHeight(view.bounds) - point.y;
+    return QPointF { point.x, point.y };
+}
+
+static Optional<Gfx::IntPoint> widget_position_at(QWidget& widget, NSPoint location_in_window)
+{
+    auto point = widget_point_at(widget, location_in_window);
+    if (!point.has_value())
+        return {};
 
     auto device_pixel_ratio = widget.devicePixelRatioF();
     return Gfx::IntPoint {
-        static_cast<int>(point.x * device_pixel_ratio),
-        static_cast<int>(point.y * device_pixel_ratio),
+        static_cast<int>(point->x() * device_pixel_ratio),
+        static_cast<int>(point->y() * device_pixel_ratio),
     };
 }
 
-static WebContentView* web_content_view_for_appkit_event(NSEvent* event)
+static WebContentView* web_content_view_at(NSWindow* window, NSPoint location_in_window)
 {
-    if (!event.window)
-        return nullptr;
-
-    auto* content_view = event.window.contentView;
+    auto* content_view = window.contentView;
     if (!content_view)
         return nullptr;
 
-    auto point = [content_view convertPoint:event.locationInWindow fromView:nil];
+    auto point = [content_view convertPoint:location_in_window fromView:nil];
     for (auto* view = [content_view hitTest:point]; view; view = view.superview) {
         auto* widget = QWidget::find(reinterpret_cast<WId>(view));
         if (!widget)
@@ -228,52 +261,231 @@ static WebContentView* web_content_view_for_appkit_event(NSEvent* event)
     return nullptr;
 }
 
-static bool should_perform_dictionary_lookup_for_event(NSEvent* event)
+static bool look_up_selected_text_at(NSWindow* window, NSPoint location_in_window)
 {
-    if (!event)
-        return false;
-
-    switch (event.type) {
-    case NSEventTypeQuickLook:
-        return true;
-    case NSEventTypePressure: {
-        auto stage = event.stage;
-        auto should_lookup = s_last_pressure_stage == 1
-            && stage == 2
-            && [[NSUserDefaults standardUserDefaults] integerForKey:@"com.apple.trackpad.forceClick"] == 1;
-        s_last_pressure_stage = stage;
-        return should_lookup;
-    }
-    default:
-        return false;
-    }
-}
-
-static bool perform_dictionary_lookup_for_event(NSEvent* event)
-{
-    if (!should_perform_dictionary_lookup_for_event(event))
-        return false;
-
-    auto* view = web_content_view_for_appkit_event(event);
+    auto* view = web_content_view_at(window, location_in_window);
     if (!view)
         return false;
 
-    auto position = widget_position_for_appkit_event(*view, event);
+    auto position = widget_position_at(*view, location_in_window);
     if (!position.has_value())
         return false;
 
     return view->look_up_selected_text_at(*position);
 }
 
+static bool perform_force_click_look_up(NSEvent* event)
+{
+    if (!event || event.type != NSEventTypePressure)
+        return false;
+
+    auto stage = event.stage;
+    auto should_look_up = s_last_pressure_stage == 1
+        && stage == 2
+        && [[NSUserDefaults standardUserDefaults] integerForKey:@"com.apple.trackpad.forceClick"] == 1;
+    s_last_pressure_stage = stage;
+    if (!should_look_up || !event.window)
+        return false;
+    return look_up_selected_text_at(event.window, event.locationInWindow);
+}
+
+static void (*s_original_quick_look_with_event)(id, SEL, NSEvent*);
+
+// AppKit asks a view to show a definition with quickLookWithEvent: for the trackpad's Look Up tap and for
+// Control-Command-D, the system's Look Up shortcut, which never reaches the event filter as a key event. Qt's views leave
+// it to NSView. The word looked up is the one under the mouse pointer.
+static void qt_view_quick_look_with_event(NSView* self, SEL selector, NSEvent* event)
+{
+    if (auto* window = self.window; window && look_up_selected_text_at(window, window.mouseLocationOutsideOfEventStream))
+        return;
+    s_original_quick_look_with_event(self, selector, event);
+}
+
+static void handle_quick_look_in_qt_views()
+{
+    auto* view_class = NSClassFromString(@"QNSView");
+    if (!view_class)
+        return;
+
+    auto* selector = @selector(quickLookWithEvent:);
+    auto* method = class_getInstanceMethod(view_class, selector);
+    if (!method)
+        return;
+
+    s_original_quick_look_with_event = reinterpret_cast<void (*)(id, SEL, NSEvent*)>(method_getImplementation(method));
+    // NB: Adding the method leaves NSView's own implementation alone, for the views that aren't Qt's.
+    if (!class_addMethod(view_class, selector, reinterpret_cast<IMP>(qt_view_quick_look_with_event), method_getTypeEncoding(method)))
+        method_setImplementation(method, reinterpret_cast<IMP>(qt_view_quick_look_with_event));
+}
+
+static QPointer<WebContentView> s_view_following_mouse_while_inactive;
+
+// Qt ignores mouse movement while Ladybird is inactive, so it is passed on here to a view that follows it anyway.
+static void follow_mouse_while_inactive(NSEvent* event)
+{
+    if (!event || NSApp.active)
+        return;
+
+    if (event.type == NSEventTypeMouseExited) {
+        auto view = s_view_following_mouse_while_inactive;
+        if (!view || event.window != reinterpret_cast<NSView*>(view->winId()).window)
+            return;
+        s_view_following_mouse_while_inactive = nullptr;
+        QEvent leave_event { QEvent::Leave };
+        QCoreApplication::sendEvent(view, &leave_event);
+        return;
+    }
+
+    if (event.type != NSEventTypeMouseMoved)
+        return;
+
+    auto* view = event.window ? web_content_view_at(event.window, event.locationInWindow) : nullptr;
+    if (!view || !view->follows_mouse_while_inactive())
+        return;
+    auto point = widget_point_at(*view, event.locationInWindow);
+    if (!point.has_value())
+        return;
+
+    s_view_following_mouse_while_inactive = view;
+    QMouseEvent move_event { QEvent::MouseMove, *point, view->mapToGlobal(*point), Qt::NoButton, Qt::NoButton, Qt::NoModifier };
+    QCoreApplication::sendEvent(view, &move_event);
+}
+
+// AppKit reports no more than whether a scroll event ends the fingers' part of a gesture, but the HID event behind it
+// says whether momentum follows. The functions that read it are private, so they are looked up rather than linked.
+static bool appkit_scroll_momentum_will_begin(NSEvent* event)
+{
+    using CopyIOHIDEventFunction = CFTypeRef (*)(CGEventRef);
+    using GetScrollMomentumFunction = u8 (*)(CFTypeRef);
+    static auto copy_iohid_event = reinterpret_cast<CopyIOHIDEventFunction>(dlsym(RTLD_DEFAULT, "CGEventCopyIOHIDEvent"));
+    static auto get_scroll_momentum = reinterpret_cast<GetScrollMomentumFunction>(dlsym(RTLD_DEFAULT, "IOHIDEventGetScrollMomentum"));
+    static constexpr u8 scroll_momentum_will_begin = 1 << 3;
+
+    if (!copy_iohid_event || !get_scroll_momentum || !event.CGEvent)
+        return false;
+    auto iohid_event = copy_iohid_event(event.CGEvent);
+    if (!iohid_event)
+        return false;
+    ScopeGuard release_iohid_event = [&] { CFRelease(iohid_event); };
+    return (get_scroll_momentum(iohid_event) & scroll_momentum_will_begin) != 0;
+}
+
+struct RecordedAppKitScrollMomentumTransition {
+    u64 timestamp_in_milliseconds { 0 };
+    AppKitScrollMomentumTransition transition;
+};
+static Vector<RecordedAppKitScrollMomentumTransition> s_recorded_appkit_scroll_momentum_transitions;
+
+// Qt delivers a wheel event after AppKit dispatched the scroll event it came from, and stamps it with that event's
+// time in milliseconds.
+static u64 qt_timestamp_for_appkit_event(NSEvent* event)
+{
+    return static_cast<u64>(event.timestamp * 1000);
+}
+
+static void record_appkit_scroll_momentum_transition(NSEvent* event)
+{
+    if (event.type != NSEventTypeScrollWheel)
+        return;
+
+    Optional<AppKitScrollMomentumTransition> transition;
+    if (event.momentumPhase == NSEventPhaseBegan)
+        transition = AppKitScrollMomentumTransition::Began;
+    else if (event.phase == NSEventPhaseEnded && event.momentumPhase == NSEventPhaseNone && appkit_scroll_momentum_will_begin(event))
+        transition = AppKitScrollMomentumTransition::WillBegin;
+    if (!transition.has_value())
+        return;
+
+    static constexpr size_t maximum_recorded_transitions = 8;
+    if (s_recorded_appkit_scroll_momentum_transitions.size() == maximum_recorded_transitions)
+        s_recorded_appkit_scroll_momentum_transitions.remove(0);
+    s_recorded_appkit_scroll_momentum_transitions.append({
+        .timestamp_in_milliseconds = qt_timestamp_for_appkit_event(event),
+        .transition = transition.value(),
+    });
+}
+
+// Qt makes a ScrollEnd of the lift, unless it saw the momentum coming, and a ScrollBegin of the momentum's first event,
+// unless it did. The fingers' last step can share the lift's millisecond, and takes neither.
+static bool qt_wheel_event_is_made_of(QWheelEvent const& wheel_event, AppKitScrollMomentumTransition transition)
+{
+    switch (transition) {
+    case AppKitScrollMomentumTransition::WillBegin:
+        return wheel_event.phase() == Qt::ScrollEnd;
+    case AppKitScrollMomentumTransition::Began:
+        return wheel_event.phase() == Qt::ScrollBegin;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+Optional<AppKitScrollMomentumTransition> take_appkit_scroll_momentum_transition_for(QWheelEvent const& wheel_event)
+{
+    // The transitions recorded before this one went to other windows, or were dropped by Qt.
+    auto timestamp = static_cast<u64>(wheel_event.timestamp());
+    while (!s_recorded_appkit_scroll_momentum_transitions.is_empty() && s_recorded_appkit_scroll_momentum_transitions.first().timestamp_in_milliseconds < timestamp)
+        s_recorded_appkit_scroll_momentum_transitions.remove(0);
+    for (size_t index = 0; index < s_recorded_appkit_scroll_momentum_transitions.size(); index++) {
+        auto const& recorded = s_recorded_appkit_scroll_momentum_transitions[index];
+        if (recorded.timestamp_in_milliseconds > timestamp)
+            break;
+        if (!qt_wheel_event_is_made_of(wheel_event, recorded.transition))
+            continue;
+        auto transition = recorded.transition;
+        s_recorded_appkit_scroll_momentum_transitions.remove(index);
+        return transition;
+    }
+    return {};
+}
+
+// AppKit can only track a swipe from a scroll event of fingers that are still on the touchpad. Qt delivers wheel events
+// after AppKit dispatched them, and the page answers later still, so the event has to be kept until then. Each gesture
+// is numbered, so that an answer that comes after another gesture began does not take that one over.
+static NSEvent* s_latest_scroll_event_of_fingers = nil;
+static u64 s_current_scroll_gesture = 0;
+static u64 s_current_scroll_gesture_began_at = 0;
+
+static void record_appkit_scroll_event_of_fingers(NSEvent* event)
+{
+    if (event.type != NSEventTypeScrollWheel)
+        return;
+    if (event.phase == NSEventPhaseBegan) {
+        ++s_current_scroll_gesture;
+        s_current_scroll_gesture_began_at = qt_timestamp_for_appkit_event(event);
+    }
+    bool fingers_are_scrolling = event.phase == NSEventPhaseBegan || event.phase == NSEventPhaseChanged;
+    [s_latest_scroll_event_of_fingers release];
+    s_latest_scroll_event_of_fingers = fingers_are_scrolling ? [event retain] : nil;
+}
+
+// AppKit may have dispatched the scroll events of the next gesture by the time Qt delivers a wheel event, so the wheel
+// event's time tells which gesture it is of. Any gesture before the current one will not match a swipe to track.
+u64 appkit_scroll_gesture_of(QWheelEvent const& wheel_event)
+{
+    if (static_cast<u64>(wheel_event.timestamp()) < s_current_scroll_gesture_began_at)
+        return s_current_scroll_gesture - 1;
+    return s_current_scroll_gesture;
+}
+
+void* latest_appkit_scroll_event_of_fingers_in(u64 gesture)
+{
+    return gesture == s_current_scroll_gesture ? s_latest_scroll_event_of_fingers : nil;
+}
+
 class LadybirdAppKitEventCaptureFilter final : public QAbstractNativeEventFilter {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     virtual bool nativeEventFilter(QByteArray const& event_type, void* message, qintptr*) override
     {
         if (!is_appkit_event_type(event_type))
             return false;
 
         auto* event = static_cast<NSEvent*>(message);
-        if (perform_dictionary_lookup_for_event(event))
+        follow_mouse_while_inactive(event);
+        record_appkit_scroll_momentum_transition(event);
+        record_appkit_scroll_event_of_fingers(event);
+
+        if (perform_force_click_look_up(event))
             return true;
 
         if (should_start_window_drag_for_gesture(event)) {
@@ -299,8 +511,132 @@ void install_appkit_event_capture()
 
     if (auto* application = QCoreApplication::instance()) {
         application->installNativeEventFilter(filter);
+        handle_quick_look_in_qt_views();
         installed = true;
     }
+}
+
+static NSWindow* appkit_window_for(QWidget& widget)
+{
+    if (QGuiApplication::platformName() != "cocoa")
+        return nil;
+    auto* view = reinterpret_cast<NSView*>(widget.internalWinId());
+    return view.window;
+}
+
+// A popup is a window of its own, placed by what it hangs from when it opens. Dragging that window by its title bar
+// never reaches the popup as a press outside it, so the popup would stay open where it was while the window moved away.
+// The popup's window is a child window of the window it hangs from while it is shown, so AppKit moves it along. On
+// other platforms, starting to move a window is a press outside the popup, which closes it.
+class LadybirdAppKitPopupAttachmentFilter final : public QObject {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    virtual bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (event->type() != QEvent::Show && event->type() != QEvent::Hide)
+            return false;
+        if (!watched->isWidgetType())
+            return false;
+        auto& popup = static_cast<QWidget&>(*watched);
+        if (popup.windowType() != Qt::Popup || !popup.parentWidget())
+            return false;
+
+        if (event->type() == QEvent::Hide) {
+            auto* popup_window = appkit_window_for(popup);
+            if (auto* parent_window = popup_window.parentWindow)
+                [parent_window removeChildWindow:popup_window];
+            return false;
+        }
+
+        // Qt sends the Show event before applying the popup's geometry to its native window. Attaching it during
+        // that event can expose the window with its initial geometry.
+        // The menus that every window shares have a parent that is never shown. Its window would appear along with a
+        // child window that is pressed, so such a menu hangs from the popup that opened it.
+        // NB: Qt sends the Show event before the popup becomes the active one.
+        QPointer<QWidget> anchor = popup.parentWidget()->window();
+        if (!anchor->isVisible())
+            anchor = QApplication::activePopupWidget();
+
+        auto attach_popup = [&popup, anchor] {
+            if (!popup.isVisible() || !anchor || !anchor->isVisible())
+                return;
+            auto* popup_window = appkit_window_for(popup);
+            if (!popup_window)
+                return;
+
+            // A window can be dragged by its content with a gesture, which would take the popup away from its anchor.
+            popup_window.movable = NO;
+
+            auto* parent_window = appkit_window_for(*anchor);
+            if (!parent_window || parent_window == popup_window || popup_window.parentWindow == parent_window)
+                return;
+
+            if (auto* previous_parent_window = popup_window.parentWindow)
+                [previous_parent_window removeChildWindow:popup_window];
+            [parent_window addChildWindow:popup_window ordered:NSWindowAbove];
+        };
+
+        QMetaObject::invokeMethod(&popup, attach_popup, Qt::QueuedConnection);
+        return false;
+    }
+};
+
+void install_appkit_popup_attachment()
+{
+    static bool installed = false;
+    if (installed)
+        return;
+    if (auto* application = QCoreApplication::instance()) {
+        application->installEventFilter(new LadybirdAppKitPopupAttachmentFilter);
+        installed = true;
+    }
+}
+
+static NSScreen* appkit_screen_of_window(QWidget& widget)
+{
+    NSScreen* screen = nil;
+    // winId() would create the native window, so only a window that already has one is asked for its screen.
+    if (auto* window_widget = widget.window(); window_widget && window_widget->windowHandle()) {
+        if (auto* view = reinterpret_cast<NSView*>(window_widget->winId()))
+            screen = view.window.screen;
+    }
+    if (screen == nil)
+        screen = NSScreen.mainScreen;
+    return screen;
+}
+
+Optional<float> appkit_window_screen_high_dynamic_range_headroom(QWidget& widget)
+{
+    auto* screen = appkit_screen_of_window(widget);
+    if (screen == nil || screen.maximumPotentialExtendedDynamicRangeColorComponentValue <= 1.0)
+        return {};
+    return max(1.f, static_cast<float>(screen.maximumExtendedDynamicRangeColorComponentValue));
+}
+
+Function<void()> observe_appkit_screen_parameters_changes(QObject& object, void (*callback)(QObject&))
+{
+    QPointer<QObject> receiver(&object);
+    auto observer = [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                                                                    object:nil
+                                                                     queue:NSOperationQueue.mainQueue
+                                                                usingBlock:^(NSNotification*) {
+                                                                    if (receiver)
+                                                                        callback(*receiver);
+                                                                }];
+    return [observer] { [NSNotificationCenter.defaultCenter removeObserver:observer]; };
+}
+
+Optional<u64> appkit_display_id_for_window(QWidget& widget)
+{
+    auto* screen = appkit_screen_of_window(widget);
+    if (screen == nil)
+        return {};
+
+    NSNumber* screen_number = screen.deviceDescription[@"NSScreenNumber"];
+    if (screen_number == nil)
+        return {};
+    return static_cast<u64>(screen_number.unsignedLongLongValue);
 }
 
 void hide_appkit_window_title(QWidget& widget)
@@ -316,6 +652,56 @@ void hide_appkit_window_title(QWidget& widget)
     window.titleVisibility = NSWindowTitleHidden;
 }
 
+void make_appkit_window_resizable(QWidget& widget)
+{
+    auto* view = reinterpret_cast<NSView*>(widget.winId());
+    if (!view || !view.window)
+        return;
+    view.window.styleMask |= NSWindowStyleMaskResizable;
+}
+
+void keep_appkit_window_visible_while_inactive(QWidget& widget)
+{
+    auto* view = reinterpret_cast<NSView*>(widget.winId());
+    if (!view || !view.window)
+        return;
+    view.window.hidesOnDeactivate = NO;
+}
+
+void disable_appkit_window_animations(QWidget& widget)
+{
+    if (QGuiApplication::platformName() != "cocoa")
+        return;
+    auto* view = reinterpret_cast<NSView*>(widget.winId());
+    if (!view || !view.window)
+        return;
+    view.window.animationBehavior = NSWindowAnimationBehaviorNone;
+}
+
+void ensure_appkit_window_is_exposed(QWidget& widget)
+{
+    auto* window = widget.windowHandle();
+    if (!widget.isVisible() || !window || !window->isVisible() || window->isExposed())
+        return;
+
+    // Qt restores a native view's exposed state from its content layer's display callback. A view whose backing layer
+    // is already clean can remain unexposed after being shown or raised, causing Qt to route hover events below it.
+    // Display the content layer directly: marking the NSView as needing display can leave that callback uncalled.
+    auto* layer = static_cast<CALayer*>(appkit_content_layer(widget));
+    [layer setNeedsDisplay];
+    [layer displayIfNeeded];
+}
+
+void set_appkit_window_content_aspect_ratio(QWidget& widget, Gfx::IntSize aspect_ratio)
+{
+    auto* view = reinterpret_cast<NSView*>(widget.winId());
+    if (!view || !view.window)
+        return;
+    view.window.contentAspectRatio = NSMakeSize(aspect_ratio.width(), aspect_ratio.height());
+}
+
+static char s_window_control_offset_observer_key;
+
 void offset_appkit_window_controls(QWidget& widget, int x_offset, int y_offset)
 {
     auto* view = reinterpret_cast<NSView*>(widget.winId());
@@ -325,28 +711,22 @@ void offset_appkit_window_controls(QWidget& widget, int x_offset, int y_offset)
     auto* window = view.window;
     if (!window)
         return;
+    if (objc_getAssociatedObject(window, &s_window_control_offset_observer_key))
+        return;
 
-    static char observer_key;
     auto* observer = [[LadybirdWindowControlOffsetObserver alloc] initWithWindow:window xOffset:x_offset yOffset:y_offset];
-    objc_setAssociatedObject(window, &observer_key, observer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(window, &s_window_control_offset_observer_key, observer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [observer release];
 }
 
-void make_appkit_window_first_responder(QWidget& widget)
+void reapply_appkit_window_control_offsets(QWidget& widget)
 {
-    auto* window_widget = widget.window();
-    if (!window_widget)
+    auto* view = reinterpret_cast<NSView*>(widget.internalWinId());
+    if (!view || !view.window)
         return;
 
-    auto* view = reinterpret_cast<NSView*>(window_widget->winId());
-    if (!view)
-        return;
-
-    auto* window = view.window;
-    if (!window)
-        return;
-
-    [window makeFirstResponder:view];
+    LadybirdWindowControlOffsetObserver* observer = objc_getAssociatedObject(view.window, &s_window_control_offset_observer_key);
+    [observer applyWindowControlOffsets];
 }
 
 bool start_appkit_window_drag(QWidget& widget)
@@ -375,20 +755,320 @@ bool start_appkit_window_drag(QWidget& widget)
     return true;
 }
 
+Qt::DropAction execute_appkit_tab_drag(QWidget& widget, QDrag& drag)
+{
+    if (QGuiApplication::platformName() != "cocoa")
+        return drag.exec(Qt::MoveAction, Qt::MoveAction);
+
+    auto* view = reinterpret_cast<NSView*>(widget.window()->winId());
+    auto* window = view.window;
+    if (!window)
+        return drag.exec(Qt::MoveAction, Qt::MoveAction);
+
+    // Qt's Cocoa backend calls this synchronous AppKit API with slideBack:YES. Dropping outside a tab strip is
+    // rejected by AppKit, so exec() waits for the slide-back animation before we can create the detached window.
+    // Override only the source window's class, and restore it as soon as this tab drag finishes.
+    auto window_class = object_getClass(window);
+    auto* selector = @selector(dragImage:at:offset:event:pasteboard:source:slideBack:);
+    auto* method = class_getInstanceMethod(window_class, selector);
+    if (!method)
+        return drag.exec(Qt::MoveAction, Qt::MoveAction);
+
+    // Add an override if the method is inherited, so we don't replace NSWindow's implementation globally.
+    class_addMethod(window_class, selector, method_getImplementation(method), method_getTypeEncoding(method));
+    method = class_getInstanceMethod(window_class, selector);
+
+    auto original_implementation = method_getImplementation(method);
+    auto original_drag_image = reinterpret_cast<void (*)(id, SEL, NSImage*, NSPoint, NSSize, NSEvent*, NSPasteboard*, id, BOOL)>(original_implementation);
+    auto implementation = imp_implementationWithBlock(^(NSWindow* receiver, NSImage* image, NSPoint location, NSSize offset, NSEvent* event, NSPasteboard* pasteboard, id source, BOOL slide_back) {
+        original_drag_image(receiver, selector, image, location, offset, event, pasteboard, source, receiver == window ? NO : slide_back);
+    });
+    method_setImplementation(method, implementation);
+    ScopeGuard restore_implementation = [&]() {
+        method_setImplementation(method, original_implementation);
+        imp_removeBlock(implementation);
+    };
+
+    return drag.exec(Qt::MoveAction, Qt::MoveAction);
+}
+
 void show_appkit_dictionary_lookup(QWidget& widget, WebView::DictionaryLookup const& lookup, Gfx::IntPoint position)
 {
     auto* view = reinterpret_cast<NSView*>(widget.winId());
     show_dictionary_lookup(view, lookup, widget_position_to_ns_point(widget, position));
 }
 
-Gfx::Color appkit_web_inactive_selection_color()
+void* appkit_content_layer(QWidget& widget)
 {
-    return ns_color_to_gfx_color([NSColor unemphasizedSelectedTextBackgroundColor]);
+    auto* window_handle = widget.windowHandle();
+    auto* cocoa_window = window_handle ? window_handle->nativeInterface<QNativeInterface::Private::QCocoaWindow>() : nullptr;
+    return cocoa_window ? cocoa_window->contentLayer() : nullptr;
 }
 
-Gfx::Color appkit_web_inactive_selection_text_color()
+static IOSurfaceRef create_chrome_snapshot_surface(IOSurfaceRef window_surface, size_t height)
 {
-    return ns_color_to_gfx_color([NSColor unemphasizedSelectedTextColor]);
+    auto* properties = @{
+        (__bridge NSString*)kIOSurfaceWidth : @(IOSurfaceGetWidth(window_surface)),
+        (__bridge NSString*)kIOSurfaceHeight : @(height),
+        (__bridge NSString*)kIOSurfaceBytesPerRow : @(IOSurfaceGetBytesPerRow(window_surface)),
+        (__bridge NSString*)kIOSurfaceBytesPerElement : @(IOSurfaceGetBytesPerElement(window_surface)),
+        (__bridge NSString*)kIOSurfacePixelFormat : @(IOSurfaceGetPixelFormat(window_surface)),
+    };
+    auto* surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+    if (!surface)
+        return nullptr;
+
+    auto color_space_key = CFSTR("IOSurfaceColorSpace");
+    if (auto color_space = IOSurfaceCopyValue(window_surface, color_space_key)) {
+        IOSurfaceSetValue(surface, color_space_key, color_space);
+        CFRelease(color_space);
+    }
+    return surface;
+}
+
+static bool copy_top_rows_of_surface(IOSurfaceRef from, IOSurfaceRef to, size_t height)
+{
+    if (IOSurfaceLock(from, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess)
+        return false;
+    auto locked_to = IOSurfaceLock(to, 0, nullptr) == kIOReturnSuccess;
+    if (locked_to) {
+        memcpy(IOSurfaceGetBaseAddress(to), IOSurfaceGetBaseAddress(from), min(IOSurfaceGetBytesPerRow(from), IOSurfaceGetBytesPerRow(to)) * height);
+        IOSurfaceUnlock(to, 0, nullptr);
+    }
+    IOSurfaceUnlock(from, kIOSurfaceLockReadOnly, nullptr);
+    return locked_to;
+}
+
+AppKitWindowChromeSnapshots::AppKitWindowChromeSnapshots(QWidget& window, Function<int()> chrome_height)
+    : m_window(window)
+    , m_chrome_height(move(chrome_height))
+{
+    auto* layer = [[CALayer alloc] init];
+    layer.opaque = YES;
+    m_layer = layer;
+
+    // NB: Core Animation commits at order 2000000, so a repaint normally reaches the screen in one commit with its
+    //     snapshot. Core Animation can also ask Qt for a repaint during that commit. Only the second observer then
+    //     sees the repaint before the run loop sleeps.
+    static constexpr Array<CFIndex, 2> orders { 1999999, 2000001 };
+    for (size_t i = 0; i < orders.size(); ++i) {
+        auto* observer = CFRunLoopObserverCreateWithHandler(kCFAllocatorDefault, kCFRunLoopBeforeWaiting | kCFRunLoopExit, true, orders[i], ^(CFRunLoopObserverRef, CFRunLoopActivity) {
+            update();
+        });
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
+        m_run_loop_observers[i] = observer;
+    }
+}
+
+AppKitWindowChromeSnapshots::~AppKitWindowChromeSnapshots()
+{
+    for (auto* observer : m_run_loop_observers) {
+        CFRunLoopObserverInvalidate(static_cast<CFRunLoopObserverRef>(observer));
+        CFRelease(observer);
+    }
+    auto* layer = static_cast<CALayer*>(m_layer);
+    [layer removeFromSuperlayer];
+    [layer release];
+    for (auto* surface : { m_shown_surface, m_spare_surface }) {
+        if (surface)
+            CFRelease(surface);
+    }
+}
+
+void AppKitWindowChromeSnapshots::update()
+{
+    auto* window_layer = static_cast<CALayer*>(appkit_content_layer(m_window));
+    id contents = window_layer.contents;
+    if (!contents || CFGetTypeID((__bridge CFTypeRef)contents) != IOSurfaceGetTypeID())
+        return;
+
+    // NB: Qt does not always set the layer's contents after a repaint, as the layer already has the one surface it
+    //     paints into. The surface's seed changes with each repaint.
+    auto* window_surface = (__bridge IOSurfaceRef)contents;
+    auto window_surface_id = IOSurfaceGetID(window_surface);
+    auto window_surface_seed = IOSurfaceGetSeed(window_surface);
+    auto scale = window_layer.contentsScale;
+    auto height = min(static_cast<size_t>(max(m_chrome_height(), 0) * scale), IOSurfaceGetHeight(window_surface));
+    if (window_surface_id == m_window_surface_id && window_surface_seed == m_window_surface_seed && height == m_height)
+        return;
+
+    auto* layer = static_cast<CALayer*>(m_layer);
+    if (height > 0) {
+        // NB: The window server may still be reading the spare surface, and a surface in use is never written to.
+        auto* surface = static_cast<IOSurfaceRef>(m_spare_surface);
+        if (!surface || IOSurfaceGetWidth(surface) != IOSurfaceGetWidth(window_surface) || IOSurfaceGetHeight(surface) != height || IOSurfaceIsInUse(surface)) {
+            if (surface)
+                CFRelease(surface);
+            m_spare_surface = surface = create_chrome_snapshot_surface(window_surface, height);
+        }
+        if (!surface || !copy_top_rows_of_surface(window_surface, surface, height))
+            return;
+        swap(m_shown_surface, m_spare_surface);
+    }
+    m_window_surface_id = window_surface_id;
+    m_window_surface_seed = window_surface_seed;
+    m_height = height;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (layer.superlayer != window_layer)
+        [window_layer addSublayer:layer];
+    layer.hidden = height == 0;
+    layer.frame = CGRectMake(0, 0, IOSurfaceGetWidth(window_surface) / scale, height / scale);
+    layer.contentsScale = scale;
+    layer.contents = height > 0 ? (__bridge id)m_shown_surface : nil;
+
+    // NB: Qt skips its flush for a surface that is on screen, so this tells the window server of the repaint instead.
+    //     The layer can hold the only reference to the surface, as when Qt has let go of it for a new one, so the
+    //     surface is kept alive while the layer lets go of it and takes it back.
+    CFRetain((__bridge CFTypeRef)contents);
+    window_layer.contents = nil;
+    window_layer.contents = contents;
+    CFRelease((__bridge CFTypeRef)contents);
+    [CATransaction commit];
+
+    reinterpret_cast<NSView*>(m_window.winId()).window.viewsNeedDisplay = YES;
+}
+
+void round_appkit_view_corners(QWidget& widget, qreal radius, QColor const& border_color)
+{
+    auto* view = reinterpret_cast<NSView*>(widget.winId());
+    if (!view)
+        return;
+    view.wantsLayer = YES;
+    auto* layer = view.layer;
+    layer.cornerRadius = radius;
+    layer.cornerCurve = kCACornerCurveContinuous;
+    layer.masksToBounds = YES;
+    layer.borderWidth = 1;
+    auto* color = CGColorCreateSRGB(border_color.redF(), border_color.greenF(), border_color.blueF(), border_color.alphaF());
+    layer.borderColor = color;
+    CGColorRelease(color);
+}
+
+void round_appkit_view_bottom_corners(QWidget& widget, qreal radius)
+{
+    if (QGuiApplication::platformName() != "cocoa")
+        return;
+    auto* view = reinterpret_cast<NSView*>(widget.winId());
+    if (!view)
+        return;
+    view.wantsLayer = YES;
+    auto* layer = view.layer;
+    layer.cornerRadius = radius;
+    layer.cornerCurve = kCACornerCurveContinuous;
+    // NB: Qt's views are flipped, so the bottom of the view is at its layer's largest y.
+    layer.maskedCorners = view.isFlipped ? (kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner) : (kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner);
+    layer.masksToBounds = YES;
+}
+
+AppKitViewShadow::AppKitViewShadow()
+{
+    auto* view = [[LadybirdShadowView alloc] initWithFrame:NSZeroRect];
+    view.wantsLayer = YES;
+    view.layer.masksToBounds = YES;
+    view.hidden = YES;
+    auto* caster = [[CALayer alloc] init];
+    [view.layer addSublayer:caster];
+    auto* focus_edge = [[CALayer alloc] init];
+    auto* focus_ring = [[CALayer alloc] init];
+    for (CALayer* layer in @[ focus_edge, focus_ring ]) {
+        layer.cornerCurve = kCACornerCurveContinuous;
+        layer.hidden = YES;
+        [view.layer addSublayer:layer];
+    }
+    m_view = view;
+    m_caster = caster;
+    m_focus_edge = focus_edge;
+    m_focus_ring = focus_ring;
+}
+
+AppKitViewShadow::~AppKitViewShadow()
+{
+    auto* view = static_cast<NSView*>(m_view);
+    [view removeFromSuperview];
+    [view release];
+    [static_cast<CALayer*>(m_caster) release];
+    [static_cast<CALayer*>(m_focus_edge) release];
+    [static_cast<CALayer*>(m_focus_ring) release];
+}
+
+void AppKitViewShadow::follow(QWidget& widget, QMargins const& room, qreal corner_radius, qreal blur_radius, qreal y_offset, QColor const& shadow_color, QColor const& fill_color, Optional<AppKitViewFocusRing> const& focus_ring)
+{
+    if (QGuiApplication::platformName() != "cocoa")
+        return;
+    auto* surface = reinterpret_cast<NSView*>(widget.winId());
+    if (!surface || !surface.superview)
+        return;
+    auto* view = static_cast<NSView*>(m_view);
+    auto* caster = static_cast<CALayer*>(m_caster);
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+
+    auto surface_frame = surface.frame;
+    auto room_at_origin = surface.superview.isFlipped ? room.top() : room.bottom();
+    view.frame = NSMakeRect(surface_frame.origin.x - room.left(), surface_frame.origin.y - room_at_origin,
+        surface_frame.size.width + room.left() + room.right(), surface_frame.size.height + room.top() + room.bottom());
+    [surface.superview addSubview:view positioned:NSWindowBelow relativeTo:surface];
+    view.hidden = NO;
+
+    // NB: This view is not flipped, unlike Qt's, so the bottom of the room comes first and a shadow falls to lower y.
+    auto caster_frame = CGRectMake(room.left(), room.bottom(), surface_frame.size.width, surface_frame.size.height);
+    caster.frame = caster_frame;
+    caster.cornerRadius = corner_radius;
+    auto* fill = CGColorCreateSRGB(fill_color.redF(), fill_color.greenF(), fill_color.blueF(), fill_color.alphaF());
+    caster.backgroundColor = fill;
+    CGColorRelease(fill);
+    auto* shadow = CGColorCreateSRGB(shadow_color.redF(), shadow_color.greenF(), shadow_color.blueF(), shadow_color.alphaF());
+    caster.shadowColor = shadow;
+    CGColorRelease(shadow);
+    caster.shadowOpacity = 1;
+    caster.shadowRadius = blur_radius;
+    caster.shadowOffset = CGSizeMake(0, -y_offset);
+    auto* shadow_path = CGPathCreateWithRoundedRect(CGRectMake(0, 0, caster_frame.size.width, caster_frame.size.height), corner_radius, corner_radius, nullptr);
+    caster.shadowPath = shadow_path;
+    CGPathRelease(shadow_path);
+
+    // NB: Both parts of the ring are borders, around the surface that covers what is inside them.
+    auto* focus_edge = static_cast<CALayer*>(m_focus_edge);
+    auto* focus_ring_layer = static_cast<CALayer*>(m_focus_ring);
+    focus_edge.hidden = !focus_ring.has_value();
+    focus_ring_layer.hidden = !focus_ring.has_value();
+    if (focus_ring.has_value()) {
+        auto set_ring_part = [&](CALayer* layer, qreal outset, qreal width, QColor const& color) {
+            layer.frame = CGRectInset(caster_frame, -outset, -outset);
+            layer.cornerRadius = corner_radius + outset;
+            layer.borderWidth = width;
+            auto* border_color = CGColorCreateSRGB(color.redF(), color.greenF(), color.blueF(), color.alphaF());
+            layer.borderColor = border_color;
+            CGColorRelease(border_color);
+        };
+        set_ring_part(focus_edge, 1, 1, focus_ring->edge_color);
+        set_ring_part(focus_ring_layer, 1 + focus_ring->ring_width, focus_ring->ring_width, focus_ring->ring_color);
+    }
+
+    [CATransaction commit];
+}
+
+void AppKitViewShadow::hide()
+{
+    static_cast<NSView*>(m_view).hidden = YES;
+}
+
+void AppKitViewShadow::set_opacity(qreal opacity)
+{
+    static_cast<NSView*>(m_view).alphaValue = opacity;
+}
+
+void set_appkit_view_opacity(QWidget& widget, qreal opacity)
+{
+    if (QGuiApplication::platformName() != "cocoa")
+        return;
+    auto* view = reinterpret_cast<NSView*>(widget.winId());
+    if (!view)
+        return;
+    view.alphaValue = opacity;
 }
 
 }

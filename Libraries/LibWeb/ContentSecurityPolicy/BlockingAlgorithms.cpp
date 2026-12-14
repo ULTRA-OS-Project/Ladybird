@@ -5,261 +5,180 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
+#include <AK/AnyOf.h>
+#include <LibFetch/ContentSecurityPolicy/Directives/DirectiveOperations.h>
+#include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/DirectiveOperations.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/KeywordSources.h>
-#include <LibWeb/ContentSecurityPolicy/Directives/Names.h>
-#include <LibWeb/ContentSecurityPolicy/PolicyList.h>
+#include <LibWeb/ContentSecurityPolicy/Directives/HTMLIntegration.h>
 #include <LibWeb/ContentSecurityPolicy/Violation.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Requests.h>
-#include <LibWeb/Fetch/Infrastructure/HTTP/Responses.h>
-#include <LibWeb/Fetch/Infrastructure/URL.h>
-#include <LibWeb/HTML/PolicyContainers.h>
+#include <LibWeb/DOM/ShadowRoot.h>
+#include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
+#include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
+#include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
-#include <LibWeb/Infra/Strings.h>
-#include <LibWeb/SRI/SRI.h>
+#include <LibWeb/Page/Page.h>
+#include <LibWeb/SVG/SVGUseElement.h>
 #include <LibWeb/TrustedTypes/RequireTrustedTypesForDirective.h>
-#include <LibWeb/TrustedTypes/TrustedScript.h>
 #include <LibWeb/TrustedTypes/TrustedTypePolicy.h>
-#include <LibWeb/WebAssembly/WebAssembly.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/KeywordSources.h>
+#include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
+#include <LibWebCommon/ContentSecurityPolicy/PolicyList.h>
+#include <LibWebCommon/Fetch/Infrastructure/URL.h>
+#include <LibWebCommon/HTML/PolicyContainers.h>
+#include <LibWebCommon/Infra/Strings.h>
 
 namespace Web::ContentSecurityPolicy {
 
-// https://w3c.github.io/webappsec-csp/#does-resource-hint-violate-policy
-[[nodiscard]] static GC::Ptr<Directives::Directive> does_resource_hint_request_violate_policy(GC::Heap& heap, GC::Ref<Fetch::Infrastructure::Request const> request, GC::Ref<Policy const> policy)
+static Utf16FlyString const& directive_name(RemoteViolationDirective directive)
 {
-    // 1. Let defaultDirective be policy’s first directive whose name is "default-src".
-    auto default_directive_iterator = policy->directives().find_if([](auto const& directive) {
-        return directive->name() == Directives::Names::DefaultSrc;
+    switch (directive) {
+    case RemoteViolationDirective::FrameSrc:
+        return Directives::Names::FrameSrc;
+    case RemoteViolationDirective::ObjectSrc:
+        return Directives::Names::ObjectSrc;
+    case RemoteViolationDirective::FormAction:
+        return Directives::Names::FormAction;
+    case RemoteViolationDirective::ConnectSrc:
+        return Directives::Names::ConnectSrc;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+// AD-HOC: A client another process hosts has its global object there, so its page reports the violation to that
+//         process, by the violated policy's index in the client's CSP list.
+static void report_a_violation_of_a_remote_client(Page& page, u64 policy_index, Utf16FlyString const& directive, URL::URL const& url)
+{
+    page.client().page_did_report_violation_of_remote_client(policy_index, directive.view().to_utf8_but_should_be_ported_to_utf16(), url);
+}
+
+void report_a_violation_of_a_request(HTML::EnvironmentSettingsObject& reporting_settings_object, RequestViolation const& violation)
+{
+    auto& page = Bindings::principal_host_defined_page(reporting_settings_object.realm());
+    violation.reported_to.visit(
+        [&](RequestViolation::LocalClient const& client) {
+            // https://w3c.github.io/webappsec-csp/#create-violation-for-request
+            // NB: violation_of_request() ran step 1. The RequestViolation holds its directive and the request's URL.
+
+            // 2. Let violation be the result of executing § 2.4.1 Create a violation object for global, policy, and
+            //    directive on request’s client’s global object, policy, and directive.
+            // NB: A client that is gone by the time its violation is reported gets no report.
+            auto settings_object = HTML::environment_settings_object_at(client.address);
+            if (!settings_object)
+                return;
+            auto violation_object = Violation::create_a_violation_object_for_global_policy_and_directive(settings_object, violation.policy, String { violation.effective_directive.view().to_utf8_but_should_be_ported_to_utf16() });
+
+            // 3. Set violation’s resource to request’s url.
+            // Spec Note: We use request’s url, and not its current url, as the latter might contain information about redirect
+            //            targets to which the page MUST NOT be given access.
+            violation_object->set_resource(violation.resource);
+
+            // 4. Return violation.
+            // NB: The callers of this algorithm report the violation it returns.
+            violation_object->report_a_violation(reporting_settings_object);
+        },
+        [&](RequestViolation::RemoteClient const& client) {
+            report_a_violation_of_a_remote_client(page, client.policy_index, violation.effective_directive, violation.resource);
+        },
+        [&](RequestViolation::ContainerDocument const&) {
+            // NB: Only a navigation request's violation is reported to a container document, and the UI process
+            //     fetches navigations.
+            VERIFY_NOT_REACHED();
+        });
+}
+
+ViolationReporter violation_reporter_for_request(HTML::EnvironmentSettingsObject& settings_object, NonnullRefPtr<Fetch::Infrastructure::Request> request)
+{
+    return [&settings_object, request](NonnullRefPtr<Policy const> policy) {
+        report_a_violation_of_a_request(settings_object, violation_of_request(request, move(policy)));
+    };
+}
+
+static bool policy_governs_directive(Policy const& policy, Utf16FlyString const& directive)
+{
+    auto governing_directives = Directives::get_fetch_directive_fallback_list(directive);
+    if (governing_directives.is_empty())
+        governing_directives.append(directive);
+    return any_of(governing_directives, [&](auto const& governing_directive) {
+        return policy.contains_directive_with_name(governing_directive);
     });
-
-    // 2. If defaultDirective does not exist, return "Does Not Violate".
-    if (default_directive_iterator.is_end())
-        return {};
-
-    // 3. For each directive of policy:
-    for (auto directive : policy->directives()) {
-        // 1. Let result be the result of executing directive’s pre-request check on request and policy.
-        auto result = directive->pre_request_check(heap, request, policy);
-
-        // 2. If result is "Allowed", then return "Does Not Violate".
-        if (result == Directives::Directive::Result::Allowed) {
-            return {};
-        }
-    }
-
-    // 4. Return defaultDirective.
-    return *default_directive_iterator;
 }
 
-// https://w3c.github.io/webappsec-csp/#does-request-violate-policy
-[[nodiscard]] static GC::Ptr<Directives::Directive> does_request_violate_policy(GC::Heap& heap, GC::Ref<Fetch::Infrastructure::Request const> request, GC::Ref<Policy const> policy)
+// AD-HOC: A fetch in another process found the violation of a policy of a client this process hosts. The report is
+//         that process's claim, so it is reported only for a policy of the client governing its directive.
+void report_a_violation_found_in_another_process(HTML::EnvironmentSettingsObject& settings, u64 policy_index, Utf16FlyString const& directive, URL::URL resource)
 {
-    // 1. If request’s initiator is "prefetch", then return the result of executing § 6.7.2.2 Does resource hint
-    //    request violate policy? on request and policy.
-    if (request->initiator() == Fetch::Infrastructure::Request::Initiator::Prefetch)
-        return does_resource_hint_request_violate_policy(heap, request, policy);
+    // NB: The other process's copy of the client's CSP list lists its policies in the same order, and the list only
+    //     grows while the client keeps its document, so while it does, policy_index names the violated policy.
+    auto const& policies = settings.policy_container()->csp_list.policies();
+    if (policy_index >= policies.size() || !policy_governs_directive(policies[policy_index], directive))
+        return;
 
-    // 2. Let violates be "Does Not Violate".
-    GC::Ptr<Directives::Directive> violates;
-
-    // 3. For each directive of policy:
-    for (auto directive : policy->directives()) {
-        // 1. Let result be the result of executing directive’s pre-request check on request and policy.
-        auto result = directive->pre_request_check(heap, request, policy);
-
-        // 2. If result is "Blocked", then let violates be directive.
-        if (result == Directives::Directive::Result::Blocked) {
-            violates = directive;
-        }
-    }
-
-    // 4. Return violates.
-    return violates;
+    auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(settings, policies[policy_index], directive.view().to_utf8_but_should_be_ported_to_utf16());
+    violation->set_resource(move(resource));
+    violation->report_a_violation(settings);
 }
 
-// https://w3c.github.io/webappsec-csp/#report-for-request
-void report_content_security_policy_violations_for_request(JS::Realm& realm, GC::Ref<Fetch::Infrastructure::Request> request)
+void report_a_violation_found_in_another_process(HTML::EnvironmentSettingsObject& settings, u64 policy_index, RemoteViolationDirective directive, URL::URL resource)
 {
-    // 1. Let CSP list be request’s policy container's CSP list.
-    auto csp_list = request->policy_container().get<GC::Ref<HTML::PolicyContainer>>()->csp_list;
-
-    // 2. For each policy of CSP list:
-    for (auto policy : csp_list->policies()) {
-        // 1. If policy’s disposition is "enforce", then skip to the next policy.
-        if (policy->disposition() == Policy::Disposition::Enforce)
-            continue;
-
-        // 2. Let violates be the result of executing § 6.7.2.1 Does request violate policy? on request and policy.
-        auto violates = does_request_violate_policy(GC::Heap::the(), request, policy);
-
-        // 3. If violates is not "Does Not Violate", then execute § 5.5 Report a violation on the result of executing
-        //    § 2.4.2 Create a violation object for request, and policy. on request, and policy.
-        if (violates) {
-            auto violation = Violation::create_a_violation_object_for_request_and_policy(request, policy);
-            violation->report_a_violation(realm);
-        }
-    }
+    report_a_violation_found_in_another_process(settings, policy_index, directive_name(directive), move(resource));
 }
 
-// https://w3c.github.io/webappsec-csp/#should-block-request
-Directives::Directive::Result should_request_be_blocked_by_content_security_policy(JS::Realm& realm, GC::Ref<Fetch::Infrastructure::Request> request)
+// https://w3c.github.io/webappsec-csp/#should-block-navigation-response
+void report_a_navigation_response_violation(HTML::EnvironmentSettingsObject& settings_object, SerializedPolicy const& serialized_policy, Utf16FlyString const& directive, URL::URL resource)
 {
-    // 1. Let CSP list be request’s policy container's CSP list.
-    auto csp_list = request->policy_container().get<GC::Ref<HTML::PolicyContainer>>()->csp_list;
+    // 2. For each policy of response CSP list:
+    //    1. For each directive of policy:
+    //       2. Otherwise, let violation be the result of executing § 2.4.1 Create a violation object for global,
+    //          policy, and directive on null, policy, and directive’s name.
+    // Spec Note: We use null for the global object, as no global exists: we haven’t processed the navigation to create a
+    //            Document yet.
+    auto policy = Policy::create_from_serialized_policy(serialized_policy);
+    if (!policy->contains_directive_with_name(directive))
+        return;
+    auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(nullptr, policy, directive.view().to_utf8_but_should_be_ported_to_utf16());
 
-    // 2. Let result be "Allowed".
-    auto result = Directives::Directive::Result::Allowed;
+    //       3. Set violation’s resource to navigation response’s URL.
+    violation->set_resource(move(resource));
 
-    // 3. For each policy of CSP list:
-    for (auto policy : csp_list->policies()) {
-        // 1. If policy’s disposition is "report", then skip to the next policy.
-        if (policy->disposition() == Policy::Disposition::Report)
-            continue;
-
-        // 2. Let violates be the result of executing § 6.7.2.1 Does request violate policy? on request and policy.
-        auto violates = does_request_violate_policy(GC::Heap::the(), request, policy);
-
-        // 3. If violates is not "Does Not Violate", then:
-        if (violates) {
-            // 1. Execute § 5.5 Report a violation on the result of executing § 2.4.2 Create a violation object for
-            //    request, and policy. on request, and policy.
-            auto violation = Violation::create_a_violation_object_for_request_and_policy(request, policy);
-            violation->report_a_violation(realm);
-
-            // 2. Set result to "Blocked".
-            result = Directives::Directive::Result::Blocked;
-        }
-    }
-
-    // 4. Return result.
-    return result;
-}
-
-// https://w3c.github.io/webappsec-subresource-integrity/#should-request-be-blocked-by-integrity-policy
-Directives::Directive::Result should_request_be_blocked_by_integrity_policy(GC::Ref<Fetch::Infrastructure::Request> request)
-{
-    VERIFY(request->policy_container().has<GC::Ref<HTML::PolicyContainer>>());
-
-    // 1. Let policyContainer be request’s policy container.
-    auto const& policy_container = request->policy_container().get<GC::Ref<HTML::PolicyContainer>>();
-
-    // 2. Let parsedMetadata be the result of calling parse metadata with request’s integrity metadata.
-    auto parsed_metadata = MUST(SRI::parse_metadata(request->integrity_metadata().utf16_view()));
-
-    // 3. If parsedMetadata is not the empty set and request’s mode is either "cors" or "same-origin", return "Allowed".
-    if (!parsed_metadata.is_empty() && (request->mode() == Fetch::Infrastructure::Request::Mode::CORS || request->mode() == Fetch::Infrastructure::Request::Mode::SameOrigin))
-        return Directives::Directive::Result::Allowed;
-
-    // 4. If request’s url is local, return "Allowed".
-    if (Fetch::Infrastructure::is_local_url(request->url()))
-        return Directives::Directive::Result::Allowed;
-
-    // 5. Let policy be policyContainer’s integrity policy.
-    auto const& policy = policy_container->integrity_policy;
-
-    // 6. Let reportPolicy be policyContainer’s report only integrity policy.
-    auto const& report_policy = policy_container->report_only_integrity_policy;
-
-    // 7. If both policy and reportPolicy are empty integrity policys, return "Allowed".
-    if (policy.is_empty() && report_policy.is_empty())
-        return Directives::Directive::Result::Allowed;
-
-    // 8. Let global be request’s client’s global object.
-    auto& global = request->client()->global_object();
-
-    // 9. If global is not a Window nor a WorkerGlobalScope, return "Allowed".
-    if (!HTML::window_or_worker_global_scope_from_global_object(global))
-        return Directives::Directive::Result::Allowed;
-
-    // 10. Let block be a boolean, initially false.
-    bool block = false;
-
-    // FIXME: 11. Let reportBlock be a boolean, initially false.
-    [[maybe_unused]] auto report_block = false;
-
-    // 12. If policy’s sources contains "inline" and policy’s blocked destinations contains request’s destination, set block to true.
-    if (policy.sources.contains_slow(u"inline"sv)
-        && request->destination().has_value()
-        && policy.blocked_destinations.contains_slow(request->destination().value()))
-        block = true;
-
-    // 13. If reportPolicy’s sources contains "inline" and reportPolicy’s blocked destinations contains request’s destination, set reportBlock to true.
-    if (report_policy.sources.contains_slow(u"inline"sv)
-        && request->destination().has_value()
-        && report_policy.blocked_destinations.contains_slow(request->destination().value()))
-        report_block = true;
-
-    // FIXME: 14. If block is true or reportBlock is true, then report violation with request, block, reportBlock, policy and reportPolicy.
-
-    // 15. If block is true, then return "Blocked"; otherwise "Allowed".
-    return block ? Directives::Directive::Result::Blocked : Directives::Directive::Result::Allowed;
-}
-
-// https://w3c.github.io/webappsec-csp/#should-block-response
-Directives::Directive::Result should_response_to_request_be_blocked_by_content_security_policy(JS::Realm& realm, GC::Ref<Fetch::Infrastructure::Response> response, GC::Ref<Fetch::Infrastructure::Request> request)
-{
-    // 1. Let CSP list be request’s policy container's CSP list.
-    auto csp_list = request->policy_container().get<GC::Ref<HTML::PolicyContainer>>()->csp_list;
-
-    // 2. Let result be "Allowed".
-    auto result = Directives::Directive::Result::Allowed;
-
-    // 3. For each policy of CSP list:
-    // Spec Note: This portion of the check verifies that the page can load the response. That is, that a Service
-    //            Worker hasn't substituted a file which would violate the page’s CSP.
-    for (auto policy : csp_list->policies()) {
-        // 1. For each directive of policy:
-        for (auto directive : policy->directives()) {
-            // 1. If the result of executing directive’s post-request check is "Blocked", then:
-            if (directive->post_request_check(GC::Heap::the(), request, response, policy) == Directives::Directive::Result::Blocked) {
-                // 1. Execute § 5.5 Report a violation on the result of executing § 2.4.2 Create a violation object for
-                //    request, and policy. on request, and policy.
-                auto violation = Violation::create_a_violation_object_for_request_and_policy(request, policy);
-                violation->report_a_violation(realm);
-
-                // 2. If policy’s disposition is "enforce", then set result to "Blocked".
-                if (policy->disposition() == Policy::Disposition::Enforce) {
-                    result = Directives::Directive::Result::Blocked;
-                }
-            }
-        }
-    }
-
-    // 4. Return result.
-    return result;
+    //       4. Execute § 5.5 Report a violation on violation.
+    violation->report_a_violation(settings_object);
 }
 
 // https://w3c.github.io/webappsec-csp/#should-block-navigation-request
-Directives::Directive::Result should_navigation_request_of_type_be_blocked_by_content_security_policy(GC::Ref<Fetch::Infrastructure::Request> navigation_request, Directives::Directive::NavigationType navigation_type)
+Directives::Directive::Result should_navigation_request_of_type_be_blocked_by_content_security_policy(NonnullRefPtr<Fetch::Infrastructure::Request> navigation_request, Directives::Directive::NavigationType navigation_type, Page& page)
 {
     // 1. Let result be "Allowed".
     auto result = Directives::Directive::Result::Allowed;
 
+    auto client = Fetch::Fetching::resolve_client(navigation_request);
+
     // 2. For each policy of navigation request’s policy container’s CSP list:
-    auto policy_container = navigation_request->policy_container().get<GC::Ref<HTML::PolicyContainer>>();
-    for (auto policy : policy_container->csp_list->policies()) {
+    auto policy_container = navigation_request->policy_container().get<NonnullRefPtr<HTML::PolicyContainer const>>();
+    for (auto const& policy : policy_container->csp_list.policies()) {
         // 1. For each directive of policy:
-        for (auto directive : policy->directives()) {
+        for (auto const& directive : policy->directives()) {
             // 1. If directive’s pre-navigation check returns "Allowed" when executed upon navigation request, type, and policy skip to the next directive.
-            auto directive_result = directive->pre_navigation_check(navigation_request, navigation_type, policy);
+            auto directive_result = Directives::pre_navigation_check(directive, navigation_request, navigation_type, policy);
             if (directive_result == Directives::Directive::Result::Allowed)
                 continue;
 
-            // 2. Otherwise, let violation be the result of executing § 2.4.1 Create a violation object for global, policy, and directive on navigation request’s
-            //    client’s global object, policy, and directive’s name.
-            auto& realm = navigation_request->client()->realm();
-            auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(navigation_request->client()->global_object(), policy, directive->name().view().to_utf8_but_should_be_ported_to_utf16());
+            if (Fetch::Fetching::remote_client(*navigation_request)) {
+                report_a_violation_of_a_remote_client(page, index_of_policy_in_requests_csp_list(*navigation_request, policy), directive.name(), navigation_request->url());
+            } else {
+                // 2. Otherwise, let violation be the result of executing § 2.4.1 Create a violation object for global, policy, and directive on navigation request’s
+                //    client’s global object, policy, and directive’s name.
+                auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(client, policy, directive.name().view().to_utf8_but_should_be_ported_to_utf16());
 
-            // 3. Set violation’s resource to navigation request’s URL.
-            violation->set_resource(navigation_request->url());
+                // 3. Set violation’s resource to navigation request’s URL.
+                violation->set_resource(navigation_request->url());
 
-            // 4. Execute § 5.5 Report a violation on violation.
-            violation->report_a_violation(realm);
+                // 4. Execute § 5.5 Report a violation on violation.
+                violation->report_a_violation(*client);
+            }
 
             // 5. If policy’s disposition is "enforce", then set result to "Blocked".
             if (policy->disposition() == Policy::Disposition::Enforce)
@@ -270,12 +189,12 @@ Directives::Directive::Result should_navigation_request_of_type_be_blocked_by_co
     // 3. If result is "Allowed", and if navigation request’s current URL’s scheme is javascript:
     if (result == Directives::Directive::Result::Allowed && navigation_request->current_url().scheme() == "javascript"sv) {
         // 1. For each policy of navigation request’s policy container’s CSP list:
-        VERIFY(navigation_request->policy_container().has<GC::Ref<HTML::PolicyContainer>>());
-        auto csp_list = navigation_request->policy_container().get<GC::Ref<HTML::PolicyContainer>>()->csp_list;
+        VERIFY(navigation_request->policy_container().has<NonnullRefPtr<HTML::PolicyContainer const>>());
+        auto const& csp_list = navigation_request->policy_container().get<NonnullRefPtr<HTML::PolicyContainer const>>()->csp_list;
 
-        for (auto policy : csp_list->policies()) {
+        for (auto const& policy : csp_list.policies()) {
             // 1. For each directive of policy:
-            for (auto directive : policy->directives()) {
+            for (auto const& directive : policy->directives()) {
                 // 1. Let directive-name be the result of executing § 6.8.2 Get the effective directive for inline
                 //    checks on type.
                 // FIXME: File spec issue that the type should probably always be "navigation", as NavigationType would
@@ -286,26 +205,28 @@ Directives::Directive::Result should_navigation_request_of_type_be_blocked_by_co
                 //        just which directive is reported to have been violated.
                 auto directive_name = Directives::get_the_effective_directive_for_inline_checks(Directives::Directive::InlineType::Navigation);
 
-                // 2. If directive’s inline check returns "Allowed" when executed upon null, "navigation" and
+                // 2. If directive’s inline check returns "Allowed" when executed upon null, "navigation", policy, and
                 //    navigation request’s current URL, skip to the next directive.
-                // FIXME: File spec issue that they forgot to pass in "policy" here.
                 // FIXME: File spec issue that current URL is a URL object and not a string, therefore they must use a
                 //        spec operation to serialize the URL.
-                auto& realm = navigation_request->client()->realm();
                 auto serialized_url = navigation_request->current_url().to_string();
                 auto serialized_url_utf16 = Utf16String::from_utf8(serialized_url);
-                if (directive->inline_check(GC::Heap::the(), nullptr, Directives::Directive::InlineType::Navigation, policy, serialized_url_utf16.utf16_view()) == Directives::Directive::Result::Allowed)
+                if (Directives::inline_check(directive, nullptr, Directives::Directive::InlineType::Navigation, policy, serialized_url_utf16.utf16_view()) == Directives::Directive::Result::Allowed)
                     continue;
 
-                // 3. Otherwise, let violation be the result of executing § 2.4.1 Create a violation object for global,
-                //    policy, and directive on navigation request’s client’s global object, policy, and directive-name.
-                auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(navigation_request->client()->global_object(), policy, directive_name.view().to_utf8_but_should_be_ported_to_utf16());
+                if (Fetch::Fetching::remote_client(*navigation_request)) {
+                    report_a_violation_of_a_remote_client(page, index_of_policy_in_requests_csp_list(*navigation_request, policy), directive_name, navigation_request->url());
+                } else {
+                    // 3. Otherwise, let violation be the result of executing § 2.4.1 Create a violation object for global,
+                    //    policy, and directive on navigation request’s client’s global object, policy, and directive-name.
+                    auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(client, policy, directive_name.view().to_utf8_but_should_be_ported_to_utf16());
 
-                // 4. Set violation’s resource to navigation request’s URL.
-                violation->set_resource(navigation_request->url());
+                    // 4. Set violation’s resource to "inline".
+                    violation->set_resource(Violation::Resource::Inline);
 
-                // 5. Execute § 5.5 Report a violation on violation.
-                violation->report_a_violation(realm);
+                    // 5. Execute § 5.5 Report a violation on violation.
+                    violation->report_a_violation(*client);
+                }
 
                 // 6. If policy’s disposition is "enforce", then set result to "Blocked".
                 if (policy->disposition() == Policy::Disposition::Enforce)
@@ -318,84 +239,12 @@ Directives::Directive::Result should_navigation_request_of_type_be_blocked_by_co
     return result;
 }
 
-// https://w3c.github.io/webappsec-csp/#should-block-navigation-response
-Directives::Directive::Result should_navigation_response_to_navigation_request_of_type_in_target_be_blocked_by_content_security_policy(
-    GC::Ptr<Fetch::Infrastructure::Request> navigation_request,
-    GC::Ref<Fetch::Infrastructure::Response> navigation_response,
-    GC::Ref<PolicyList> response_csp_list,
-    Directives::Directive::NavigationType navigation_type,
-    GC::Ref<HTML::LocalNavigable> target)
+// NB: The content of a user agent shadow tree belongs to the user agent, not to the document and its policies. The
+//     exception is the shadow tree of a use element, which holds clones of the document's own content.
+static bool is_in_shadow_tree_with_user_agent_content(DOM::Element& element)
 {
-    // 1. Let result be "Allowed".
-    auto result = Directives::Directive::Result::Allowed;
-
-    // FIXME: File spec issue stating that the request can be null (e.g. from a srcdoc resource).
-    if (!navigation_request) {
-        dbgln("FIXME: Handle null navigation_request in navigation response Content Security Policy check.");
-        return result;
-    }
-
-    // 2. For each policy of response CSP list:
-    for (auto policy : response_csp_list->policies()) {
-        // Spec Note: Some directives (like frame-ancestors) allow a response’s Content Security Policy to act on the navigation.
-        // 1. For each directive of policy:
-        for (auto directive : policy->directives()) {
-            // 1. If directive’s navigation response check returns "Allowed" when executed upon navigation request, type, navigation response, target, "response", and policy skip to the next directive.
-            auto directive_result = directive->navigation_response_check(*navigation_request, navigation_type, navigation_response, target, Directives::Directive::CheckType::Response, policy);
-            if (directive_result == Directives::Directive::Result::Allowed)
-                continue;
-
-            // 2. Otherwise, let violation be the result of executing § 2.4.1 Create a violation object for global, policy, and directive on null, policy, and directive’s name.
-            // Spec Note: We use null for the global object, as no global exists: we haven’t processed the navigation to create a Document yet.
-            // FIXME: What should the realm be here?
-            auto& realm = navigation_request->client()->realm();
-            auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(nullptr, policy, directive->name().view().to_utf8_but_should_be_ported_to_utf16());
-
-            // 3. Set violation’s resource to navigation response’s URL.
-            if (navigation_response->url().has_value()) {
-                violation->set_resource(navigation_response->url().value());
-            } else {
-                violation->set_resource(Empty {});
-            }
-
-            // 4. Execute § 5.5 Report a violation on violation.
-            violation->report_a_violation(realm);
-
-            // 5. If policy’s disposition is "enforce", then set result to "Blocked".
-            if (policy->disposition() == Policy::Disposition::Enforce)
-                result = Directives::Directive::Result::Blocked;
-        }
-    }
-
-    // 3. For each policy of navigation request’s policy container’s CSP list:
-    auto request_policy_container = navigation_request->policy_container().get<GC::Ref<HTML::PolicyContainer>>();
-    for (auto policy : request_policy_container->csp_list->policies()) {
-        // Spec Note: NOTE: Some directives in the navigation request’s context (like frame-ancestors) need the response before acting on the navigation.
-        // 1. For each directive of policy:
-        for (auto directive : policy->directives()) {
-            // 1. If directive’s navigation response check returns "Allowed" when executed upon navigation request, type, navigation response, target, "source", and policy skip to the next directive.
-            auto directive_result = directive->navigation_response_check(*navigation_request, navigation_type, navigation_response, target, Directives::Directive::CheckType::Source, policy);
-            if (directive_result == Directives::Directive::Result::Allowed)
-                continue;
-
-            // 2. Otherwise, let violation be the result of executing § 2.4.1 Create a violation object for global, policy, and directive on navigation request’s client’s global object, policy, and directive’s name.
-            auto& realm = navigation_request->client()->realm();
-            auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(navigation_request->client()->global_object(), policy, directive->name().view().to_utf8_but_should_be_ported_to_utf16());
-
-            // 3. Set violation’s resource to navigation request’s URL.
-            violation->set_resource(navigation_request->url());
-
-            // 4. Execute § 5.5 Report a violation on violation.
-            violation->report_a_violation(realm);
-
-            // 5. If policy’s disposition is "enforce", then set result to "Blocked".
-            if (policy->disposition() == Policy::Disposition::Enforce)
-                result = Directives::Directive::Result::Blocked;
-        }
-    }
-
-    // 4. Return result.
-    return result;
+    auto shadow_root = element.containing_shadow_root();
+    return shadow_root && shadow_root->is_user_agent_internal() && !is<SVG::SVGUseElement>(shadow_root->host());
 }
 
 // https://w3c.github.io/webappsec-csp/#should-block-inline
@@ -407,20 +256,23 @@ Directives::Directive::Result should_elements_inline_type_behavior_be_blocked_by
     // 1. Assert: element is not null.
     // NOTE: Already done by only accepting a GC::Ref.
 
+    // AD-HOC: The spec has no notion of the user agent's own content.
+    if (is_in_shadow_tree_with_user_agent_content(*element))
+        return Directives::Directive::Result::Allowed;
+
     // 2. Let result be "Allowed".
     auto result = Directives::Directive::Result::Allowed;
 
     // 3. For each policy of element’s Document's global object’s CSP list:
     auto& settings = element->document().relevant_settings_object();
-    auto& global_object = settings.global_object();
-    auto csp_list = settings.policy_container()->csp_list;
+    auto const& csp_list = settings.policy_container()->csp_list;
 
-    for (auto const policy : csp_list->policies()) {
+    for (auto const& policy : csp_list.policies()) {
         // 1. For each directive of policy’s directive set:
-        for (auto const directive : policy->directives()) {
+        for (auto const& directive : policy->directives()) {
             // 1. If directive’s inline check returns "Allowed" when executed upon element, type, policy and source,
             //    skip to the next directive.
-            if (directive->inline_check(GC::Heap::the(), element, type, policy, source) == Directives::Directive::Result::Allowed)
+            if (Directives::inline_check(directive, element, type, policy, source) == Directives::Directive::Result::Allowed)
                 continue;
 
             // 2. Let directive-name be the result of executing § 6.8.2 Get the effective directive for inline checks
@@ -431,7 +283,7 @@ Directives::Directive::Result should_elements_inline_type_behavior_be_blocked_by
             //   policy, and directive on the current settings object’s global object, policy, and directive-name.
             // FIXME: File spec issue about using "current settings object" here, as it can run outside of a script
             //        context (for example, a just parsed inline script being prepared)
-            auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(global_object, policy, directive_name.view().to_utf8_but_should_be_ported_to_utf16());
+            auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(settings, policy, directive_name.view().to_utf8_but_should_be_ported_to_utf16());
 
             // 4. Set violation’s resource to "inline".
             violation->set_resource(Violation::Resource::Inline);
@@ -442,7 +294,7 @@ Directives::Directive::Result should_elements_inline_type_behavior_be_blocked_by
             // 6. If directive’s value contains the expression "'report-sample'", then set violation’s sample to the
             //    substring of source containing its first 40 characters.
             // FIXME: Should this be case insensitive?
-            auto maybe_report_sample = directive->value().find_if([](auto const& directive_value) {
+            auto maybe_report_sample = directive.value().find_if([](auto const& directive_value) {
                 return directive_value.equals_ignoring_ascii_case(Directives::KeywordSources::ReportSample.view());
             });
 
@@ -452,7 +304,7 @@ Directives::Directive::Result should_elements_inline_type_behavior_be_blocked_by
             }
 
             // 7. Execute § 5.5 Report a violation on violation.
-            violation->report_a_violation(HTML::relevant_realm(element->document()));
+            violation->report_a_violation(HTML::relevant_settings_object(element->document()));
 
             // 8. If policy’s disposition is "enforce", then set result to "Blocked".
             if (policy->disposition() == Policy::Disposition::Enforce) {
@@ -466,175 +318,131 @@ Directives::Directive::Result should_elements_inline_type_behavior_be_blocked_by
 }
 
 // https://w3c.github.io/webappsec-csp/#can-compile-strings
-JS::ThrowCompletionOr<void> ensure_csp_does_not_block_string_compilation(JS::Realm& realm, ReadonlySpan<Utf16String> parameter_strings, Utf16View body_string, Utf16View code_string, JS::CompilationType compilation_type, ReadonlySpan<JS::Value> parameter_args, JS::Value body_arg)
+// NB: Steps 1 and 2, which check Trusted Types, run in Rust, in
+//     Libraries/LibWeb/Bindings/Rust/src/content_security_policy/blocking_algorithms.rs, as does throwing the
+//     EvalError of step 6. These are the remaining steps, given the settings object of realm and sourceString, which
+//     return whether result is "Blocked". Unless the 'script' sink group requires Trusted Types, getting a Trusted Type compliant string in
+//     step 2 returns sourceString, so with check_trusted_types, this returns TrustedTypesRequired without running the
+//     steps if the 'script' sink group requires Trusted Types, and runs them right away otherwise.
+StringCompilationResult web_content_security_policy_ensure_does_not_block_string_compilation(HTML::EnvironmentSettingsObject& settings_object, FlatPtr source_string_identity, bool check_trusted_types)
 {
-    Utf16String source_string;
-
-    // 1. If compilationType is "TIMER", then:
-    if (compilation_type == JS::CompilationType::Timer) {
-        // 1. Let sourceString be codeString.
-        source_string = Utf16String::from_utf16(code_string);
-    }
-    // 2. Else:
-    else {
-        // 1. Let compilationSink be "Function" if compilationType is "FUNCTION", and "eval" otherwise.
-        auto const compilation_sink = compilation_type == JS::CompilationType::Function ? TrustedTypes::InjectionSink::Function : TrustedTypes::InjectionSink::Eval;
-
-        // 2. Let isTrusted be true if bodyArg implements TrustedScript, and false otherwise.
-        auto is_trusted = TrustedTypes::trusted_script_value_matches(body_arg, body_string.to_utf8_but_should_be_ported_to_utf16());
-
-        // 3. If isTrusted is true then:
-        // NOTE: trusted_script_value_matches() also performs the data equality check from this step.
-
-        // 4. If isTrusted is true, then:
-        if (is_trusted) {
-            // 1. Assert: parameterArgs’ [list/size=] is equal to [parameterStrings]' size.
-            VERIFY(parameter_args.size() == parameter_strings.size());
-
-            // 2. For each index of the range 0 to |parameterArgs]' [list/size=], verify that the argument implements
-            //    TrustedScript and parameterStrings[index] is equal to arg's data.
-            Vector<String> utf8_parameter_strings;
-            utf8_parameter_strings.ensure_capacity(parameter_strings.size());
-            for (auto const& parameter_string : parameter_strings)
-                utf8_parameter_strings.append(parameter_string.to_utf8());
-            is_trusted = TrustedTypes::trusted_script_values_match(parameter_args, utf8_parameter_strings);
-        }
-
-        // 5. Let sourceToValidate be a new TrustedScript object created in realm whose data is set to codeString
-        //    if isTrusted is true, and codeString otherwise.
-        auto const source_to_validate = is_trusted
-            ? TrustedTypes::TrustedScriptOrString(GC::Heap::the().allocate<TrustedTypes::TrustedScript>(Utf16String::from_utf16(code_string)))
-            : Utf16String::from_utf16(code_string);
-
-        // 6. Let sourceString be the result of executing the Get Trusted Type compliant string algorithm,
-        //    with TrustedScript, realm, sourceToValidate, compilationSink, and 'script'.
-        auto maybe_source_string = TrustedTypes::get_trusted_type_compliant_string(
-            TrustedTypes::TrustedTypeName::TrustedScript,
-            realm.global_object(),
-            source_to_validate,
-            compilation_sink,
-            TrustedTypes::Script.view());
-
-        // 7. If the algorithm throws an error, throw an EvalError.
-        if (maybe_source_string.is_error()) {
-            return realm.vm().throw_completion<JS::EvalError>("Blocked by Content Security Policy"_utf16);
-        }
-        source_string = maybe_source_string.release_value();
-
-        // 8. If sourceString is not equal to codeString, throw an EvalError.
-        if (source_string != code_string)
-            return realm.vm().throw_completion<JS::EvalError>("Blocked by Content Security Policy"_utf16);
-    }
+    if (check_trusted_types && TrustedTypes::does_sink_require_trusted_types(settings_object, TrustedTypes::Script.view(), TrustedTypes::IncludeReportOnlyPolicies::Yes))
+        return StringCompilationResult::TrustedTypesRequired;
+    auto source_string = Utf16String::from_raw(source_string_identity);
 
     // 3. Let result be "Allowed".
     auto result = Directives::Directive::Result::Allowed;
 
     // 4. Let global be realm’s global object.
-    auto& global = realm.global_object();
+    // NB: The settings object of realm is the relevant settings object of global.
 
     // 5. For each policy of global’s CSP list:
-    auto csp_list = HTML::relevant_settings_object(global).policy_container()->csp_list;
-    for (auto const policy : csp_list->policies()) {
+    auto const& csp_list = settings_object.policy_container()->csp_list;
+    for (auto const& policy : csp_list.policies()) {
         // 1. Let source-list be null.
         Optional<Vector<Utf16String>> maybe_source_list;
 
         // 2. If policy contains a directive whose name is "script-src", then set source-list to that directive's value.
         auto maybe_script_src = policy->directives().find_if([](auto const& directive) {
-            return directive->name() == Directives::Names::ScriptSrc;
+            return directive.kind() == Directives::Directive::Kind::ScriptSrc;
         });
 
         if (!maybe_script_src.is_end()) {
-            maybe_source_list = (*maybe_script_src)->value();
+            maybe_source_list = maybe_script_src->value();
         } else {
             //   Otherwise if policy contains a directive whose name is "default-src", then set source-list to that
             //   directive’s value.
             auto maybe_default_src = policy->directives().find_if([](auto const& directive) {
-                return directive->name() == Directives::Names::DefaultSrc;
+                return directive.kind() == Directives::Directive::Kind::DefaultSrc;
             });
 
             if (!maybe_default_src.is_end())
-                maybe_source_list = (*maybe_default_src)->value();
+                maybe_source_list = maybe_default_src->value();
         }
 
-        // 3. If source-list is not null, and does not contain a source expression which is an ASCII case-insensitive
-        //    match for the string "'unsafe-eval'", then:
+        // 3. If source-list is not null:
         if (maybe_source_list.has_value()) {
             auto const& source_list = maybe_source_list.value();
 
-            auto maybe_unsafe_eval = source_list.find_if([](auto const& directive_value) {
-                return directive_value.equals_ignoring_ascii_case(Directives::KeywordSources::UnsafeEval.view());
+            // 1. Let trustedTypesRequired be the result of executing does sink type require trusted types?, with realm, 'script', and false.
+            auto const trusted_types_required = TrustedTypes::does_sink_require_trusted_types(settings_object, TrustedTypes::Script.view(), TrustedTypes::IncludeReportOnlyPolicies::No);
+
+            // 2. If trustedTypesRequired is true and source-list contains a source expression which is an ASCII case-insensitive match for the string "'trusted-types-eval'", then skip the following steps.
+            if (trusted_types_required && any_of(source_list, [](auto const& value) {
+                    return value.equals_ignoring_ascii_case(Directives::KeywordSources::TrustedTypesEval.view());
+                }))
+                continue;
+
+            // 3. If source-list contains a source expression which is an ASCII case-insensitive match for the string "'unsafe-eval'", then skip the following steps.
+            if (any_of(source_list, [](auto const& value) {
+                    return value.equals_ignoring_ascii_case(Directives::KeywordSources::UnsafeEval.view());
+                }))
+                continue;
+
+            // 4. Let violation be the result of executing § 2.4.1 Create a violation object for global, policy, and directive on global, policy, and "script-src".
+            auto script_src_string = Directives::Names::ScriptSrc.view().to_utf8_but_should_be_ported_to_utf16();
+            auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(settings_object, policy, script_src_string);
+
+            // 5. Set violation’s resource to "eval".
+            violation->set_resource(Violation::Resource::Eval);
+
+            // 6. If source-list contains the expression "'report-sample'", then set violation’s sample to the substring of sourceString containing its first 40 characters.
+            // FIXME: Should this be case insensitive?
+            auto maybe_report_sample = source_list.find_if([](auto const& directive_value) {
+                return directive_value.equals_ignoring_ascii_case(Directives::KeywordSources::ReportSample.view());
             });
 
-            if (maybe_unsafe_eval.is_end()) {
-                // 1. Let violation be the result of executing § 2.4.1 Create a violation object for global, policy,
-                //    and directive on global, policy, and "script-src".
-                auto script_src_string = Directives::Names::ScriptSrc.view().to_utf8_but_should_be_ported_to_utf16();
-                auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(global, policy, script_src_string);
-
-                // 2. Set violation’s resource to "eval".
-                violation->set_resource(Violation::Resource::Eval);
-
-                // 3. If source-list contains the expression "'report-sample'", then set violation’s sample to the
-                //    substring of sourceString containing its first 40 characters.
-                // FIXME: Should this be case insensitive?
-                auto maybe_report_sample = source_list.find_if([](auto const& directive_value) {
-                    return directive_value.equals_ignoring_ascii_case(Directives::KeywordSources::ReportSample.view());
-                });
-
-                if (!maybe_report_sample.is_end()) {
-                    auto source_view = source_string.substring_view(0, min(source_string.length_in_code_units(), 40));
-                    violation->set_sample(Utf16String::from_utf16(source_view));
-                }
-
-                // 4. Execute § 5.5 Report a violation on violation.
-                violation->report_a_violation(realm);
-
-                // 5. If policy’s disposition is "enforce", then set result to "Blocked".
-                if (policy->disposition() == Policy::Disposition::Enforce)
-                    result = Directives::Directive::Result::Blocked;
+            if (!maybe_report_sample.is_end()) {
+                auto source_view = source_string.substring_view(0, min(source_string.length_in_code_units(), 40));
+                violation->set_sample(Utf16String::from_utf16(source_view));
             }
+
+            // 7. Execute § 5.5 Report a violation on violation.
+            violation->report_a_violation(settings_object);
+
+            // 8. If policy’s disposition is "enforce", then set result to "Blocked".
+            if (policy->disposition() == Policy::Disposition::Enforce)
+                result = Directives::Directive::Result::Blocked;
         }
     }
 
-    // 6. If result is "Blocked", throw an EvalError exception.
-    if (result == Directives::Directive::Result::Blocked) {
-        return realm.vm().throw_completion<JS::EvalError>("Blocked by Content Security Policy"_utf16);
-    }
-
-    return {};
+    return result == Directives::Directive::Result::Blocked ? StringCompilationResult::Blocked : StringCompilationResult::Allowed;
 }
 
 // https://w3c.github.io/webappsec-csp/#can-compile-wasm-bytes
-JS::ThrowCompletionOr<void> ensure_csp_does_not_block_wasm_byte_compilation(JS::Realm& realm)
+// NB: Rust throws the CompileError of step 4, in
+//     Libraries/LibWeb/Bindings/Rust/src/content_security_policy/blocking_algorithms.rs, if this returns that result
+//     is "Blocked".
+bool web_content_security_policy_ensure_does_not_block_wasm_byte_compilation(HTML::EnvironmentSettingsObject& settings_object)
 {
     // 1. Let global be realm’s global object.
-    auto& global = realm.global_object();
+    // NB: The settings object of realm is the relevant settings object of global.
 
     // 2. Let result be "Allowed".
     auto result = Directives::Directive::Result::Allowed;
 
     // 3. For each policy of global’s CSP list:
-    auto csp_list = HTML::relevant_settings_object(global).policy_container()->csp_list;
-    for (auto const policy : csp_list->policies()) {
+    auto const& csp_list = settings_object.policy_container()->csp_list;
+    for (auto const& policy : csp_list.policies()) {
         // 1. Let source-list be null.
         Optional<Vector<Utf16String>> maybe_source_list;
 
         // 2. If policy contains a directive whose name is "script-src", then set source-list to that directive's value.
         auto maybe_script_src = policy->directives().find_if([](auto const& directive) {
-            return directive->name() == Directives::Names::ScriptSrc;
+            return directive.kind() == Directives::Directive::Kind::ScriptSrc;
         });
 
         if (!maybe_script_src.is_end()) {
-            maybe_source_list = (*maybe_script_src)->value();
+            maybe_source_list = maybe_script_src->value();
         } else {
             //   Otherwise if policy contains a directive whose name is "default-src", then set source-list to that
             //   directive’s value.
             auto maybe_default_src = policy->directives().find_if([](auto const& directive) {
-                return directive->name() == Directives::Names::DefaultSrc;
+                return directive.kind() == Directives::Directive::Kind::DefaultSrc;
             });
 
             if (!maybe_default_src.is_end())
-                maybe_source_list = (*maybe_default_src)->value();
+                maybe_source_list = maybe_default_src->value();
         }
 
         // 3. If source-list is non-null, and does not contain a source expression which is an ASCII case-insensitive
@@ -652,13 +460,13 @@ JS::ThrowCompletionOr<void> ensure_csp_does_not_block_wasm_byte_compilation(JS::
                 // 1. Let violation be the result of executing § 2.4.1 Create a violation object for global, policy,
                 //    and directive on global, policy, and "script-src".
                 auto script_src_string = Directives::Names::ScriptSrc.view().to_utf8_but_should_be_ported_to_utf16();
-                auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(global, policy, script_src_string);
+                auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(settings_object, policy, script_src_string);
 
                 // 2. Set violation’s resource to "wasm-eval".
                 violation->set_resource(Violation::Resource::WasmEval);
 
                 // 3. Execute § 5.5 Report a violation on violation.
-                violation->report_a_violation(realm);
+                violation->report_a_violation(settings_object);
 
                 // 4. If policy’s disposition is "enforce", then set result to "Blocked".
                 if (policy->disposition() == Policy::Disposition::Enforce)
@@ -667,34 +475,29 @@ JS::ThrowCompletionOr<void> ensure_csp_does_not_block_wasm_byte_compilation(JS::
         }
     }
 
-    // 4. If result is "Blocked", throw a WebAssembly.CompileError exception.
-    if (result == Directives::Directive::Result::Blocked) {
-        return realm.vm().throw_completion<WebAssembly::CompileError>("Blocked by Content Security Policy"sv);
-    }
-
-    return {};
+    return result == Directives::Directive::Result::Blocked;
 }
 
 // https://w3c.github.io/webappsec-csp/#allow-base-for-document
 Directives::Directive::Result is_base_allowed_for_document(URL::URL const& base, GC::Ref<DOM::Document const> document)
 {
     // 1. For each policy of document’s global object’s csp list:
-    auto csp_list = document->relevant_settings_object().policy_container()->csp_list;
-    for (auto const policy : csp_list->policies()) {
+    auto const& csp_list = document->relevant_settings_object().policy_container()->csp_list;
+    for (auto const& policy : csp_list.policies()) {
         // 1. Let source list be null.
         // NOTE: Not necessary.
 
         // 2. If a directive whose name is "base-uri" is present in policy’s directive set, set source list to that
         //    directive’s value.
         auto maybe_base_uri = policy->directives().find_if([](auto const& directive) {
-            return directive->name() == Directives::Names::BaseUri;
+            return directive.kind() == Directives::Directive::Kind::BaseUri;
         });
 
         // 3. If source list is null, skip to the next policy.
         if (maybe_base_uri.is_end())
             continue;
 
-        auto const& source_list = (*maybe_base_uri)->value();
+        auto const& source_list = maybe_base_uri->value();
 
         // 4. If the result of executing § 6.7.2.7 Does url match source list in origin with redirect count? on base,
         //    source list, policy’s self-origin, and 0 is "Does Not Match":
@@ -704,13 +507,13 @@ Directives::Directive::Result is_base_allowed_for_document(URL::URL const& base,
             // 1. Let violation be the result of executing § 2.4.1 Create a violation object for global, policy, and
             //    directive on document’s global object, policy, and "base-uri".
             auto base_uri_string = Directives::Names::BaseUri.view().to_utf8_but_should_be_ported_to_utf16();
-            auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(document->relevant_settings_object().global_object(), policy, base_uri_string);
+            auto violation = Violation::create_a_violation_object_for_global_policy_and_directive(document->relevant_settings_object(), policy, base_uri_string);
 
             // 2. Set violation’s resource to "inline".
             violation->set_resource(Violation::Resource::Inline);
 
             // 3. Execute § 5.5 Report a violation on violation.
-            violation->report_a_violation(document->relevant_settings_object().realm());
+            violation->report_a_violation(document->relevant_settings_object());
 
             // 4. If policy’s disposition is "enforce", return "Blocked".
             if (policy->disposition() == Policy::Disposition::Enforce)

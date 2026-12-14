@@ -7,16 +7,25 @@
 #pragma once
 
 #include <AK/Function.h>
+#include <AK/HashMap.h>
 #include <AK/Utf16View.h>
 #include <AK/Vector.h>
+#include <LibGC/Function.h>
+#include <LibGC/Root.h>
+#include <LibGC/RootVector.h>
 #include <LibGC/WeakHashSet.h>
 #include <LibJS/Breakpoint.h>
 #include <LibJS/Export.h>
 #include <LibJS/Forward.h>
+#include <LibJS/Runtime/Completion.h>
+#include <LibJS/Runtime/ExecutionContext.h>
+#include <LibJS/Runtime/Value.h>
 #include <LibJS/SourceRange.h>
 
 namespace JS {
 
+// The debugger of a VM while debugging is enabled. The runtime keeps its breakpoints, stepping state and pause callback,
+// so a Debugger is the VM itself seen through this interface, which VM::debugger() hands out.
 class JS_API Debugger {
     AK_MAKE_NONCOPYABLE(Debugger);
     AK_MAKE_NONMOVABLE(Debugger);
@@ -26,52 +35,69 @@ public:
         Entry,
         Breakpoint,
         DebuggerStatement,
+        Exception,
+        Step,
+    };
+
+    enum class PauseOnExceptions : u8 {
+        None,
+        All,
+        Uncaught,
+    };
+
+    enum class ResumeMode : u8 {
+        Continue,
+        StepInto,
+        StepOut,
+        StepOver,
+    };
+
+    enum class UpdateOriginalBindings : u8 {
+        No,
+        Yes,
     };
 
     struct PauseInfo {
-        GC::Ref<Bytecode::Executable> executable;
         u32 bytecode_offset { 0 };
         Optional<SourceRange> source_range;
+        Vector<StackTraceElement> stack_trace;
+        Vector<BreakpointID> breakpoint_ids;
+        Optional<Value> exception;
+        bool exception_will_be_caught { false };
         PauseReason reason { PauseReason::Breakpoint };
     };
 
-    Debugger();
-    ~Debugger();
+    struct FrameBinding {
+        Utf16FlyString name;
+        Value value;
+        bool is_mutable { true };
+
+        void visit_edges(GC::Cell::Visitor& visitor) { visitor.visit(value); }
+    };
 
     // The callback must call continue_execution() before it returns. It may evaluate JavaScript,
     // in which case any pause triggered by that evaluation is ignored.
-    void set_pause_callback(Function<void(PauseInfo const&)> callback) { m_pause_callback = move(callback); }
+    void set_pause_callback(GC::Ptr<GC::Function<void(PauseInfo const&)>> callback);
 
-    bool pause_execution(Bytecode::Executable&, u32 bytecode_offset, PauseReason);
-    void continue_execution();
-    bool is_paused() const { return m_is_paused; }
+    void continue_execution(ResumeMode = ResumeMode::Continue);
+    // Continue after the host filters out a pause without cancelling an active step operation.
+    void continue_execution_preserving_step_state();
+    bool is_paused() const;
+    GC::RootVector<FrameBinding> bindings_for_frame(ExecutionContext const&) const;
+    ThrowCompletionOr<Value> evaluate_in_frame(ExecutionContext&, Utf16View source_text, UpdateOriginalBindings = UpdateOriginalBindings::Yes);
 
-    // Set before each instruction is executed, so that a `debugger` statement doesn't pause a
-    // second time when we've already paused at a breakpoint on that same instruction.
-    void set_did_pause_before_current_instruction(bool value) { m_did_pause_before_current_instruction = value; }
-    bool did_pause_before_current_instruction() const { return m_did_pause_before_current_instruction; }
-
-    void request_pause_on_next_bytecode_execution() { m_pause_on_next_bytecode_execution = true; }
-    bool should_pause_on_next_bytecode_execution(Bytecode::Executable const&, u32 bytecode_offset);
+    void request_pause_on_next_bytecode_execution();
+    void set_pause_on_exceptions(PauseOnExceptions mode);
 
     ErrorOr<BreakpointID> add_breakpoint(Utf16View filename, u32 line, Optional<u32> column = {});
+    ErrorOr<BreakpointID> add_breakpoint(NonnullRefPtr<SourceCode const>, u32 line, Optional<u32> column = {});
     bool remove_breakpoint(BreakpointID);
-    Vector<Breakpoint> const& breakpoints() const { return m_breakpoints; }
-    bool is_breakpoint_resolved(BreakpointID) const;
-
-    void register_executable(Bytecode::Executable&);
 
 private:
-    void resolve_breakpoint_in_executable(Breakpoint const&, Bytecode::Executable&);
-    void clear_executable_breakpoints();
+    Debugger() = delete;
+    ~Debugger() = delete;
 
-    Function<void(PauseInfo const&)> m_pause_callback;
-    GC::WeakHashSet<Bytecode::Executable> m_executables;
-    Vector<Breakpoint> m_breakpoints;
-    BreakpointID m_next_breakpoint_id { 1 };
-    bool m_is_paused { false };
-    bool m_pause_on_next_bytecode_execution { false };
-    bool m_did_pause_before_current_instruction { false };
+    VM& vm() const;
 };
 
 }

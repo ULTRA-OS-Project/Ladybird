@@ -221,13 +221,13 @@ TEST_CASE(subtraction)
 
 TEST_CASE(rounding)
 {
-    EXPECT_EQ(DURATION(2, 800'800'800).to_seconds(), 3);
-    EXPECT_EQ(DURATION(2, 800'800'800).to_milliseconds(), 2'801);
-    EXPECT_EQ(DURATION(2, 800'800'800).to_microseconds(), 2'800'801);
+    EXPECT_EQ(DURATION(2, 800'800'800).to_seconds(), 2);
+    EXPECT_EQ(DURATION(2, 800'800'800).to_milliseconds(), 2'800);
+    EXPECT_EQ(DURATION(2, 800'800'800).to_microseconds(), 2'800'800);
     EXPECT_EQ(DURATION(2, 800'800'800).to_nanoseconds(), 2'800'800'800);
-    EXPECT_EQ(DURATION(-2, 800'800'800).to_seconds(), -2);
-    EXPECT_EQ(DURATION(-2, 800'800'800).to_milliseconds(), -1'200);
-    EXPECT_EQ(DURATION(-2, 800'800'800).to_microseconds(), -1'199'200);
+    EXPECT_EQ(DURATION(-2, 800'800'800).to_seconds(), -1);
+    EXPECT_EQ(DURATION(-2, 800'800'800).to_milliseconds(), -1'199);
+    EXPECT_EQ(DURATION(-2, 800'800'800).to_microseconds(), -1'199'199);
     EXPECT_EQ(DURATION(-2, 800'800'800).to_nanoseconds(), -1'199'199'200);
 
     EXPECT_EQ(DURATION(0, 0).to_seconds(), 0);
@@ -235,13 +235,13 @@ TEST_CASE(rounding)
     EXPECT_EQ(DURATION(0, 0).to_microseconds(), 0);
     EXPECT_EQ(DURATION(0, 0).to_nanoseconds(), 0);
 
-    EXPECT_EQ(DURATION(0, 1).to_seconds(), 1);
-    EXPECT_EQ(DURATION(0, 1).to_milliseconds(), 1);
-    EXPECT_EQ(DURATION(0, 1).to_microseconds(), 1);
+    EXPECT_EQ(DURATION(0, 1).to_seconds(), 0);
+    EXPECT_EQ(DURATION(0, 1).to_milliseconds(), 0);
+    EXPECT_EQ(DURATION(0, 1).to_microseconds(), 0);
     EXPECT_EQ(DURATION(0, 1).to_nanoseconds(), 1);
-    EXPECT_EQ(DURATION(0, -1).to_seconds(), -1);
-    EXPECT_EQ(DURATION(0, -1).to_milliseconds(), -1);
-    EXPECT_EQ(DURATION(0, -1).to_microseconds(), -1);
+    EXPECT_EQ(DURATION(0, -1).to_seconds(), 0);
+    EXPECT_EQ(DURATION(0, -1).to_milliseconds(), 0);
+    EXPECT_EQ(DURATION(0, -1).to_microseconds(), 0);
     EXPECT_EQ(DURATION(0, -1).to_nanoseconds(), -1);
 
 #ifndef TIME_T_IS_32BIT
@@ -257,40 +257,76 @@ TEST_CASE(rounding)
 TEST_CASE(truncation)
 {
     // Sanity
-    EXPECT_EQ(DURATION(2, 0).to_truncated_seconds(), 2);
-    EXPECT_EQ(DURATION(-2, 0).to_truncated_seconds(), -2);
-    EXPECT_EQ(DURATION(2, 800'800'800).to_truncated_seconds(), 2);
-    EXPECT_EQ(DURATION(2, 800'800'800).to_truncated_milliseconds(), 2'800);
-    EXPECT_EQ(DURATION(2, 800'800'800).to_truncated_microseconds(), 2'800'800);
-    EXPECT_EQ(DURATION(-2, -800'800'800).to_truncated_seconds(), -2);
-    EXPECT_EQ(DURATION(-2, -800'800'800).to_truncated_milliseconds(), -2'800);
-    EXPECT_EQ(DURATION(-2, -800'800'800).to_truncated_microseconds(), -2'800'800);
+    EXPECT_EQ(DURATION(2, 0).to_seconds(), 2);
+    EXPECT_EQ(DURATION(-2, 0).to_seconds(), -2);
+    EXPECT_EQ(DURATION(2, 800'800'800).to_seconds(), 2);
+    EXPECT_EQ(DURATION(2, 800'800'800).to_milliseconds(), 2'800);
+    EXPECT_EQ(DURATION(2, 800'800'800).to_microseconds(), 2'800'800);
+    EXPECT_EQ(DURATION(-2, -800'800'800).to_seconds(), -2);
+    EXPECT_EQ(DURATION(-2, -800'800'800).to_milliseconds(), -2'800);
+    EXPECT_EQ(DURATION(-2, -800'800'800).to_microseconds(), -2'800'800);
 
     // Overflow, seconds
-    EXPECT_EQ(Duration::min().to_truncated_seconds(), (i64)-0x8000'0000'0000'0000);
-    EXPECT_EQ(Duration::max().to_truncated_seconds(), 0x7fff'ffff'ffff'ffff);
+    EXPECT_EQ(Duration::min().to_seconds(), (i64)-0x8000'0000'0000'0000);
+    EXPECT_EQ(Duration::max().to_seconds(), 0x7fff'ffff'ffff'ffff);
 
 #ifndef TIME_T_IS_32BIT
     // Overflow, milliseconds
-    EXPECT_EQ(DURATION(-9223372036854776, 191'000'000).to_truncated_milliseconds(), (i64)-0x8000'0000'0000'0000);
-    EXPECT_EQ(DURATION(-9223372036854776, 192'000'000).to_truncated_milliseconds(), (i64)-0x8000'0000'0000'0000);
-    EXPECT_EQ(DURATION(-9223372036854776, 192'000'001).to_truncated_milliseconds(), -0x7fff'ffff'ffff'ffff);
-    EXPECT_EQ(DURATION(-9223372036854776, 193'000'000).to_truncated_milliseconds(), -0x7fff'ffff'ffff'ffff);
-    EXPECT_EQ(DURATION(9223372036854775, 806'000'000).to_truncated_milliseconds(), 0x7fff'ffff'ffff'fffe);
-    EXPECT_EQ(DURATION(9223372036854775, 806'999'999).to_truncated_milliseconds(), 0x7fff'ffff'ffff'fffe);
-    EXPECT_EQ(DURATION(9223372036854775, 807'000'000).to_truncated_milliseconds(), 0x7fff'ffff'ffff'ffff);
-    EXPECT_EQ(DURATION(9223372036854775, 808'000'000).to_truncated_milliseconds(), 0x7fff'ffff'ffff'ffff);
+    EXPECT_EQ(DURATION(-9223372036854776, 191'000'000).to_milliseconds(), (i64)-0x8000'0000'0000'0000);
+    EXPECT_EQ(DURATION(-9223372036854776, 192'000'000).to_milliseconds(), (i64)-0x8000'0000'0000'0000);
+    EXPECT_EQ(DURATION(-9223372036854776, 192'000'001).to_milliseconds(), -0x7fff'ffff'ffff'ffff);
+    EXPECT_EQ(DURATION(-9223372036854776, 193'000'000).to_milliseconds(), -0x7fff'ffff'ffff'ffff);
+    EXPECT_EQ(DURATION(9223372036854775, 806'000'000).to_milliseconds(), 0x7fff'ffff'ffff'fffe);
+    EXPECT_EQ(DURATION(9223372036854775, 806'999'999).to_milliseconds(), 0x7fff'ffff'ffff'fffe);
+    EXPECT_EQ(DURATION(9223372036854775, 807'000'000).to_milliseconds(), 0x7fff'ffff'ffff'ffff);
+    EXPECT_EQ(DURATION(9223372036854775, 808'000'000).to_milliseconds(), 0x7fff'ffff'ffff'ffff);
 
     // Overflow, microseconds
-    EXPECT_EQ(DURATION(-9223372036855, 224'191'000).to_truncated_microseconds(), (i64)-0x8000'0000'0000'0000);
-    EXPECT_EQ(DURATION(-9223372036855, 224'192'000).to_truncated_microseconds(), (i64)-0x8000'0000'0000'0000);
-    EXPECT_EQ(DURATION(-9223372036855, 224'192'001).to_truncated_microseconds(), (i64)-0x7fff'ffff'ffff'ffff);
-    EXPECT_EQ(DURATION(-9223372036855, 224'193'000).to_truncated_microseconds(), (i64)-0x7fff'ffff'ffff'ffff);
-    EXPECT_EQ(DURATION(9223372036854, 775'806'000).to_truncated_microseconds(), 0x7fff'ffff'ffff'fffe);
-    EXPECT_EQ(DURATION(9223372036854, 775'806'999).to_truncated_microseconds(), 0x7fff'ffff'ffff'fffe);
-    EXPECT_EQ(DURATION(9223372036854, 775'807'000).to_truncated_microseconds(), 0x7fff'ffff'ffff'ffff);
-    EXPECT_EQ(DURATION(9223372036854, 775'808'000).to_truncated_microseconds(), 0x7fff'ffff'ffff'ffff);
+    EXPECT_EQ(DURATION(-9223372036855, 224'191'000).to_microseconds(), (i64)-0x8000'0000'0000'0000);
+    EXPECT_EQ(DURATION(-9223372036855, 224'192'000).to_microseconds(), (i64)-0x8000'0000'0000'0000);
+    EXPECT_EQ(DURATION(-9223372036855, 224'192'001).to_microseconds(), (i64)-0x7fff'ffff'ffff'ffff);
+    EXPECT_EQ(DURATION(-9223372036855, 224'193'000).to_microseconds(), (i64)-0x7fff'ffff'ffff'ffff);
+    EXPECT_EQ(DURATION(9223372036854, 775'806'000).to_microseconds(), 0x7fff'ffff'ffff'fffe);
+    EXPECT_EQ(DURATION(9223372036854, 775'806'999).to_microseconds(), 0x7fff'ffff'ffff'fffe);
+    EXPECT_EQ(DURATION(9223372036854, 775'807'000).to_microseconds(), 0x7fff'ffff'ffff'ffff);
+    EXPECT_EQ(DURATION(9223372036854, 775'808'000).to_microseconds(), 0x7fff'ffff'ffff'ffff);
 #endif
+}
+
+TEST_CASE(flooring)
+{
+    EXPECT_EQ(DURATION(2, 800'800'800).to_floored_seconds(), 2);
+    EXPECT_EQ(DURATION(2, 800'800'800).to_floored_milliseconds(), 2'800);
+    EXPECT_EQ(DURATION(-2, -800'800'800).to_floored_seconds(), -3);
+    EXPECT_EQ(DURATION(-2, -800'800'800).to_floored_milliseconds(), -2'801);
+    EXPECT_EQ(DURATION(0, -1).to_floored_seconds(), -1);
+    EXPECT_EQ(DURATION(0, -1).to_floored_milliseconds(), -1);
+
+    EXPECT_EQ(Duration::min().to_floored_seconds(), (i64)-0x8000'0000'0000'0000);
+    EXPECT_EQ(Duration::max().to_floored_seconds(), 0x7fff'ffff'ffff'ffff);
+    EXPECT_EQ(Duration::min().to_floored_milliseconds(), (i64)-0x8000'0000'0000'0000);
+    EXPECT_EQ(Duration::max().to_floored_milliseconds(), 0x7fff'ffff'ffff'ffff);
+    EXPECT_EQ(Duration::from_milliseconds(NumericLimits<i64>::min() + 1).to_floored_milliseconds(), NumericLimits<i64>::min() + 1);
+
+    auto after_epoch = UnixDateTime::from_nanoseconds_since_epoch(2'800'800'800);
+    EXPECT_EQ(after_epoch.seconds_since_epoch(), 2);
+    EXPECT_EQ(after_epoch.milliseconds_since_epoch(), 2'800);
+    auto before_epoch = UnixDateTime::from_nanoseconds_since_epoch(-2'800'800'800);
+    EXPECT_EQ(before_epoch.seconds_since_epoch(), -3);
+    EXPECT_EQ(before_epoch.milliseconds_since_epoch(), -2'801);
+}
+
+TEST_CASE(ceiling)
+{
+    EXPECT_EQ(DURATION(2, 800'800'800).to_ceiled_milliseconds(), 2'801);
+    EXPECT_EQ(DURATION(2, 800'000'000).to_ceiled_milliseconds(), 2'800);
+    EXPECT_EQ(DURATION(-2, -800'800'800).to_ceiled_milliseconds(), -2'800);
+    EXPECT_EQ(DURATION(0, 1).to_ceiled_milliseconds(), 1);
+    EXPECT_EQ(DURATION(0, -1).to_ceiled_milliseconds(), 0);
+
+    EXPECT_EQ(Duration::min().to_ceiled_milliseconds(), (i64)-0x8000'0000'0000'0000);
+    EXPECT_EQ(Duration::max().to_ceiled_milliseconds(), 0x7fff'ffff'ffff'ffff);
+    EXPECT_EQ(Duration::from_milliseconds(NumericLimits<i64>::min() + 1).to_ceiled_milliseconds(), NumericLimits<i64>::min() + 1);
 }
 
 TEST_CASE(is_negative)
@@ -346,16 +382,6 @@ TEST_CASE(years_to_days_since_epoch_points)
         i64 expected_days = entry.days;
         i64 actual_days = years_to_days_since_epoch(year);
         EXPECT_EQ(actual_days, expected_days);
-    }
-}
-
-BENCHMARK_CASE(years_to_days_since_epoch_benchmark)
-{
-    // This benchmark takes consistently "0ms" on Linux, and "0ms" on Serenity.
-    for (size_t i = 0; i < 100; ++i) {
-        i64 actual_days = years_to_days_since_epoch(-5877640);
-        (void)actual_days;
-        EXPECT_EQ(actual_days, -2147483456);
     }
 }
 
@@ -935,6 +961,11 @@ TEST_CASE(from_f64_seconds)
     EXPECT_EQ(Duration::from_seconds_f64(205321.25f), Duration::from_milliseconds(205321250));
     EXPECT_EQ(Duration::from_seconds_f64(-0.25f), Duration::from_milliseconds(-250));
     EXPECT_EQ(Duration::from_seconds_f64(-1.75f), Duration::from_milliseconds(-1750));
+
+    EXPECT_EQ(Duration::from_seconds_f64(6.548117914), Duration::from_nanoseconds(6'548'117'914));
+    EXPECT_EQ(Duration::from_seconds_f64(6.548117914).to_seconds_f64(), 6.548117914);
+    EXPECT_EQ(Duration::from_seconds_f64(-6.548117914), Duration::from_nanoseconds(-6'548'117'914));
+    EXPECT_EQ(Duration::from_seconds_f64(0.9999999996), Duration::from_seconds(1));
 
     EXPECT_DEATH("Converting float NaN seconds", (void)Duration::from_seconds_f64(NAN));
 }

@@ -1,8 +1,16 @@
 <!DOCTYPE html>
 <script src="../../include.js"></script>
+<script src="../../work-test.js"></script>
 <script>
     function animationFrame() {
         return new Promise(resolve => requestAnimationFrame(resolve));
+    }
+
+    function summarizeStyleTrace(text) {
+        const events = parseStyleTrace(text, { stylePassesOnly: true });
+        const passes = events.filter(event => event.event === "pass").map(event => event.kind);
+        const restyled = [...new Set(events.filter(event => event.event === "restyle" && event.outcome !== "kept").map(event => shortStyleName(event.element)))];
+        return `passes [${passes.join(", ")}], restyled [${restyled.join(", ")}]`;
     }
 
     async function resizeIframe(iframe, child, width) {
@@ -13,7 +21,7 @@
         child.internals.updateStyle();
     }
 
-    asyncTest(async done => {
+    promiseTest(async () => {
         const iframe = document.createElement("iframe");
         iframe.style.border = "0";
         iframe.style.width = "300px";
@@ -50,18 +58,18 @@
         child.internals.updateStyle();
         println(`initial shadow host color: ${child.getComputedStyle(host).color}`);
 
-        child.internals.resetStyleInvalidationCounters();
+        // A media query flip in the shadow tree's sheet that only changes what an @property rule
+        // registers styles at most the host.
+        child.internals.beginStyleTrace();
         await resizeIframe(iframe, child, 500);
-        let counters = child.internals.getStyleInvalidationCounters();
+        const resized = summarizeStyleTrace(child.internals.takeStyleTrace());
         println(`resized shadow host color: ${child.getComputedStyle(host).color}`);
-        println(`resized recomputed host side: ${counters.elementStyleRecomputations > 1}`);
+        println(`resized: ${resized}`);
 
-        child.internals.resetStyleInvalidationCounters();
+        child.internals.beginStyleTrace();
         await resizeIframe(iframe, child, 300);
-        counters = child.internals.getStyleInvalidationCounters();
+        const resizedBack = summarizeStyleTrace(child.internals.takeStyleTrace());
         println(`resized back shadow host color: ${child.getComputedStyle(host).color}`);
-        println(`resized back recomputed host side: ${counters.elementStyleRecomputations > 1}`);
-
-        done();
+        println(`resized back: ${resizedBack}`);
     });
 </script>

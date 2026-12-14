@@ -8,6 +8,7 @@
 #include <AK/GenericShorthands.h>
 #include <AK/OwnPtr.h>
 #include <AK/Utf16View.h>
+#include <AK/kmalloc.h>
 #include <LibUnicode/CharacterTypes.h>
 #include <LibUnicode/ICU.h>
 #include <LibUnicode/Locale.h>
@@ -18,47 +19,6 @@
 #include <unicode/utf8.h>
 
 namespace Unicode {
-
-SegmenterGranularity segmenter_granularity_from_string(StringView segmenter_granularity)
-{
-    if (segmenter_granularity == "grapheme"sv)
-        return SegmenterGranularity::Grapheme;
-    if (segmenter_granularity == "line"sv)
-        return SegmenterGranularity::Line;
-    if (segmenter_granularity == "sentence"sv)
-        return SegmenterGranularity::Sentence;
-    if (segmenter_granularity == "word"sv)
-        return SegmenterGranularity::Word;
-    VERIFY_NOT_REACHED();
-}
-
-SegmenterGranularity segmenter_granularity_from_string(Utf16View segmenter_granularity)
-{
-    if (segmenter_granularity == "grapheme"sv)
-        return SegmenterGranularity::Grapheme;
-    if (segmenter_granularity == "line"sv)
-        return SegmenterGranularity::Line;
-    if (segmenter_granularity == "sentence"sv)
-        return SegmenterGranularity::Sentence;
-    if (segmenter_granularity == "word"sv)
-        return SegmenterGranularity::Word;
-    VERIFY_NOT_REACHED();
-}
-
-Utf16String segmenter_granularity_to_string(SegmenterGranularity segmenter_granularity)
-{
-    switch (segmenter_granularity) {
-    case SegmenterGranularity::Grapheme:
-        return "grapheme"_utf16;
-    case SegmenterGranularity::Line:
-        return "line"_utf16;
-    case SegmenterGranularity::Sentence:
-        return "sentence"_utf16;
-    case SegmenterGranularity::Word:
-        return "word"_utf16;
-    }
-    VERIFY_NOT_REACHED();
-}
 
 // Fast path segmenter for ASCII text where every character is its own grapheme.
 // This avoids all ICU overhead for the common case of ASCII-only text.
@@ -556,7 +516,7 @@ public:
         auto view = m_segmented_text.get<String>().bytes_as_string_view();
 
         UText utext = UTEXT_INITIALIZER;
-        utext_openUTF8(&utext, view.characters_without_null_termination(), static_cast<i64>(view.length()), &status);
+        utext_openUTF8(&utext, view.characters_without_null_termination(), icu_length(view.length()), &status);
         verify_icu_success(status);
 
         m_segmenter->setText(&utext, status);
@@ -572,7 +532,8 @@ public:
             return;
         }
 
-        m_segmented_text = icu::UnicodeString { text.utf16_span().data(), static_cast<i32>(text.length_in_code_units()) };
+        // NB: Latin-1 that is not ASCII is segmented as UTF-16, so that the boundaries are code unit offsets.
+        m_segmented_text = icu_string_copy(text);
         m_segmenter->setText(m_segmented_text.get<icu::UnicodeString>());
     }
 
@@ -648,21 +609,20 @@ public:
 private:
     i32 align_boundary(size_t boundary)
     {
-        auto icu_boundary = static_cast<i32>(boundary);
-
         return m_segmented_text.visit(
             [&](String const& text) {
                 if (boundary >= text.byte_count())
-                    return static_cast<i32>(text.byte_count());
+                    return icu_length(text.byte_count());
 
+                auto icu_boundary = icu_length(boundary);
                 U8_SET_CP_START(text.bytes().data(), 0, icu_boundary);
                 return icu_boundary;
             },
             [&](icu::UnicodeString const& text) {
-                if (icu_boundary >= text.length())
+                if (boundary >= static_cast<size_t>(text.length()))
                     return text.length();
 
-                return text.getChar32Start(icu_boundary);
+                return text.getChar32Start(icu_length(boundary));
             },
             [](Empty) -> i32 { VERIFY_NOT_REACHED(); });
     }
@@ -695,19 +655,18 @@ NonnullOwnPtr<Segmenter> Segmenter::create(Utf16View locale, SegmenterGranularit
 {
     UErrorCode status = U_ZERO_ERROR;
 
-    auto locale_data = LocaleData::for_locale(locale.bytes());
-    VERIFY(locale_data.has_value());
+    auto& locale_data = LocaleData::for_locale_or_default(locale);
 
     auto segmenter = adopt_own_if_nonnull([&]() {
         switch (segmenter_granularity) {
         case SegmenterGranularity::Grapheme:
-            return icu::BreakIterator::createCharacterInstance(locale_data->locale(), status);
+            return icu::BreakIterator::createCharacterInstance(locale_data.locale(), status);
         case SegmenterGranularity::Line:
-            return icu::BreakIterator::createLineInstance(locale_data->locale(), status);
+            return icu::BreakIterator::createLineInstance(locale_data.locale(), status);
         case SegmenterGranularity::Sentence:
-            return icu::BreakIterator::createSentenceInstance(locale_data->locale(), status);
+            return icu::BreakIterator::createSentenceInstance(locale_data.locale(), status);
         case SegmenterGranularity::Word:
-            return icu::BreakIterator::createWordInstance(locale_data->locale(), status);
+            return icu::BreakIterator::createWordInstance(locale_data.locale(), status);
         }
         VERIFY_NOT_REACHED();
     }());
@@ -737,34 +696,78 @@ OwnPtr<Segmenter> Segmenter::try_create_for_ascii_line(Utf16View const& text)
 
 bool Segmenter::should_continue_beyond_word(Utf16View const& word)
 {
+    bool has_base = false;
     for (auto code_point : word) {
-        if (!code_point_has_punctuation_general_category(code_point) && !code_point_has_separator_general_category(code_point))
+        if (code_point_has_punctuation_general_category(code_point) || code_point_has_symbol_general_category(code_point) || code_point_has_separator_general_category(code_point))
+            has_base = true;
+        else if (!code_point_extends_grapheme_cluster(code_point))
             return false;
     }
-    return true;
+    return has_base;
 }
 
 }
 
 struct UnicodeLayoutSegmenterHandle {
+    AK_ALLOC_WITH_KMALLOC;
+
     NonnullOwnPtr<Unicode::Segmenter> segmenter;
     Vector<char> ascii_storage;
 };
 
+enum class UnicodeLayoutLineBreakMode : u8 {
+    Strict,
+    Normal,
+    Loose,
+    LooseJapanese,
+    LooseChinese,
+};
+
 extern "C" {
 void* unicode_layout_grapheme_segmenter_create(u16 const*, size_t);
-void* unicode_layout_line_segmenter_create(u16 const*, size_t);
+void* unicode_layout_line_segmenter_create(u16 const*, size_t, UnicodeLayoutLineBreakMode);
+void unicode_layout_word_boundaries(u16 const*, size_t, size_t, size_t*, size_t*);
 i64 unicode_layout_segmenter_next_boundary(void*, size_t, bool);
 void unicode_layout_segmenter_destroy(void*);
 }
 
-static Unicode::Segmenter& unicode_layout_segmenter_prototype(Unicode::SegmenterGranularity granularity)
+static Unicode::Segmenter& unicode_layout_segmenter_prototype(Unicode::SegmenterGranularity granularity, UnicodeLayoutLineBreakMode line_break_mode = UnicodeLayoutLineBreakMode::Strict)
 {
     static thread_local Unicode::Segmenter* grapheme_prototype = nullptr;
-    static thread_local Unicode::Segmenter* line_prototype = nullptr;
-    auto& prototype = granularity == Unicode::SegmenterGranularity::Grapheme ? grapheme_prototype : line_prototype;
-    if (!prototype)
-        prototype = Unicode::Segmenter::create(granularity).leak_ptr();
+    static thread_local Unicode::Segmenter* line_prototypes[5] {};
+    static thread_local Unicode::Segmenter* word_prototype = nullptr;
+    auto& prototype = granularity == Unicode::SegmenterGranularity::Grapheme ? grapheme_prototype
+        : granularity == Unicode::SegmenterGranularity::Word                 ? word_prototype
+                                                                             : line_prototypes[to_underlying(line_break_mode)];
+    if (!prototype) {
+        // https://drafts.csswg.org/css-text-3/#line-break-property
+        // The following breaks are forbidden for normal and strict line breaking and allowed in loose:
+        // - breaks before Japanese small kana or the Katakana-Hiragana prolonged sound mark, i.e. characters from the
+        //   Unicode line breaking class CJ.
+        // INTEROP: Chrome and Firefox allow breaks before CJ characters for normal as well as loose, despite the
+        //          current specification forbidding them for normal. ICU's normal tailoring resolves CJ to ID.
+        // The following breaks are allowed for loose if the writing system is Chinese or Japanese and are otherwise forbidden:
+        // - breaks before certain centered punctuation marks:
+        //   U+30FB, U+FF1A, U+FF1B, U+FF65, U+203C, U+2047, U+2048, U+2049, U+FF01, U+FF1F
+        // NB: ICU's Japanese and Chinese loose tailorings implement these language-specific breaks.
+        switch (line_break_mode) {
+        case UnicodeLayoutLineBreakMode::Strict:
+            prototype = Unicode::Segmenter::create(granularity).leak_ptr();
+            break;
+        case UnicodeLayoutLineBreakMode::Normal:
+            prototype = Unicode::Segmenter::create("en-u-lb-normal"_utf16, granularity).leak_ptr();
+            break;
+        case UnicodeLayoutLineBreakMode::Loose:
+            prototype = Unicode::Segmenter::create("en-u-lb-loose"_utf16, granularity).leak_ptr();
+            break;
+        case UnicodeLayoutLineBreakMode::LooseJapanese:
+            prototype = Unicode::Segmenter::create("ja-u-lb-loose"_utf16, granularity).leak_ptr();
+            break;
+        case UnicodeLayoutLineBreakMode::LooseChinese:
+            prototype = Unicode::Segmenter::create("zh-u-lb-loose"_utf16, granularity).leak_ptr();
+            break;
+        }
+    }
     return *prototype;
 }
 
@@ -782,7 +785,7 @@ extern "C" void* unicode_layout_grapheme_segmenter_create(u16 const* text, size_
     return new UnicodeLayoutSegmenterHandle { .segmenter = move(segmenter), .ascii_storage = {} };
 }
 
-extern "C" void* unicode_layout_line_segmenter_create(u16 const* text, size_t length_in_code_units)
+extern "C" void* unicode_layout_line_segmenter_create(u16 const* text, size_t length_in_code_units, UnicodeLayoutLineBreakMode line_break_mode)
 {
     auto view = Utf16View { reinterpret_cast<char16_t const*>(text), length_in_code_units };
     if (view.is_ascii()) {
@@ -792,7 +795,7 @@ extern "C" void* unicode_layout_line_segmenter_create(u16 const* text, size_t le
             ascii_storage.unchecked_append(static_cast<char>(text[index]));
         auto ascii_view = ascii_storage.is_empty()
             ? Utf16View {}
-            : Utf16View { StringView { ascii_storage.data(), ascii_storage.size() } };
+            : Utf16View::from_ascii(StringView { ascii_storage.data(), ascii_storage.size() });
         if (auto segmenter = Unicode::Segmenter::try_create_for_ascii_line(ascii_view)) {
             return new UnicodeLayoutSegmenterHandle {
                 .segmenter = segmenter.release_nonnull(),
@@ -800,9 +803,17 @@ extern "C" void* unicode_layout_line_segmenter_create(u16 const* text, size_t le
             };
         }
     }
-    auto segmenter = unicode_layout_segmenter_prototype(Unicode::SegmenterGranularity::Line).clone();
+    auto segmenter = unicode_layout_segmenter_prototype(Unicode::SegmenterGranularity::Line, line_break_mode).clone();
     segmenter->set_segmented_text(view);
     return new UnicodeLayoutSegmenterHandle { .segmenter = move(segmenter), .ascii_storage = {} };
+}
+
+extern "C" void unicode_layout_word_boundaries(u16 const* text, size_t length, size_t offset, size_t* start, size_t* end)
+{
+    auto segmenter = unicode_layout_segmenter_prototype(Unicode::SegmenterGranularity::Word).clone();
+    segmenter->set_segmented_text(Utf16View { reinterpret_cast<char16_t const*>(text), length });
+    *start = segmenter->previous_boundary(offset, Unicode::Segmenter::Inclusive::Yes).value_or(0);
+    *end = segmenter->next_boundary(offset).value_or(length);
 }
 
 extern "C" i64 unicode_layout_segmenter_next_boundary(void* handle, size_t index, bool inclusive)

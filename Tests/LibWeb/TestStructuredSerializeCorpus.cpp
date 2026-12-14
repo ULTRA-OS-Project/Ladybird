@@ -253,7 +253,12 @@ static Vector<CorpusEntry> build_corpus_entries()
 
         Array<u8, 16> bitmap_pixels {};
         add("serializable-ImageBitmap"_string, image_bitmap_record(2, 2, 8, "BGRA8888"sv, "premultiplied"sv, { bitmap_pixels.data(), bitmap_pixels.size() }));
+        Array<u8, 3> display_p3 { 1, 12, 13 }; // CICP, SMPTE432 primaries, sRGB transfer characteristics
+        add("serializable-ImageBitmap-display-p3"_string, image_bitmap_record(2, 2, 8, "BGRA8888"sv, "premultiplied"sv, { bitmap_pixels.data(), bitmap_pixels.size() }, { display_p3.data(), display_p3.size() }));
     }
+
+    for (auto& golden : file_system_handle_goldens())
+        add(MUST(String::formatted("serializable-{}", golden.identifier)), move(golden.record));
 
     add("serializable-CryptoKey"_string, crypto_key_full_record("secret"sv, "deriveKey"sv, alg_key_algorithm("HKDF"sv), handle_byte_buffer("0123456789abcdef"sv.bytes())));
     for (auto const& golden : crypto_algorithm_goldens())
@@ -345,8 +350,12 @@ TEST_CASE(corpus_covers_the_stable_format_surface)
         EXPECT(has_entry(*name));
     }
 
-    for (auto const& entry : Web::HTML::serializable_storage_registry())
+    for (auto const& entry : Web::HTML::serializable_storage_registry()) {
+        // A WebAssembly.Module is never serialized for storage.
+        if (entry.interface_name == Web::Bindings::InterfaceName::Module)
+            continue;
         EXPECT(has_entry(MUST(String::formatted("serializable-{}", entry.identifier))));
+    }
 
     for (auto const& expectation : Web::Crypto::s_key_algorithm_tag_expectations) {
         if (expectation.expectation == Web::HTML::Expectation::PositiveGolden)
@@ -386,8 +395,8 @@ TEST_CASE(corpus_files_are_present_and_decode)
         auto bytes = MUST(file->read_until_eof());
 
         Web::HTML::StorageSerializationRecord record { move(bytes) };
-        auto result = crypto_storage_deserialize(record);
-        if (result.is_exception())
+        auto result = principal_storage_deserialize(record);
+        if (result.is_error())
             FAIL(MUST(String::formatted("Corpus file {} no longer deserializes", name)));
         ++decoded_count;
     }

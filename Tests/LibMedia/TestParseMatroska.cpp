@@ -5,6 +5,8 @@
  */
 
 #include <AK/ByteBuffer.h>
+#include <AK/GenericShorthands.h>
+#include <AK/Math.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
@@ -13,18 +15,22 @@
 #include <LibMedia/Containers/Matroska/MatroskaDemuxer.h>
 #include <LibMedia/IncrementallyPopulatedStream.h>
 #include <LibMedia/ReadonlyBytesCursor.h>
+#include <LibMediaCodecs/Codecs/HDR10Plus.h>
+#include <LibMediaCodecs/Limits.h>
 #include <LibTest/TestCase.h>
 
 #include <LibMedia/Containers/Matroska/Reader.h>
 
 #include "TestMediaCommon.h"
 
-static Media::Matroska::Streamer streamer_from_bytes(ReadonlyBytes bytes)
+namespace {
+
+Media::Matroska::Streamer streamer_from_bytes(ReadonlyBytes bytes)
 {
     return Media::Matroska::Streamer(make_ref_counted<Media::ReadonlyBytesCursor>(bytes));
 }
 
-static void append_ebml_id(ByteBuffer& data, u32 id)
+void append_ebml_id(ByteBuffer& data, u32 id)
 {
     bool saw_non_zero_byte = false;
     for (int shift = 24; shift >= 0; shift -= 8) {
@@ -36,21 +42,21 @@ static void append_ebml_id(ByteBuffer& data, u32 id)
     }
 }
 
-static void append_big_endian_uint(ByteBuffer& data, u64 value, size_t value_byte_width)
+void append_big_endian_uint(ByteBuffer& data, u64 value, size_t value_byte_width)
 {
     VERIFY(value_byte_width <= sizeof(value));
     for (auto shift = static_cast<int>((value_byte_width - 1) * 8); shift >= 0; shift -= 8)
         data.append(static_cast<u8>(value >> shift));
 }
 
-static void patch_big_endian_uint(ByteBuffer& data, size_t offset, u64 value, size_t value_byte_width)
+void patch_big_endian_uint(ByteBuffer& data, size_t offset, u64 value, size_t value_byte_width)
 {
     VERIFY(offset + value_byte_width <= data.size());
     for (size_t i = 0; i < value_byte_width; ++i)
         data[offset + i] = static_cast<u8>(value >> ((value_byte_width - i - 1) * 8));
 }
 
-static void append_ebml_size(ByteBuffer& data, u64 element_data_size, size_t vint_byte_width = 1)
+void append_ebml_size(ByteBuffer& data, u64 element_data_size, size_t vint_byte_width = 1)
 {
     VERIFY(vint_byte_width >= 1);
     VERIFY(vint_byte_width <= 8);
@@ -61,7 +67,7 @@ static void append_ebml_size(ByteBuffer& data, u64 element_data_size, size_t vin
     data[size_payload_offset] |= 1u << (8 - vint_byte_width);
 }
 
-static void patch_ebml_size(ByteBuffer& data, size_t offset, u64 element_data_size, size_t vint_byte_width)
+void patch_ebml_size(ByteBuffer& data, size_t offset, u64 element_data_size, size_t vint_byte_width)
 {
     VERIFY(vint_byte_width >= 1);
     VERIFY(vint_byte_width <= 8);
@@ -77,7 +83,7 @@ struct EBMLMaster {
     size_t payload_start { 0 };
 };
 
-static EBMLMaster begin_ebml_master(ByteBuffer& data, u32 id)
+EBMLMaster begin_ebml_master(ByteBuffer& data, u32 id)
 {
     append_ebml_id(data, id);
     auto size_offset = data.size();
@@ -85,12 +91,12 @@ static EBMLMaster begin_ebml_master(ByteBuffer& data, u32 id)
     return { size_offset, data.size() };
 }
 
-static void finish_ebml_master(ByteBuffer& data, EBMLMaster master)
+void finish_ebml_master(ByteBuffer& data, EBMLMaster master)
 {
     patch_ebml_size(data, master.size_offset, data.size() - master.payload_start, 8);
 }
 
-static size_t append_ebml_uint(ByteBuffer& data, u32 id, u64 value, size_t value_byte_width = 0)
+size_t append_ebml_uint(ByteBuffer& data, u32 id, u64 value, size_t value_byte_width = 0)
 {
     append_ebml_id(data, id);
     if (value_byte_width == 0) {
@@ -104,20 +110,27 @@ static size_t append_ebml_uint(ByteBuffer& data, u32 id, u64 value, size_t value
     return payload_position;
 }
 
-static void append_ebml_string(ByteBuffer& data, u32 id, StringView value)
+void append_ebml_float(ByteBuffer& data, u32 id, double value)
+{
+    append_ebml_id(data, id);
+    append_ebml_size(data, sizeof(value));
+    append_big_endian_uint(data, bit_cast<u64>(value), sizeof(value));
+}
+
+void append_ebml_string(ByteBuffer& data, u32 id, StringView value)
 {
     append_ebml_id(data, id);
     append_ebml_size(data, value.length());
     data.append(value.bytes());
 }
 
-static void append_empty_ebml_master(ByteBuffer& data, u32 id)
+void append_empty_ebml_master(ByteBuffer& data, u32 id)
 {
     auto master = begin_ebml_master(data, id);
     finish_ebml_master(data, master);
 }
 
-static size_t append_seek_head(ByteBuffer& data, u32 target_id)
+size_t append_seek_head(ByteBuffer& data, u32 target_id)
 {
     auto seek_head = begin_ebml_master(data, Media::Matroska::SEEK_HEAD_ELEMENT_ID);
     auto seek = begin_ebml_master(data, Media::Matroska::SEEK_ELEMENT_ID);
@@ -128,13 +141,105 @@ static size_t append_seek_head(ByteBuffer& data, u32 target_id)
     return seek_position_payload_offset;
 }
 
+void append_ebml_binary(ByteBuffer& data, u32 id, ReadonlyBytes value)
+{
+    append_ebml_id(data, id);
+    append_ebml_size(data, value.size());
+    MUST(data.try_append(value));
+}
+
+// An AV1 configuration record whose sequence header describes BT.2020 with the SMPTE 2084 transfer function.
+constexpr Array<u8, 21> BT2020_PQ_AV1_CONFIGURATION_RECORD {
+    0x81, 0x08, 0x0c, 0x00,
+    0x0a, 0x0f, 0x00, 0x00, 0x00, 0x43, 0xfc, 0x1d, 0xfc, 0x10, 0xdd, 0xc2, 0x79, 0x90, 0x91, 0x00, 0x90
+};
+
+enum class WithColorElement : u8 {
+    No,
+    Yes,
+    WithOnlyHighDynamicRangeMetadata,
+    WithInfiniteMasteringLuminance,
+    WithTwoByteMasteringLuminance,
+    WithOnlyMasteringLuminances,
+    WithOutOfRangeMasteringChromaticity,
+    WithNineByteMaximumContentLightLevel,
+};
+
+ByteBuffer make_matroska_with_av1_track(WithColorElement with_color_element, Function<void(ByteBuffer&)> const& append_cluster_contents = {})
+{
+    ByteBuffer data;
+    auto ebml_header = begin_ebml_master(data, Media::Matroska::EBML_MASTER_ELEMENT_ID);
+    append_ebml_string(data, Media::Matroska::DOCTYPE_ELEMENT_ID, "webm"sv);
+    append_ebml_uint(data, Media::Matroska::DOCTYPE_VERSION_ELEMENT_ID, 4);
+    finish_ebml_master(data, ebml_header);
+
+    auto segment = begin_ebml_master(data, Media::Matroska::SEGMENT_ELEMENT_ID);
+    auto info = begin_ebml_master(data, Media::Matroska::SEGMENT_INFORMATION_ELEMENT_ID);
+    append_ebml_uint(data, Media::Matroska::TIMESTAMP_SCALE_ID, 1000000);
+    finish_ebml_master(data, info);
+
+    auto tracks = begin_ebml_master(data, Media::Matroska::TRACK_ELEMENT_ID);
+    auto track_entry = begin_ebml_master(data, Media::Matroska::TRACK_ENTRY_ID);
+    append_ebml_uint(data, Media::Matroska::TRACK_NUMBER_ID, 1);
+    append_ebml_uint(data, Media::Matroska::TRACK_UID_ID, 1);
+    append_ebml_uint(data, Media::Matroska::TRACK_TYPE_ID, 1);
+    append_ebml_string(data, Media::Matroska::TRACK_CODEC_ID, "V_AV1"sv);
+    append_ebml_binary(data, Media::Matroska::TRACK_CODEC_PRIVATE_ID, BT2020_PQ_AV1_CONFIGURATION_RECORD);
+    auto video = begin_ebml_master(data, Media::Matroska::TRACK_VIDEO_ID);
+    append_ebml_uint(data, Media::Matroska::PIXEL_WIDTH_ID, 1920);
+    append_ebml_uint(data, Media::Matroska::PIXEL_HEIGHT_ID, 1080);
+    if (with_color_element == WithColorElement::Yes) {
+        auto color = begin_ebml_master(data, Media::Matroska::COLOR_ENTRY_ID);
+        append_ebml_uint(data, Media::Matroska::PRIMARIES_ID, 1);
+        append_ebml_uint(data, Media::Matroska::TRANSFER_CHARACTERISTICS_ID, 1);
+        append_ebml_uint(data, Media::Matroska::MATRIX_COEFFICIENTS_ID, 1);
+        finish_ebml_master(data, color);
+    } else if (with_color_element != WithColorElement::No) {
+        auto color = begin_ebml_master(data, Media::Matroska::COLOR_ENTRY_ID);
+        if (with_color_element == WithColorElement::WithNineByteMaximumContentLightLevel)
+            append_ebml_binary(data, Media::Matroska::MAX_CLL_ID, Array<u8, 9> { 0, 0, 0, 0, 0, 0, 0, 0x03, 0xed });
+        else
+            append_ebml_uint(data, Media::Matroska::MAX_CLL_ID, 1005);
+        append_ebml_uint(data, Media::Matroska::MAX_FALL_ID, 315);
+        auto mastering_metadata = begin_ebml_master(data, Media::Matroska::MASTERING_METADATA_ID);
+        if (with_color_element != WithColorElement::WithOnlyMasteringLuminances) {
+            append_ebml_float(data, Media::Matroska::PRIMARY_R_CHROMATICITY_X_ID, with_color_element == WithColorElement::WithOutOfRangeMasteringChromaticity ? 1.25 : 0.708);
+            append_ebml_float(data, Media::Matroska::PRIMARY_R_CHROMATICITY_Y_ID, 0.292);
+            append_ebml_float(data, Media::Matroska::PRIMARY_G_CHROMATICITY_X_ID, 0.170);
+            append_ebml_float(data, Media::Matroska::PRIMARY_G_CHROMATICITY_Y_ID, 0.797);
+            append_ebml_float(data, Media::Matroska::PRIMARY_B_CHROMATICITY_X_ID, 0.131);
+            append_ebml_float(data, Media::Matroska::PRIMARY_B_CHROMATICITY_Y_ID, 0.046);
+            append_ebml_float(data, Media::Matroska::WHITE_POINT_CHROMATICITY_X_ID, 0.3127);
+            append_ebml_float(data, Media::Matroska::WHITE_POINT_CHROMATICITY_Y_ID, 0.3290);
+        }
+        if (with_color_element == WithColorElement::WithTwoByteMasteringLuminance)
+            append_ebml_binary(data, Media::Matroska::LUMINANCE_MAX_ID, Array<u8, 2> { 0x03, 0xe8 });
+        else
+            append_ebml_float(data, Media::Matroska::LUMINANCE_MAX_ID, with_color_element == WithColorElement::WithInfiniteMasteringLuminance ? AK::Infinity<double> : 1000);
+        append_ebml_float(data, Media::Matroska::LUMINANCE_MIN_ID, 0.005);
+        finish_ebml_master(data, mastering_metadata);
+        finish_ebml_master(data, color);
+    }
+    finish_ebml_master(data, video);
+    finish_ebml_master(data, track_entry);
+    finish_ebml_master(data, tracks);
+
+    auto cluster = begin_ebml_master(data, Media::Matroska::CLUSTER_ELEMENT_ID);
+    append_ebml_uint(data, Media::Matroska::TIMESTAMP_ID, 0);
+    if (append_cluster_contents)
+        append_cluster_contents(data);
+    finish_ebml_master(data, cluster);
+    finish_ebml_master(data, segment);
+    return data;
+}
+
 struct LinkedSeekHeadsTestFile {
     ByteBuffer data;
     size_t cluster_end { 0 };
     size_t cues_position { 0 };
 };
 
-static LinkedSeekHeadsTestFile make_matroska_with_linked_seek_heads(size_t seek_head_count = 3)
+LinkedSeekHeadsTestFile make_matroska_with_linked_seek_heads(size_t seek_head_count = 3)
 {
     VERIFY(seek_head_count > 0);
 
@@ -144,8 +249,7 @@ static LinkedSeekHeadsTestFile make_matroska_with_linked_seek_heads(size_t seek_
     append_ebml_uint(data, Media::Matroska::DOCTYPE_VERSION_ELEMENT_ID, 4);
     finish_ebml_master(data, ebml_header);
 
-    append_ebml_id(data, Media::Matroska::SEGMENT_ELEMENT_ID);
-    data.append(0xff); // Unknown Segment size.
+    auto segment = begin_ebml_master(data, Media::Matroska::SEGMENT_ELEMENT_ID);
     auto segment_contents_position = data.size();
 
     Vector<size_t> seek_head_positions;
@@ -201,7 +305,172 @@ static LinkedSeekHeadsTestFile make_matroska_with_linked_seek_heads(size_t seek_
         patch_big_endian_uint(data, seek_head_position_patch_offsets[i], target_position - segment_contents_position, 8);
     }
 
+    finish_ebml_master(data, segment);
+
     return { move(data), cluster_end, cues_position };
+}
+
+enum class SegmentSize : u8 {
+    Undeclared,
+    LongerThanTheStream,
+};
+
+enum class ClusterSize : u8 {
+    Known,
+    Unknown,
+};
+
+ByteBuffer make_matroska_without_cues(SegmentSize segment_size, ClusterSize cluster_size)
+{
+    ByteBuffer data;
+    auto ebml_header = begin_ebml_master(data, Media::Matroska::EBML_MASTER_ELEMENT_ID);
+    append_ebml_string(data, Media::Matroska::DOCTYPE_ELEMENT_ID, "webm"sv);
+    append_ebml_uint(data, Media::Matroska::DOCTYPE_VERSION_ELEMENT_ID, 4);
+    finish_ebml_master(data, ebml_header);
+
+    append_ebml_id(data, Media::Matroska::SEGMENT_ELEMENT_ID);
+    auto segment_size_offset = data.size();
+    append_ebml_size(data, 0, 8);
+    auto segment_contents_position = data.size();
+
+    auto info = begin_ebml_master(data, Media::Matroska::SEGMENT_INFORMATION_ELEMENT_ID);
+    append_ebml_uint(data, Media::Matroska::TIMESTAMP_SCALE_ID, 1000000);
+    finish_ebml_master(data, info);
+
+    auto tracks = begin_ebml_master(data, Media::Matroska::TRACK_ELEMENT_ID);
+    auto track_entry = begin_ebml_master(data, Media::Matroska::TRACK_ENTRY_ID);
+    append_ebml_uint(data, Media::Matroska::TRACK_NUMBER_ID, 1);
+    append_ebml_uint(data, Media::Matroska::TRACK_UID_ID, 1);
+    append_ebml_uint(data, Media::Matroska::TRACK_TYPE_ID, 1);
+    append_ebml_string(data, Media::Matroska::TRACK_CODEC_ID, "V_VP9"sv);
+    auto video = begin_ebml_master(data, Media::Matroska::TRACK_VIDEO_ID);
+    append_ebml_uint(data, Media::Matroska::PIXEL_WIDTH_ID, 1);
+    append_ebml_uint(data, Media::Matroska::PIXEL_HEIGHT_ID, 1);
+    finish_ebml_master(data, video);
+    finish_ebml_master(data, track_entry);
+    finish_ebml_master(data, tracks);
+
+    if (cluster_size == ClusterSize::Unknown) {
+        append_ebml_id(data, Media::Matroska::CLUSTER_ELEMENT_ID);
+        data.append(0xff);
+        append_ebml_uint(data, Media::Matroska::TIMESTAMP_ID, 0);
+    } else {
+        auto cluster = begin_ebml_master(data, Media::Matroska::CLUSTER_ELEMENT_ID);
+        append_ebml_uint(data, Media::Matroska::TIMESTAMP_ID, 0);
+        finish_ebml_master(data, cluster);
+    }
+
+    switch (segment_size) {
+    case SegmentSize::Undeclared:
+        patch_big_endian_uint(data, segment_size_offset, 0x01ffffffffffffff, 8);
+        break;
+    case SegmentSize::LongerThanTheStream:
+        patch_ebml_size(data, segment_size_offset, data.size() - segment_contents_position + 1, 8);
+        break;
+    }
+
+    return data;
+}
+
+ByteBuffer make_matroska_with_cue_points_for_tracks(Vector<Vector<u64>> const& track_numbers_of_cue_points)
+{
+    ByteBuffer data;
+    auto ebml_header = begin_ebml_master(data, Media::Matroska::EBML_MASTER_ELEMENT_ID);
+    append_ebml_string(data, Media::Matroska::DOCTYPE_ELEMENT_ID, "webm"sv);
+    append_ebml_uint(data, Media::Matroska::DOCTYPE_VERSION_ELEMENT_ID, 4);
+    finish_ebml_master(data, ebml_header);
+
+    auto segment = begin_ebml_master(data, Media::Matroska::SEGMENT_ELEMENT_ID);
+    auto segment_contents_position = data.size();
+
+    auto info = begin_ebml_master(data, Media::Matroska::SEGMENT_INFORMATION_ELEMENT_ID);
+    append_ebml_uint(data, Media::Matroska::TIMESTAMP_SCALE_ID, 1000000);
+    finish_ebml_master(data, info);
+
+    auto tracks = begin_ebml_master(data, Media::Matroska::TRACK_ELEMENT_ID);
+    auto track_entry = begin_ebml_master(data, Media::Matroska::TRACK_ENTRY_ID);
+    append_ebml_uint(data, Media::Matroska::TRACK_NUMBER_ID, 1);
+    append_ebml_uint(data, Media::Matroska::TRACK_UID_ID, 1);
+    append_ebml_uint(data, Media::Matroska::TRACK_TYPE_ID, 1);
+    append_ebml_string(data, Media::Matroska::TRACK_CODEC_ID, "V_VP9"sv);
+    auto video = begin_ebml_master(data, Media::Matroska::TRACK_VIDEO_ID);
+    append_ebml_uint(data, Media::Matroska::PIXEL_WIDTH_ID, 1);
+    append_ebml_uint(data, Media::Matroska::PIXEL_HEIGHT_ID, 1);
+    finish_ebml_master(data, video);
+    finish_ebml_master(data, track_entry);
+    finish_ebml_master(data, tracks);
+
+    auto cluster_position = data.size() - segment_contents_position;
+    auto cluster = begin_ebml_master(data, Media::Matroska::CLUSTER_ELEMENT_ID);
+    append_ebml_uint(data, Media::Matroska::TIMESTAMP_ID, 0);
+    finish_ebml_master(data, cluster);
+
+    auto cues = begin_ebml_master(data, Media::Matroska::CUES_ID);
+    for (size_t i = 0; i < track_numbers_of_cue_points.size(); i++) {
+        auto cue_point = begin_ebml_master(data, Media::Matroska::CUE_POINT_ID);
+        append_ebml_uint(data, Media::Matroska::CUE_TIME_ID, i);
+        for (auto track_number : track_numbers_of_cue_points[i]) {
+            auto cue_track_positions = begin_ebml_master(data, Media::Matroska::CUE_TRACK_POSITIONS_ID);
+            append_ebml_uint(data, Media::Matroska::CUE_TRACK_ID, track_number);
+            append_ebml_uint(data, Media::Matroska::CUE_CLUSTER_POSITION_ID, cluster_position);
+            finish_ebml_master(data, cue_track_positions);
+        }
+        finish_ebml_master(data, cue_point);
+    }
+    finish_ebml_master(data, cues);
+
+    finish_ebml_master(data, segment);
+    return data;
+}
+
+ByteBuffer make_track_entry_with_element_of_size(u32 id, size_t payload_size)
+{
+    ByteBuffer data;
+    auto track_entry = begin_ebml_master(data, Media::Matroska::TRACK_ENTRY_ID);
+    append_ebml_uint(data, Media::Matroska::TRACK_NUMBER_ID, 1);
+    append_ebml_id(data, id);
+    append_ebml_size(data, payload_size, 4);
+    auto payload_offset = data.size();
+    MUST(data.try_resize(payload_offset + payload_size));
+    data.bytes().slice(payload_offset).fill('a');
+    finish_ebml_master(data, track_entry);
+    return data;
+}
+
+Media::DecoderErrorOr<NonnullRefPtr<Media::Matroska::TrackEntry>> parse_track_entry(ByteBuffer const& data)
+{
+    // Parsing starts after the element ID.
+    auto streamer = streamer_from_bytes(data.bytes().slice(1));
+    return Media::Matroska::Reader::parse_track_entry(streamer);
+}
+
+}
+
+TEST_CASE(reader_reads_segment_with_no_declared_size_and_no_cues)
+{
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(make_matroska_without_cues(SegmentSize::Undeclared, ClusterSize::Known));
+
+    auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
+    EXPECT_EQ(MUST(reader.track_count()), 1u);
+    EXPECT(!reader.cue_points_for_track(1).has_value());
+}
+
+TEST_CASE(reader_reads_cluster_with_no_declared_size)
+{
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(make_matroska_without_cues(SegmentSize::Undeclared, ClusterSize::Unknown));
+
+    auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
+    EXPECT_EQ(MUST(reader.track_count()), 1u);
+    EXPECT(!reader.cue_points_for_track(1).has_value());
+}
+
+TEST_CASE(reader_reads_segment_that_ends_before_its_declared_size)
+{
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(make_matroska_without_cues(SegmentSize::LongerThanTheStream, ClusterSize::Known));
+
+    auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
+    EXPECT_EQ(MUST(reader.track_count()), 1u);
+    EXPECT(!reader.cue_points_for_track(1).has_value());
 }
 
 TEST_CASE(reader_follows_linked_seek_heads)
@@ -228,6 +497,43 @@ TEST_CASE(reader_limits_linked_seek_head_traversal)
     auto cue_points = reader.cue_points_for_track(1);
     EXPECT(cue_points.has_value());
     EXPECT_EQ(cue_points->size(), 1u);
+}
+
+TEST_CASE(reader_ignores_cue_positions_for_undeclared_tracks)
+{
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(make_matroska_with_cue_points_for_tracks({ { 1, 2 }, { 3 }, { 1 } }));
+
+    auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
+    auto cue_points = reader.cue_points_for_track(1);
+    EXPECT(cue_points.has_value());
+    EXPECT_EQ(cue_points->size(), 2u);
+    EXPECT(!reader.cue_points_for_track(2).has_value());
+    EXPECT(!reader.cue_points_for_track(3).has_value());
+}
+
+TEST_CASE(reader_rejects_a_zero_timestamp_scale)
+{
+    ByteBuffer data;
+    auto ebml_header = begin_ebml_master(data, Media::Matroska::EBML_MASTER_ELEMENT_ID);
+    append_ebml_string(data, Media::Matroska::DOCTYPE_ELEMENT_ID, "webm"sv);
+    append_ebml_uint(data, Media::Matroska::DOCTYPE_VERSION_ELEMENT_ID, 4);
+    finish_ebml_master(data, ebml_header);
+
+    auto segment = begin_ebml_master(data, Media::Matroska::SEGMENT_ELEMENT_ID);
+    auto info = begin_ebml_master(data, Media::Matroska::SEGMENT_INFORMATION_ELEMENT_ID);
+    append_ebml_uint(data, Media::Matroska::TIMESTAMP_SCALE_ID, 0);
+    append_ebml_string(data, Media::Matroska::MUXING_APP_ID, "Lavf58.0.0"sv);
+    finish_ebml_master(data, info);
+    append_empty_ebml_master(data, Media::Matroska::TRACK_ELEMENT_ID);
+    auto cluster = begin_ebml_master(data, Media::Matroska::CLUSTER_ELEMENT_ID);
+    append_ebml_uint(data, Media::Matroska::TIMESTAMP_ID, 0);
+    finish_ebml_master(data, cluster);
+    finish_ebml_master(data, segment);
+
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(data);
+    auto reader_or_error = Media::Matroska::Reader::from_stream(stream->create_cursor());
+    EXPECT(reader_or_error.is_error());
+    EXPECT_EQ(reader_or_error.error().category(), Media::DecoderErrorCategory::Corrupted);
 }
 
 TEST_CASE(streamer_read_element_id)
@@ -463,19 +769,19 @@ TEST_CASE(seek_in_multi_frame_blocks)
     MUST(demuxer->create_context_for_track(track));
 
     auto initial_coded_frame = MUST(demuxer->get_next_sample_for_track(track));
-    EXPECT(initial_coded_frame.timestamp() <= AK::Duration::zero());
+    EXPECT(initial_coded_frame.presentation_timestamp() <= AK::Duration::zero());
 
     auto forward_seek_time = AK::Duration::from_seconds(5);
     MUST(demuxer->seek_to_most_recent_keyframe(track, forward_seek_time, Media::DemuxerSeekOptions::None));
     auto coded_frame_after_forward_seek = MUST(demuxer->get_next_sample_for_track(track));
-    EXPECT(coded_frame_after_forward_seek.timestamp() > AK::Duration::zero());
-    EXPECT(coded_frame_after_forward_seek.timestamp() <= forward_seek_time);
+    EXPECT(coded_frame_after_forward_seek.presentation_timestamp() > AK::Duration::zero());
+    EXPECT(coded_frame_after_forward_seek.presentation_timestamp() <= forward_seek_time);
 
     auto backward_seek_time = AK::Duration::from_seconds(2);
     MUST(demuxer->seek_to_most_recent_keyframe(track, backward_seek_time, Media::DemuxerSeekOptions::None));
     auto coded_frame_after_backward_seek = MUST(demuxer->get_next_sample_for_track(track));
-    EXPECT(coded_frame_after_backward_seek.timestamp() > AK::Duration::zero());
-    EXPECT(coded_frame_after_backward_seek.timestamp() <= backward_seek_time);
+    EXPECT(coded_frame_after_backward_seek.presentation_timestamp() > AK::Duration::zero());
+    EXPECT(coded_frame_after_backward_seek.presentation_timestamp() <= backward_seek_time);
 }
 
 TEST_CASE(block_group)
@@ -651,6 +957,14 @@ TEST_CASE(seeking)
         EXPECT_EQ(first_block.timestamp().value().to_milliseconds(), 0);
         EXPECT(first_block.only_keyframes());
 
+        auto second_block = MUST(iterator.next_block());
+        EXPECT(!second_block.only_keyframes());
+        EXPECT(second_block.timestamp().value() < AK::Duration::from_milliseconds(50));
+        auto seeked_within_first_keyframe = MUST(matroska_reader.seek_to_random_access_point(iterator, AK::Duration::from_milliseconds(50)));
+        auto block_after_seek_within_first_keyframe = MUST(seeked_within_first_keyframe.next_block());
+        EXPECT_EQ(block_after_seek_within_first_keyframe.timestamp().value().to_milliseconds(), 0);
+        EXPECT(block_after_seek_within_first_keyframe.only_keyframes());
+
         iterator = MUST(matroska_reader.seek_to_random_access_point(iterator, AK::Duration::from_milliseconds(150)));
         auto block_after_forward_seek = MUST(iterator.next_block());
         EXPECT_EQ(block_after_forward_seek.timestamp().value().to_milliseconds(), 100);
@@ -671,6 +985,23 @@ TEST_CASE(seeking)
         EXPECT_EQ(block_exact_100.timestamp().value().to_milliseconds(), 100);
         EXPECT(block_exact_100.only_keyframes());
     }
+}
+
+TEST_CASE(keeps_its_position_while_reading_the_targets_keyframe_without_cues)
+{
+    auto file = MUST(Core::File::open("./test-matroska-seeking-without-cues.mkv"sv, Core::File::OpenMode::Read));
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(MUST(file->read_until_eof()));
+    auto demuxer = MUST(Media::Matroska::MatroskaDemuxer::from_stream(stream));
+    auto track = MUST(demuxer->get_preferred_track_for_type(Media::TrackType::Video)).release_value();
+    MUST(demuxer->create_context_for_track(track));
+
+    MUST(demuxer->get_next_sample_for_track(track));
+    auto second_sample = MUST(demuxer->get_next_sample_for_track(track));
+    EXPECT(second_sample.presentation_timestamp() < AK::Duration::from_milliseconds(50));
+
+    EXPECT_EQ(MUST(demuxer->seek_to_most_recent_keyframe(track, AK::Duration::from_milliseconds(50), Media::DemuxerSeekOptions::None)), Media::DemuxerSeekResult::KeptCurrentPosition);
+    auto sample_after_seek = MUST(demuxer->get_next_sample_for_track(track));
+    EXPECT(sample_after_seek.presentation_timestamp() > second_sample.presentation_timestamp());
 }
 
 TEST_CASE(opus_frame_duration)
@@ -698,15 +1029,17 @@ TEST_CASE(opus_frame_duration)
     }
 }
 
-static ByteBuffer load_test_file_data(StringView path)
+namespace {
+
+ByteBuffer load_test_file_data(StringView path)
 {
     auto file = MUST(Core::File::open(path, Core::File::OpenMode::Read));
     return MUST(file->read_until_eof());
 }
 
-static constexpr size_t CUES_START = 298382;
+constexpr size_t CUES_START = 298382;
 
-static auto create_incremental_demuxer(ByteBuffer const& file_data, NonnullRefPtr<Media::IncrementallyPopulatedStream>& stream, size_t initial_end)
+auto create_incremental_demuxer(ByteBuffer const& file_data, NonnullRefPtr<Media::IncrementallyPopulatedStream>& stream, size_t initial_end)
 {
     stream = Media::IncrementallyPopulatedStream::create_empty();
     stream->add_chunk_at(0, file_data.bytes().slice(0, initial_end));
@@ -714,30 +1047,26 @@ static auto create_incremental_demuxer(ByteBuffer const& file_data, NonnullRefPt
     return MUST(Media::Matroska::MatroskaDemuxer::from_stream(stream));
 }
 
-// These tests assert on the video track's ranges specifically.
-static Media::TimeRanges video_track_buffered_ranges(Media::Demuxer& demuxer)
+Media::TimeRanges source_buffered_ranges(Media::Demuxer& demuxer)
 {
-    for (auto const& track_state : demuxer.scan_state().tracks) {
-        if (track_state.track.type() == Media::TrackType::Video)
-            return track_state.buffered_ranges;
-    }
-    return {};
+    return demuxer.scan_state().buffered_ranges();
 }
 
-// Wait until the scan has caught up with the stream; the change handler's dispatch wakes the pump.
 template<typename Condition>
-static Media::TimeRanges wait_for_buffered_ranges(Core::EventLoop& loop, Media::Demuxer& demuxer, Condition condition)
+Media::TimeRanges wait_for_buffered_ranges(Core::EventLoop& loop, Media::Demuxer& demuxer, Condition condition)
 {
-    demuxer.set_scan_state_change_handler([] { });
+    demuxer.set_scan_state_change_handler([](auto const&) { });
     ScopeGuard remove_handler = [&] { demuxer.set_scan_state_change_handler(nullptr); };
 
     bool deadline_expired = false;
-    auto deadline_timer = Core::Timer::create_single_shot(1'000, [&] { deadline_expired = true; });
+    auto deadline_timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(1'000), [&] { deadline_expired = true; });
     deadline_timer->start();
 
-    loop.spin_until([&] { return condition(video_track_buffered_ranges(demuxer)) || deadline_expired; });
+    loop.spin_until([&] { return condition(source_buffered_ranges(demuxer)) || deadline_expired; });
     EXPECT(!deadline_expired);
-    return video_track_buffered_ranges(demuxer);
+    return source_buffered_ranges(demuxer);
+}
+
 }
 
 TEST_CASE(buffered_time_ranges_full_file)
@@ -747,16 +1076,17 @@ TEST_CASE(buffered_time_ranges_full_file)
     auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(file_data);
     auto demuxer = MUST(Media::Matroska::MatroskaDemuxer::from_stream(stream));
 
+    // The video track starts later, but data from the first cluster is playable from zero. The audio track ends later.
     auto ranges = wait_for_buffered_ranges(loop, *demuxer, [](auto const& ranges) { return !ranges.is_empty(); });
     EXPECT_EQ(ranges.size(), 1u);
-    EXPECT_EQ(ranges[0].start, AK::Duration::from_milliseconds(11));
-    EXPECT_EQ(ranges[0].end, AK::Duration::from_milliseconds(1011));
+    EXPECT_EQ(ranges[0].start, AK::Duration::zero());
+    EXPECT_EQ(ranges[0].end, AK::Duration::from_microseconds(1021500));
 }
 
 TEST_CASE(buffered_time_ranges_incremental_thirds)
 {
     auto file_data = load_test_file_data("./vp9_in_webm.webm"sv);
-    auto start = AK::Duration::from_milliseconds(11);
+    auto start = AK::Duration::zero();
     size_t one_third = file_data.size() / 3;
     size_t two_thirds = one_third * 2;
 
@@ -764,11 +1094,13 @@ TEST_CASE(buffered_time_ranges_incremental_thirds)
     NonnullRefPtr<Media::IncrementallyPopulatedStream> stream = Media::IncrementallyPopulatedStream::create_empty();
     auto demuxer = create_incremental_demuxer(file_data, stream, one_third);
 
+    // While the file is incomplete, each third ends partway through a video frame, which is not buffered yet.
+
     // Stage 1: first third.
     auto ranges_1 = wait_for_buffered_ranges(loop, *demuxer, [](auto const& ranges) { return !ranges.is_empty(); });
     EXPECT_EQ(ranges_1.size(), 1u);
     EXPECT_EQ(ranges_1[0].start, start);
-    EXPECT_EQ(ranges_1[0].end, AK::Duration::from_microseconds(91000));
+    EXPECT_EQ(ranges_1[0].end, AK::Duration::from_milliseconds(51));
 
     // Stage 2: extend to two thirds.
     stream->add_chunk_at(one_third, file_data.bytes().slice(one_third, two_thirds - one_third));
@@ -776,16 +1108,46 @@ TEST_CASE(buffered_time_ranges_incremental_thirds)
     EXPECT_EQ(ranges_2.size(), 1u);
     EXPECT_EQ(ranges_2[0].start, start);
     EXPECT(ranges_2[0].end > ranges_1[0].end);
-    EXPECT_EQ(ranges_2[0].end, AK::Duration::from_microseconds(571000));
+    EXPECT_EQ(ranges_2[0].end, AK::Duration::from_milliseconds(531));
 
     // Stage 3: complete the file.
     stream->add_chunk_at(two_thirds, file_data.bytes().slice(two_thirds, CUES_START - two_thirds));
     stream->close();
-    auto ranges_3 = wait_for_buffered_ranges(loop, *demuxer, [&](auto const& ranges) { return ranges != ranges_2; });
+    auto ranges_3 = wait_for_buffered_ranges(loop, *demuxer, [&](auto const&) { return demuxer->scan_state().reached_end_of_stream; });
+    EXPECT(demuxer->scan_state().reached_end_of_stream);
     EXPECT_EQ(ranges_3.size(), 1u);
     EXPECT_EQ(ranges_3[0].start, start);
     EXPECT(ranges_3[0].end > ranges_2[0].end);
-    EXPECT_EQ(ranges_3[0].end, AK::Duration::from_milliseconds(1011));
+    EXPECT_EQ(ranges_3[0].end, AK::Duration::from_microseconds(1021500));
+}
+
+TEST_CASE(buffered_time_ranges_scan_only_the_given_byte_ranges)
+{
+    auto file_data = load_test_file_data("./vp9_in_webm.webm"sv);
+    size_t one_third = file_data.size() / 3;
+    size_t two_thirds = one_third * 2;
+
+    // Bytes can arrive after a scan takes its snapshot of the stream's byte ranges.
+    NonnullRefPtr<Media::IncrementallyPopulatedStream> stream = Media::IncrementallyPopulatedStream::create_empty();
+    stream->add_chunk_at(0, file_data.bytes().slice(0, two_thirds));
+    stream->add_chunk_at(CUES_START, file_data.bytes().slice(CUES_START));
+    auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
+    auto scan_cursor = stream->create_cursor();
+    scan_cursor->set_is_blocking(false);
+
+    auto scan = [&](size_t end) {
+        Vector<Media::MediaStream::ByteRange> byte_ranges { { 0, end }, { CUES_START, file_data.size() } };
+        auto scans = reader.buffered_time_ranges_by_track(scan_cursor, byte_ranges);
+        return Media::DemuxerScanState::create_from_track_scans(move(scans), reader.duration().value_or(AK::Duration::zero()), false).buffered_ranges();
+    };
+
+    auto ranges_1 = scan(one_third);
+    EXPECT_EQ(ranges_1.size(), 1u);
+    EXPECT_EQ(ranges_1[0].end, AK::Duration::from_milliseconds(51));
+
+    auto ranges_2 = scan(two_thirds);
+    EXPECT_EQ(ranges_2.size(), 1u);
+    EXPECT_EQ(ranges_2[0].end, AK::Duration::from_milliseconds(531));
 }
 
 // big_buck_bunny_5s.webm cluster layout:
@@ -823,7 +1185,7 @@ TEST_CASE(buffered_time_ranges_gap_then_fill)
     EXPECT_EQ(ranges_gap.size(), 2u);
     EXPECT_EQ(ranges_gap[0].start, AK::Duration::zero());
     EXPECT_EQ(ranges_gap[1].start, AK::Duration::from_milliseconds(3500));
-    EXPECT(demuxer->scan_state().tracks[0].reached_end_of_stream);
+    EXPECT(demuxer->scan_state().reached_end_of_stream);
 
     // Fill the gap with clusters 4-6.
     stream->add_chunk_at(first_chunk_end, file_data.bytes().slice(first_chunk_end, second_chunk_start - first_chunk_end));
@@ -831,7 +1193,7 @@ TEST_CASE(buffered_time_ranges_gap_then_fill)
     EXPECT_EQ(ranges_filled.size(), 1u);
     EXPECT_EQ(ranges_filled[0].start, AK::Duration::zero());
     EXPECT_EQ(ranges_filled[0].end, AK::Duration::from_nanoseconds(4999666666));
-    EXPECT(demuxer->scan_state().tracks[0].reached_end_of_stream);
+    EXPECT(demuxer->scan_state().reached_end_of_stream);
 }
 
 TEST_CASE(buffered_time_ranges_reverse_order_chunks)
@@ -875,13 +1237,14 @@ TEST_CASE(buffered_time_ranges_cues_only_tail_does_not_reach_end_of_stream)
     auto demuxer = MUST(Media::Matroska::MatroskaDemuxer::from_stream(stream));
 
     (void)wait_for_buffered_ranges(loop, *demuxer, [](auto const& ranges) { return !ranges.is_empty(); });
-    EXPECT(!demuxer->scan_state().tracks[0].reached_end_of_stream);
+    EXPECT(!demuxer->scan_state().reached_end_of_stream);
 }
 
-TEST_CASE(buffered_time_ranges_are_per_track)
+TEST_CASE(buffered_time_ranges_intersect_tracks)
 {
-    // vp9_in_webm.webm contains a VP9 video track and an Opus audio track with different
-    // start offsets and end times, so the scan must report distinct ranges for each.
+    // vp9_in_webm.webm contains a VP9 video track (11ms-1011ms) and an Opus audio track (0.5ms-1021.5ms). Both tracks
+    // have data from the first cluster, so both start at zero, and since both reach the end of the stream, the video
+    // track does not cut off the audio track that runs longer.
     auto file_data = load_test_file_data("./vp9_in_webm.webm"sv);
     auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(file_data);
     auto& loop = never_destroyed_event_loop();
@@ -890,30 +1253,15 @@ TEST_CASE(buffered_time_ranges_are_per_track)
     (void)wait_for_buffered_ranges(loop, *demuxer, [](auto const& ranges) { return !ranges.is_empty(); });
 
     auto const& scan_state = demuxer->scan_state();
-    EXPECT_EQ(scan_state.tracks.size(), 2u);
-    for (auto const& track_state : scan_state.tracks) {
-        EXPECT(track_state.reached_end_of_stream);
-        EXPECT_EQ(track_state.buffered_ranges.size(), 1u);
-        if (track_state.buffered_ranges.is_empty())
-            continue;
-        if (track_state.track.type() == Media::TrackType::Video) {
-            EXPECT_EQ(track_state.buffered_ranges[0].start, AK::Duration::from_milliseconds(11));
-            EXPECT_EQ(track_state.buffered_ranges[0].end, AK::Duration::from_milliseconds(1011));
-        } else {
-            EXPECT_EQ(track_state.buffered_ranges[0].start, AK::Duration::from_microseconds(500));
-            EXPECT_EQ(track_state.buffered_ranges[0].end, AK::Duration::from_microseconds(1021500));
-        }
-    }
-}
+    EXPECT(scan_state.reached_end_of_stream);
+    EXPECT_EQ(scan_state.track_buffered_ranges.size(), 2u);
 
-static u64 video_track_number(Media::Matroska::Reader& reader)
-{
-    u64 track_number = 0;
-    MUST(reader.for_each_track_of_type(Media::Matroska::TrackEntry::TrackType::Video, [&](auto const& entry) -> Media::DecoderErrorOr<IterationDecision> {
-        track_number = entry.track_number();
-        return IterationDecision::Break;
-    }));
-    return track_number;
+    auto ranges = scan_state.buffered_ranges();
+    EXPECT_EQ(ranges.size(), 1u);
+    if (ranges.is_empty())
+        return;
+    EXPECT_EQ(ranges[0].start, AK::Duration::zero());
+    EXPECT_EQ(ranges[0].end, AK::Duration::from_microseconds(1021500));
 }
 
 TEST_CASE(buffered_time_ranges_evicted_start)
@@ -924,19 +1272,18 @@ TEST_CASE(buffered_time_ranges_evicted_start)
     auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(file_data);
     auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
     auto cursor = stream->create_cursor();
-    auto track_number = video_track_number(reader);
 
     // Get buffered ranges for the full file.
     Vector<Media::MediaStream::ByteRange> byte_ranges;
     byte_ranges.append({ 0, file_data.size() });
-    auto time_ranges = reader.buffered_time_ranges_by_track_number(cursor, byte_ranges).get(track_number).value_or({}).time_ranges;
+    auto time_ranges = reader.buffered_time_ranges_by_track(cursor, byte_ranges).first().time_ranges;
     EXPECT_EQ(time_ranges.size(), 1u);
     EXPECT_EQ(time_ranges[0].start, AK::Duration::zero());
     EXPECT_EQ(time_ranges[0].end, AK::Duration::from_nanoseconds(4999666666));
 
     // Simulate eviction of the first four clusters.
     byte_ranges[0] = { 31913, file_data.size() };
-    time_ranges = reader.buffered_time_ranges_by_track_number(cursor, byte_ranges).get(track_number).value_or({}).time_ranges;
+    time_ranges = reader.buffered_time_ranges_by_track(cursor, byte_ranges).first().time_ranges;
     EXPECT_EQ(time_ranges.size(), 1u);
     EXPECT_EQ(time_ranges[0].start, AK::Duration::from_milliseconds(2000));
     EXPECT_EQ(time_ranges[0].end, AK::Duration::from_nanoseconds(4999666666));
@@ -950,25 +1297,305 @@ TEST_CASE(buffered_time_ranges_evicted_start_appended_end)
     auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(file_data);
     auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
     auto cursor = stream->create_cursor();
-    auto track_number = video_track_number(reader);
 
     // Get buffered ranges with only the first two clusters available.
     Vector<Media::MediaStream::ByteRange> byte_ranges;
     byte_ranges.append({ 0, 21628 });
-    auto time_ranges = reader.buffered_time_ranges_by_track_number(cursor, byte_ranges).get(track_number).value_or({}).time_ranges;
+    auto time_ranges = reader.buffered_time_ranges_by_track(cursor, byte_ranges).first().time_ranges;
     EXPECT_EQ(time_ranges.size(), 1u);
     EXPECT_EQ(time_ranges[0].start, AK::Duration::zero());
     EXPECT_EQ(time_ranges[0].end, AK::Duration::from_nanoseconds(1499666666));
 
     // Get buffered ranges with only clusters 8 and 9 available.
     byte_ranges[0] = { 91687, 113303 };
-    time_ranges = reader.buffered_time_ranges_by_track_number(cursor, byte_ranges).get(track_number).value_or({}).time_ranges;
+    time_ranges = reader.buffered_time_ranges_by_track(cursor, byte_ranges).first().time_ranges;
     EXPECT_EQ(time_ranges.size(), 1u);
     EXPECT_EQ(time_ranges[0].start, AK::Duration::from_milliseconds(4000));
     EXPECT_EQ(time_ranges[0].end, AK::Duration::from_nanoseconds(4999666666));
 
     // Get buffered ranges with a byte range containing no clusters.
     byte_ranges[0] = { 113303, file_data.size() };
-    time_ranges = reader.buffered_time_ranges_by_track_number(cursor, byte_ranges).get(track_number).value_or({}).time_ranges;
+    time_ranges = reader.buffered_time_ranges_by_track(cursor, byte_ranges).first().time_ranges;
     EXPECT_EQ(time_ranges.size(), 0u);
+}
+
+TEST_CASE(track_entry_parses_its_codec_private_configuration_record)
+{
+    auto data = make_matroska_with_av1_track(WithColorElement::No);
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(data);
+    auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
+    auto track_entry = MUST(reader.track_for_track_number(1));
+
+    EXPECT(track_entry->parsed_codec().has_value());
+    EXPECT_EQ(track_entry->parsed_codec()->codec_id(), Media::CodecID::AV1);
+    EXPECT_EQ(track_entry->parsed_codec()->av1_parameters()->level, 8);
+
+    auto track = Media::Matroska::track_from_track_entry(*track_entry, true);
+    EXPECT_EQ(track.video_data().color_metadata.cicp.color_primaries(), Media::ColorPrimaries::BT2020);
+    EXPECT_EQ(track.video_data().color_metadata.cicp.transfer_characteristics(), Media::TransferCharacteristics::SMPTE2084);
+}
+
+TEST_CASE(color_element_overrides_the_codec_private_configuration_record)
+{
+    auto data = make_matroska_with_av1_track(WithColorElement::Yes);
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(data);
+    auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
+    auto track_entry = MUST(reader.track_for_track_number(1));
+
+    auto track = Media::Matroska::track_from_track_entry(*track_entry, true);
+    EXPECT_EQ(track.video_data().color_metadata.cicp.color_primaries(), Media::ColorPrimaries::BT709);
+    EXPECT_EQ(track.video_data().color_metadata.cicp.transfer_characteristics(), Media::TransferCharacteristics::BT709);
+}
+
+TEST_CASE(color_element_adds_high_dynamic_range_metadata_to_the_codec_private_colors)
+{
+    auto data = make_matroska_with_av1_track(WithColorElement::WithOnlyHighDynamicRangeMetadata);
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(data);
+    auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
+    auto track_entry = MUST(reader.track_for_track_number(1));
+
+    auto track = Media::Matroska::track_from_track_entry(*track_entry, true);
+    auto const& color_metadata = track.video_data().color_metadata;
+    EXPECT_EQ(color_metadata.cicp.color_primaries(), Media::ColorPrimaries::BT2020);
+    EXPECT_EQ(color_metadata.cicp.transfer_characteristics(), Media::TransferCharacteristics::SMPTE2084);
+
+    EXPECT(color_metadata.content_light_level_information.has_value());
+    EXPECT_EQ(color_metadata.content_light_level_information->maximum_content_light_level, 1005);
+    EXPECT_EQ(color_metadata.content_light_level_information->maximum_frame_average_light_level, 315);
+
+    EXPECT(color_metadata.mastering_display_color_volume.has_value());
+    auto const& volume = *color_metadata.mastering_display_color_volume;
+    EXPECT_APPROXIMATE(volume.red.x, 0.708f);
+    EXPECT_APPROXIMATE(volume.green.y, 0.797f);
+    EXPECT_APPROXIMATE(volume.blue.x, 0.131f);
+    EXPECT_APPROXIMATE(volume.white_point.y, 0.3290f);
+    EXPECT_APPROXIMATE(volume.maximum_luminance, 1000.0f);
+    EXPECT_APPROXIMATE(volume.minimum_luminance, 0.005f);
+}
+
+TEST_CASE(mastering_metadata_with_a_non_finite_value_is_left_out)
+{
+    auto data = make_matroska_with_av1_track(WithColorElement::WithInfiniteMasteringLuminance);
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(data);
+    auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
+    auto track_entry = MUST(reader.track_for_track_number(1));
+
+    auto track = Media::Matroska::track_from_track_entry(*track_entry, true);
+    auto const& color_metadata = track.video_data().color_metadata;
+    EXPECT(!color_metadata.mastering_display_color_volume.has_value());
+    EXPECT(color_metadata.content_light_level_information.has_value());
+}
+
+TEST_CASE(mastering_metadata_missing_its_chromaticities_or_out_of_their_range_is_left_out)
+{
+    for (auto with_color_element : { WithColorElement::WithOnlyMasteringLuminances, WithColorElement::WithOutOfRangeMasteringChromaticity }) {
+        auto data = make_matroska_with_av1_track(with_color_element);
+        auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(data);
+        auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
+        auto track_entry = MUST(reader.track_for_track_number(1));
+
+        auto track = Media::Matroska::track_from_track_entry(*track_entry, true);
+        auto const& color_metadata = track.video_data().color_metadata;
+        EXPECT(!color_metadata.mastering_display_color_volume.has_value());
+        EXPECT(color_metadata.content_light_level_information.has_value());
+    }
+}
+
+TEST_CASE(mastering_metadata_with_a_float_of_an_invalid_size_is_left_out)
+{
+    auto data = make_matroska_with_av1_track(WithColorElement::WithTwoByteMasteringLuminance);
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(data);
+    auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
+    auto track_entry = MUST(reader.track_for_track_number(1));
+
+    auto track = Media::Matroska::track_from_track_entry(*track_entry, true);
+    auto const& color_metadata = track.video_data().color_metadata;
+    EXPECT(!color_metadata.mastering_display_color_volume.has_value());
+    EXPECT(color_metadata.content_light_level_information.has_value());
+}
+
+TEST_CASE(light_level_integer_too_large_to_read_is_skipped)
+{
+    auto data = make_matroska_with_av1_track(WithColorElement::WithNineByteMaximumContentLightLevel);
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(data);
+    auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
+    auto track_entry = MUST(reader.track_for_track_number(1));
+
+    auto track = Media::Matroska::track_from_track_entry(*track_entry, true);
+    auto const& color_metadata = track.video_data().color_metadata;
+    EXPECT(color_metadata.mastering_display_color_volume.has_value());
+    EXPECT(color_metadata.content_light_level_information.has_value());
+    if (color_metadata.content_light_level_information.has_value()) {
+        EXPECT_EQ(color_metadata.content_light_level_information->maximum_content_light_level, 0);
+        EXPECT_EQ(color_metadata.content_light_level_information->maximum_frame_average_light_level, 315);
+    }
+}
+
+// HDR10+ with one processing window whose brightest component is 364.1 cd/m².
+// clang-format off
+constexpr auto HDR10_PLUS_T35_MESSAGE = to_array<u8>({
+    0xb5, 0x00, 0x3c, 0x00, 0x01, 0x04, 0x01, 0x40, 0x00, 0x0c, 0x80, 0x0a, 0x1c, 0x0e, 0x39, 0x02,
+    0x14, 0x01, 0x0a, 0x04, 0x08, 0x01, 0x90, 0x00, 0x00,
+});
+// clang-format on
+
+enum class BlockAdditionsDefect : u8 {
+    None,
+    OversizedBlockAddID,
+    OversizedBlockAdditional,
+    BlockAdditionalOverrunningItsParents,
+};
+
+static void append_block_group_with_hdr10_plus(ByteBuffer& data, i16 timestamp, BlockAdditionsDefect defect)
+{
+    auto block_group = begin_ebml_master(data, Media::Matroska::BLOCK_GROUP_ID);
+    // Track 1, the timestamp, no flags, and a temporal delimiter OBU as the frame.
+    Array<u8, 6> block { 0x81, static_cast<u8>(timestamp >> 8), static_cast<u8>(timestamp & 0xff), 0x00, 0x12, 0x00 };
+    append_ebml_binary(data, Media::Matroska::BLOCK_ID, block);
+    if (defect == BlockAdditionsDefect::BlockAdditionalOverrunningItsParents) {
+        // A two-byte BlockMore holding a BlockAdditional that claims the next 16 bytes.
+        append_ebml_id(data, Media::Matroska::BLOCK_ADDITIONS_ID);
+        append_ebml_size(data, 4);
+        for (u8 byte : { 0xa6, 0x82, 0xa5, 0x90 })
+            data.append(byte);
+        finish_ebml_master(data, block_group);
+        return;
+    }
+    auto block_additions = begin_ebml_master(data, Media::Matroska::BLOCK_ADDITIONS_ID);
+    auto block_more = begin_ebml_master(data, Media::Matroska::BLOCK_MORE_ID);
+    if (defect == BlockAdditionsDefect::OversizedBlockAddID) {
+        append_ebml_id(data, Media::Matroska::BLOCK_ADD_ID_ID);
+        append_ebml_size(data, 9);
+        for (u8 byte : { 0, 0, 0, 0, 0, 0, 0, 0, 4 })
+            data.append(byte);
+    } else {
+        append_ebml_uint(data, Media::Matroska::BLOCK_ADD_ID_ID, 4);
+    }
+    if (defect == BlockAdditionsDefect::OversizedBlockAdditional) {
+        // The message still reads as HDR10+ with the padding after it.
+        ByteBuffer message;
+        message.append(HDR10_PLUS_T35_MESSAGE.span());
+        while (message.size() <= Media::Codecs::HDR10_PLUS_MAXIMUM_T35_MESSAGE_SIZE)
+            message.append(0);
+        append_ebml_id(data, Media::Matroska::BLOCK_ADDITIONAL_ID);
+        append_ebml_size(data, message.size(), 2);
+        data.append(message);
+    } else {
+        append_ebml_binary(data, Media::Matroska::BLOCK_ADDITIONAL_ID, HDR10_PLUS_T35_MESSAGE);
+    }
+    finish_ebml_master(data, block_more);
+    finish_ebml_master(data, block_additions);
+    finish_ebml_master(data, block_group);
+}
+
+TEST_CASE(malformed_block_additions_are_skipped_without_losing_their_block)
+{
+    auto data = make_matroska_with_av1_track(WithColorElement::No, [](ByteBuffer& data) {
+        append_block_group_with_hdr10_plus(data, 0, BlockAdditionsDefect::OversizedBlockAddID);
+        append_block_group_with_hdr10_plus(data, 33, BlockAdditionsDefect::None);
+    });
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(data);
+    auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
+    auto iterator = MUST(reader.create_sample_iterator(stream->create_cursor(), 1));
+
+    auto first_block = MUST(iterator.next_block());
+    EXPECT_EQ(first_block.timestamp().value().to_milliseconds(), 0);
+    EXPECT(!first_block.maximum_scene_luminance().has_value());
+
+    auto second_block = MUST(iterator.next_block());
+    EXPECT_EQ(second_block.timestamp().value().to_milliseconds(), 33);
+    EXPECT(second_block.maximum_scene_luminance().has_value());
+    if (second_block.maximum_scene_luminance().has_value())
+        EXPECT_APPROXIMATE_WITH_ERROR(second_block.maximum_scene_luminance().value(), 364.1, 0.01);
+}
+
+TEST_CASE(block_additional_too_large_to_be_hdr10_plus_is_skipped)
+{
+    auto data = make_matroska_with_av1_track(WithColorElement::No, [](ByteBuffer& data) {
+        append_block_group_with_hdr10_plus(data, 0, BlockAdditionsDefect::OversizedBlockAdditional);
+        append_block_group_with_hdr10_plus(data, 33, BlockAdditionsDefect::None);
+    });
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(data);
+    auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
+    auto iterator = MUST(reader.create_sample_iterator(stream->create_cursor(), 1));
+
+    auto first_block = MUST(iterator.next_block());
+    EXPECT(!first_block.maximum_scene_luminance().has_value());
+    auto second_block = MUST(iterator.next_block());
+    EXPECT(second_block.maximum_scene_luminance().has_value());
+}
+
+TEST_CASE(block_additional_overrunning_its_parents_is_skipped_without_reading_into_the_next_block)
+{
+    auto data = make_matroska_with_av1_track(WithColorElement::No, [](ByteBuffer& data) {
+        append_block_group_with_hdr10_plus(data, 0, BlockAdditionsDefect::BlockAdditionalOverrunningItsParents);
+        append_block_group_with_hdr10_plus(data, 33, BlockAdditionsDefect::None);
+    });
+    auto stream = Media::IncrementallyPopulatedStream::create_from_buffer(data);
+    auto reader = MUST(Media::Matroska::Reader::from_stream(stream->create_cursor()));
+    auto iterator = MUST(reader.create_sample_iterator(stream->create_cursor(), 1));
+
+    auto first_block = MUST(iterator.next_block());
+    EXPECT_EQ(first_block.timestamp().value().to_milliseconds(), 0);
+    EXPECT(!first_block.maximum_scene_luminance().has_value());
+
+    auto second_block_or_error = iterator.next_block();
+    EXPECT(!second_block_or_error.is_error());
+    if (second_block_or_error.is_error())
+        return;
+    auto second_block = second_block_or_error.release_value();
+    EXPECT_EQ(second_block.timestamp().value().to_milliseconds(), 33);
+    EXPECT(second_block.maximum_scene_luminance().has_value());
+}
+
+TEST_CASE(simple_block_extending_past_the_representable_size_is_corrupted)
+{
+    // A SimpleBlock placed as high as a cursor can be seeked, whose declared size reaches past that.
+    auto stream = Media::IncrementallyPopulatedStream::create_empty();
+    stream->set_expected_size(NumericLimits<u64>::max());
+    auto block_position = static_cast<u64>(NumericLimits<i64>::max()) - 8;
+    Array<u8, 8> simple_block { 0x88, 0x81, 0x00, 0x00, 0x80, 0x11, 0x22, 0x33 };
+    stream->add_chunk_at(block_position, simple_block);
+
+    auto cursor = stream->create_cursor();
+    cursor->set_is_blocking(false);
+    Media::Matroska::Streamer streamer { cursor };
+    MUST(streamer.seek_to_position(block_position));
+
+    Media::Matroska::TrackBlockContexts contexts;
+    auto result = Media::Matroska::Reader::parse_simple_block(streamer, AK::Duration::zero(), 1'000'000, contexts);
+    EXPECT(result.is_error());
+    EXPECT_EQ(result.error().category(), Media::DecoderErrorCategory::Corrupted);
+
+    // Nothing in the stream lies past what a cursor can address.
+    EXPECT(streamer.seek_to_position(NumericLimits<u64>::max() - 8).is_error());
+}
+
+TEST_CASE(unknown_track_type_values_are_invalid)
+{
+    EXPECT_EQ(Media::Matroska::TrackEntry::track_type_from_element_value(33), Media::Matroska::TrackEntry::TrackType::Metadata);
+    EXPECT_EQ(Media::Matroska::TrackEntry::track_type_from_element_value(5), Media::Matroska::TrackEntry::TrackType::Invalid);
+    EXPECT_EQ(Media::Matroska::TrackEntry::track_type_from_element_value(NumericLimits<u64>::max()), Media::Matroska::TrackEntry::TrackType::Invalid);
+
+    // Every value the element can carry maps to a track type without trapping.
+    EXPECT_EQ(Media::Matroska::track_type_from_matroska_track_type(Media::Matroska::TrackEntry::TrackType::Metadata), Media::TrackType::Subtitles);
+    EXPECT_EQ(Media::Matroska::track_type_from_matroska_track_type(Media::Matroska::TrackEntry::TrackType::Control), Media::TrackType::Unknown);
+}
+
+TEST_CASE(strings_past_the_metadata_string_limit_are_corrupted)
+{
+    auto track_entry = MUST(parse_track_entry(make_track_entry_with_element_of_size(Media::Matroska::TRACK_NAME_ID, Media::MAX_METADATA_STRING_SIZE)));
+    auto name = track_entry->name();
+    EXPECT_EQ(name.bytes().size(), Media::MAX_METADATA_STRING_SIZE);
+
+    auto result = parse_track_entry(make_track_entry_with_element_of_size(Media::Matroska::TRACK_NAME_ID, Media::MAX_METADATA_STRING_SIZE + 1));
+    EXPECT(result.is_error());
+    EXPECT_EQ(result.error().category(), Media::DecoderErrorCategory::Corrupted);
+}
+
+TEST_CASE(codec_private_data_past_the_codec_configuration_limit_is_corrupted)
+{
+    auto result = parse_track_entry(make_track_entry_with_element_of_size(Media::Matroska::TRACK_CODEC_PRIVATE_ID, Media::MAX_CODEC_CONFIGURATION_SIZE + 1));
+    EXPECT(result.is_error());
+    EXPECT_EQ(result.error().category(), Media::DecoderErrorCategory::Corrupted);
 }

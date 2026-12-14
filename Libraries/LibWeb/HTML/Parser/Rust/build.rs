@@ -20,43 +20,56 @@ const FFI_HEADER: &str = "HTMLTokenizerRustFFI.h";
 fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let target_pointer_size = env::var("CARGO_CFG_TARGET_POINTER_WIDTH")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap()
+        / 8;
 
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=cbindgen.toml");
-    println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-env-changed=FFI_OUTPUT_DIR");
 
     let ffi_out_dir = env::var("FFI_OUTPUT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| out_dir.clone());
 
-    cbindgen::generate(&manifest_dir).map_or_else(
-        |error| match error {
-            cbindgen::Error::ParseSyntaxError { .. } => {}
-            e => panic!("{e:?}"),
-        },
-        |bindings| {
-            bindings.write_to_file(out_dir.join(FFI_HEADER));
-            if ffi_out_dir != out_dir {
-                bindings.write_to_file(ffi_out_dir.join(FFI_HEADER));
-            }
-        },
-    );
+    if let Some(bindings) = ladybird_build_support::generate_crate_ffi_header(FFI_HEADER)
+        && ffi_out_dir != out_dir
+    {
+        bindings.write_to_file(ffi_out_dir.join(FFI_HEADER));
+    }
 
-    // Generate interned name tables from the existing C++ headers.
     let tag_names_header = Path::new(&manifest_dir).join("../../TagNames.h");
     let attr_names_header = Path::new(&manifest_dir).join("../../AttributeNames.h");
+    let svg_tag_names_header = Path::new(&manifest_dir).join("../../../SVG/TagNames.h");
+    let mathml_tag_names_header = Path::new(&manifest_dir).join("../../../MathML/TagNames.h");
     println!("cargo:rerun-if-changed={}", tag_names_header.display());
     println!("cargo:rerun-if-changed={}", attr_names_header.display());
+    println!("cargo:rerun-if-changed={}", svg_tag_names_header.display());
+    println!("cargo:rerun-if-changed={}", mathml_tag_names_header.display());
     let tag_names = parse_enumerate_macro(
         &fs::read_to_string(&tag_names_header).expect("Failed to read TagNames.h"),
         "__ENUMERATE_HTML_TAG",
     );
-    let attr_names = parse_enumerate_macro(
+    let attribute_names = parse_enumerate_macro(
         &fs::read_to_string(&attr_names_header).expect("Failed to read AttributeNames.h"),
         "__ENUMERATE_HTML_ATTRIBUTE",
     );
-    emit_interned_names(&out_dir.join("interned_names_generated.rs"), &tag_names, &attr_names);
+    let svg_tag_names = parse_enumerate_macro(
+        &fs::read_to_string(&svg_tag_names_header).expect("Failed to read SVG TagNames.h"),
+        "__ENUMERATE_SVG_TAG",
+    );
+    let mathml_tag_names = parse_enumerate_macro(
+        &fs::read_to_string(&mathml_tag_names_header).expect("Failed to read MathML TagNames.h"),
+        "__ENUMERATE_MATHML_TAG",
+    );
+    emit_known_names(
+        &out_dir.join("known_names_generated.rs"),
+        &tag_names,
+        &svg_tag_names,
+        &mathml_tag_names,
+        &attribute_names,
+        target_pointer_size,
+    );
 
     let json_path = Path::new(&manifest_dir).join("../Entities.json");
     println!("cargo:rerun-if-changed={}", json_path.display());
@@ -304,79 +317,210 @@ fn main() {
     fs::write(&out_path, &out).expect("Failed to write generated file");
 }
 
-/// Extract the string literal from `__ENUMERATE_FOO(ident, "string")` macro
-/// invocations in a C++ header.
-fn parse_enumerate_macro(source: &str, macro_name: &str) -> Vec<String> {
+fn parse_enumerate_macro(source: &str, macro_name: &str) -> Vec<(String, String)> {
     let needle = format!("{macro_name}(");
-    let mut out = Vec::new();
-    for line in source.lines() {
-        let Some(idx) = line.find(&needle) else {
-            continue;
-        };
-        let rest = &line[idx + needle.len()..];
-        // Take the second argument, which is the quoted string literal.
-        let Some(first_quote) = rest.find('"') else {
-            continue;
-        };
-        let after = &rest[first_quote + 1..];
-        let Some(end_quote) = after.find('"') else {
-            continue;
-        };
-        out.push(after[..end_quote].to_string());
-    }
-    out
+    let names = source
+        .lines()
+        .filter_map(|line| {
+            let rest = &line[line.find(&needle)? + needle.len()..];
+            let comma = rest.find(',')?;
+            let identifier = rest[..comma].trim().to_string();
+            let rest = &rest[comma + 1..];
+            let rest = &rest[rest.find('"')? + 1..];
+            Some((identifier, rest[..rest.find('"')?].to_string()))
+        })
+        .collect::<Vec<_>>();
+    assert!(!names.is_empty(), "No entries found for {macro_name}");
+    names
 }
 
-/// Emit a Rust source file with two const byte-slice arrays and two lookup
-/// functions that dispatch on length and then on the exact bytes. rustc
-/// compiles this pattern to a jump table + direct memcmp, which beats a
-/// HashMap lookup with a cryptographic default hasher by a wide margin for
-/// the small, fixed set of HTML names.
-fn emit_interned_names(out_path: &Path, tag_names: &[String], attr_names: &[String]) {
-    let mut out = String::new();
-    out.push_str("// Auto-generated by build.rs from TagNames.h / AttributeNames.h.\n");
-    out.push_str("// Do not edit by hand.\n\n");
-
-    out.push_str("pub const INTERNED_TAG_NAMES: &[&[u8]] = &[\n");
-    for name in tag_names {
-        out.push_str(&format!("    b\"{}\",\n", name));
-    }
-    out.push_str("];\n\n");
-
-    out.push_str("pub const INTERNED_ATTR_NAMES: &[&[u8]] = &[\n");
-    for name in attr_names {
-        out.push_str(&format!("    b\"{}\",\n", name));
-    }
-    out.push_str("];\n\n");
-
-    emit_lookup_fn(&mut out, "lookup_tag_name_generated", tag_names);
-    emit_lookup_fn(&mut out, "lookup_attr_name_generated", attr_names);
-
-    fs::write(out_path, out).expect("Failed to write interned_names_generated.rs");
+fn needs_static(name: &str, target_pointer_size: usize) -> bool {
+    name.len() >= target_pointer_size || !name.is_ascii()
 }
 
-fn emit_lookup_fn(out: &mut String, fn_name: &str, names: &[String]) {
-    // Group names by byte length so the outer dispatch can be a single match.
-    let mut by_length: std::collections::BTreeMap<usize, Vec<(usize, &String)>> = std::collections::BTreeMap::new();
-    for (i, name) in names.iter().enumerate() {
-        by_length.entry(name.len()).or_default().push((i, name));
-    }
-
-    out.push_str(&format!("#[inline]\npub fn {fn_name}(bytes: &[u8]) -> u16 {{\n"));
-    out.push_str("    match bytes.len() {\n");
-    for (length, entries) in &by_length {
-        out.push_str(&format!("        {length} => match bytes {{\n"));
-        for (index, name) in entries {
-            // id is 1-based.
-            let id = index + 1;
-            out.push_str(&format!("            b\"{name}\" => {id},\n"));
+fn emit_known_names(
+    out_path: &Path,
+    tag_names: &[(String, String)],
+    svg_tag_names: &[(String, String)],
+    mathml_tag_names: &[(String, String)],
+    attribute_names: &[(String, String)],
+    target_pointer_size: usize,
+) {
+    let mut out = String::from("// Auto-generated by build.rs. Do not edit.\n\n");
+    out.push_str("#[cfg(not(test))]\n#[allow(dead_code)]\nunsafe extern \"C\" {\n");
+    for (identifier, name) in tag_names {
+        if needs_static(name, target_pointer_size) {
+            out.push_str(&format!(
+                "    pub(crate) static ladybird_html_tag_name_{identifier}: usize;\n"
+            ));
         }
-        out.push_str("            _ => 0,\n");
-        out.push_str("        },\n");
     }
-    out.push_str("        _ => 0,\n");
-    out.push_str("    }\n");
-    out.push_str("}\n\n");
+    for (identifier, name) in attribute_names {
+        if needs_static(name, target_pointer_size) {
+            out.push_str(&format!(
+                "    pub(crate) static ladybird_html_attribute_name_{identifier}: usize;\n"
+            ));
+        }
+    }
+    emit_known_name_externs(&mut out, svg_tag_names, "svg", target_pointer_size);
+    emit_known_name_externs(&mut out, mathml_tag_names, "mathml", target_pointer_size);
+    out.push_str("}\n\n#[cfg(test)]\nmacro_rules! tag_name {\n");
+    let mut emitted_names = std::collections::HashSet::new();
+    emit_test_known_name_macro_arms(&mut out, tag_names, &mut emitted_names);
+    emit_test_known_name_macro_arms(&mut out, svg_tag_names, &mut emitted_names);
+    emit_test_known_name_macro_arms(&mut out, mathml_tag_names, &mut emitted_names);
+    out.push_str("}\n\n#[cfg(not(test))]\nmacro_rules! tag_name {\n");
+    let mut emitted_names = std::collections::HashSet::new();
+    emit_known_name_macro_arms(&mut out, tag_names, "tag", target_pointer_size, &mut emitted_names);
+    emit_known_name_macro_arms(&mut out, svg_tag_names, "svg", target_pointer_size, &mut emitted_names);
+    emit_known_name_macro_arms(
+        &mut out,
+        mathml_tag_names,
+        "mathml",
+        target_pointer_size,
+        &mut emitted_names,
+    );
+    out.push_str("}\npub(crate) use tag_name;\n\n#[cfg(test)]\nmacro_rules! attribute_name {\n");
+    emit_test_known_name_macro_arms(&mut out, attribute_names, &mut std::collections::HashSet::new());
+    out.push_str("}\n\n#[cfg(not(test))]\nmacro_rules! attribute_name {\n");
+    emit_known_name_macro_arms(
+        &mut out,
+        attribute_names,
+        "attribute",
+        target_pointer_size,
+        &mut std::collections::HashSet::new(),
+    );
+    out.push_str("}\npub(crate) use attribute_name;\n");
+    emit_tag_ids(&mut out, &[tag_names, svg_tag_names, mathml_tag_names]);
+    emit_known_attribute_name_lookup(&mut out, attribute_names);
+    fs::write(out_path, out).expect("Failed to write known_names_generated.rs");
+}
+
+/// Emits a small number for every known tag name, the `tag_id!` macro that gives the number of a name, and
+/// `tag_id_for_name`, which finds the number of a name the tokenizer has read.
+fn emit_tag_ids(out: &mut String, tag_name_lists: &[&[(String, String)]]) {
+    let names: std::collections::BTreeSet<&str> = tag_name_lists
+        .iter()
+        .flat_map(|names| names.iter().map(|(_, name)| name.as_str()))
+        .collect();
+    // NB: 0 is the id of every name that isn't a known one.
+    let ids: Vec<(&str, usize)> = names.iter().copied().zip(1..).collect();
+
+    out.push_str(&format!(
+        "\npub(crate) const TAG_SET_WORD_COUNT: usize = {};\n\nmacro_rules! tag_id {{\n",
+        (ids.len() + 1).div_ceil(64)
+    ));
+    for (name, id) in &ids {
+        out.push_str(&format!(
+            "    (\"{name}\") => {{ $crate::token::TagId::from_index({id}) }};\n"
+        ));
+    }
+    out.push_str("}\npub(crate) use tag_id;\n\n");
+
+    // NB: Names are told apart by their length and first byte before any of them is compared in full, which leaves
+    //     only a few to compare with.
+    let mut by_length_and_first_byte = std::collections::BTreeMap::<(usize, u8), Vec<(&str, usize)>>::new();
+    for (name, id) in &ids {
+        by_length_and_first_byte
+            .entry((name.len(), name.as_bytes()[0]))
+            .or_default()
+            .push((name, *id));
+    }
+    out.push_str("pub(crate) fn tag_id_for_name(name: &[u8]) -> crate::token::TagId {\n");
+    out.push_str(
+        "    let Some(&first_byte) = name.first() else {\n        return crate::token::TagId::UNKNOWN;\n    };\n",
+    );
+    out.push_str("    match (name.len(), first_byte) {\n");
+    for ((length, first_byte), names) in &by_length_and_first_byte {
+        out.push_str(&format!("        ({length}, {first_byte}) => match name {{\n"));
+        for (name, id) in names {
+            out.push_str(&format!(
+                "            b\"{name}\" => crate::token::TagId::from_index({id}),\n"
+            ));
+        }
+        out.push_str("            _ => crate::token::TagId::UNKNOWN,\n        },\n");
+    }
+    out.push_str("        _ => crate::token::TagId::UNKNOWN,\n    }\n}\n");
+}
+
+/// Emits `known_attribute_name`, which finds the known attribute name that has the bytes it is given.
+fn emit_known_attribute_name_lookup(out: &mut String, attribute_names: &[(String, String)]) {
+    let names: std::collections::BTreeSet<&str> = attribute_names.iter().map(|(_, name)| name.as_str()).collect();
+    // NB: As with tag names, the length and first byte of a name leave only a few known names to compare it with.
+    let mut by_length_and_first_byte = std::collections::BTreeMap::<(usize, u8), Vec<&str>>::new();
+    for name in names {
+        by_length_and_first_byte
+            .entry((name.len(), name.as_bytes()[0]))
+            .or_default()
+            .push(name);
+    }
+    out.push_str("\npub(crate) fn known_attribute_name(name: &[u8]) -> Option<crate::token::KnownName> {\n");
+    out.push_str("    let &first_byte = name.first()?;\n");
+    out.push_str("    match (name.len(), first_byte) {\n");
+    for ((length, first_byte), names) in &by_length_and_first_byte {
+        out.push_str(&format!("        ({length}, {first_byte}) => match name {{\n"));
+        for name in names {
+            out.push_str(&format!(
+                "            b\"{name}\" => Some(attribute_name!(\"{name}\")),\n"
+            ));
+        }
+        out.push_str("            _ => None,\n        },\n");
+    }
+    out.push_str("        _ => None,\n    }\n}\n");
+}
+
+fn emit_known_name_externs(out: &mut String, names: &[(String, String)], prefix: &str, target_pointer_size: usize) {
+    for (identifier, name) in names {
+        if needs_static(name, target_pointer_size) {
+            out.push_str(&format!(
+                "    pub(crate) static ladybird_{prefix}_tag_name_{identifier}: usize;\n"
+            ));
+        }
+    }
+}
+
+fn emit_test_known_name_macro_arms(
+    out: &mut String,
+    names: &[(String, String)],
+    emitted_names: &mut std::collections::HashSet<String>,
+) {
+    for (_, name) in names {
+        if emitted_names.insert(name.clone()) {
+            out.push_str(&format!(
+                "    (\"{name}\") => {{ $crate::token::KnownName::from_literal(\"{name}\") }};\n"
+            ));
+        }
+    }
+}
+
+fn emit_known_name_macro_arms(
+    out: &mut String,
+    names: &[(String, String)],
+    prefix: &str,
+    target_pointer_size: usize,
+    emitted_names: &mut std::collections::HashSet<String>,
+) {
+    for (identifier, name) in names {
+        if !emitted_names.insert(name.clone()) {
+            continue;
+        }
+        if !needs_static(name, target_pointer_size) {
+            out.push_str(&format!(
+                "    (\"{name}\") => {{ $crate::token::KnownName::from_raw(ak::utf16_short_string_raw(\"{name}\").unwrap()) }};\n"
+            ));
+        } else {
+            let symbol_prefix = match prefix {
+                "tag" => "html_tag",
+                "attribute" => "html_attribute",
+                "svg" => "svg_tag",
+                "mathml" => "mathml_tag",
+                _ => unreachable!(),
+            };
+            out.push_str(&format!(
+                "    (\"{name}\") => {{ $crate::token::KnownName::from_raw(unsafe {{ $crate::known_names::ladybird_{symbol_prefix}_name_{identifier} }}) }};\n"
+            ));
+        }
+    }
 }
 
 fn escape_byte(b: u8) -> String {

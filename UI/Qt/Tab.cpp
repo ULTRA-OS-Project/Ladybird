@@ -6,781 +6,392 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/kmalloc.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Promise.h>
+#include <LibURL/Parser.h>
 #include <LibURL/URL.h>
 #include <LibWakeLock/DisplaySleepInhibitor.h>
-#include <LibWeb/HTML/SelectedFile.h>
+#include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebView/Application.h>
-#include <LibWebView/DownloadPresentation.h>
+#include <LibWebView/CaptureAuthorizer.h>
+#include <LibWebView/PageTranslation.h>
+#include <LibWebView/URL.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/WebContentClient.h>
 #include <UI/Qt/Application.h>
+#include <UI/Qt/BookmarkPopover.h>
+#include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/BrowserWindow.h>
-#include <UI/Qt/ChromeLayout.h>
 #include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
+#include <UI/Qt/JavaScriptDialog.h>
+#include <UI/Qt/LadybirdButton.h>
 #if defined(AK_OS_MACOS)
 #    include <UI/Qt/MacWindow.h>
 #endif
 #include <UI/Qt/Menu.h>
+#include <UI/Qt/Motion.h>
+#include <UI/Qt/PasskeyPopover.h>
+#include <UI/Qt/PermissionPromptPopover.h>
+#include <UI/Qt/Popover.h>
+#include <UI/Qt/SiteSettingsPopover.h>
 #include <UI/Qt/StringUtils.h>
-#include <UI/Qt/WindowControlButton.h>
+#include <UI/Qt/SuggestionProvider.h>
+#include <UI/Qt/SystemAppearance.h>
+#include <UI/Qt/Theme.h>
 
+#include <QAction>
+#include <QApplication>
+#include <QCalendarWidget>
+#include <QClipboard>
 #include <QColorDialog>
+#include <QCursor>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDynamicPropertyChangeEvent>
 #include <QFileDialog>
 #include <QFont>
 #include <QFontMetrics>
-#include <QFrame>
-#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QImage>
-#include <QInputDialog>
+#include <QLabel>
+#include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QMimeDatabase>
 #include <QPainter>
-#include <QProgressBar>
+#include <QPainterPath>
+#include <QPixmap>
 #include <QPushButton>
 #include <QResizeEvent>
-#include <QScreen>
-#include <QScrollArea>
+#include <QTimeEdit>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 namespace Ladybird {
 
-static constexpr auto WINDOW_DRAG_REGION_PROPERTY = "LadybirdWindowDragRegion";
+static constexpr int HOVER_TEXT_CORNER_RADIUS = 4;
+static constexpr int HOVER_TEXT_VERTICAL_PADDING = 2 + 1;
 
-class HamburgerButton final : public QToolButton {
-public:
-    using QToolButton::QToolButton;
-
-protected:
-    virtual void mousePressEvent(QMouseEvent* event) override
-    {
-        if (event->button() == Qt::LeftButton)
-            show_menu();
-        else
-            QToolButton::mousePressEvent(event);
-    }
-
-    virtual void keyPressEvent(QKeyEvent* event) override
-    {
-        if (first_is_one_of(event->key(), Qt::Key_Select, Qt::Key_Space))
-            show_menu();
-        else
-            QToolButton::keyPressEvent(event);
-    }
-
-private:
-    void show_menu()
-    {
-        auto* menu = this->menu();
-        VERIFY(menu);
-
-        auto bottom_right = mapToGlobal(rect().bottomRight());
-        auto menu_width = menu->sizeHint().width();
-
-        menu->popup(QPoint { bottom_right.x() - menu_width, bottom_right.y() });
-    }
+// The calendar's month buttons get chevrons in the palette's text color, since the style's own arrows stay dark in dark
+// mode.
+enum class ChevronDirection {
+    Left,
+    Right,
 };
 
-class DownloadsButton final : public QToolButton {
-public:
-    using QToolButton::QToolButton;
-
-    void set_progress(Optional<double> progress)
-    {
-        auto normalized_progress = progress.map([](auto value) {
-            if (value < 0.0)
-                return 0.0;
-            if (value > 1.0)
-                return 1.0;
-            return value;
-        });
-
-        if (m_progress.has_value() == normalized_progress.has_value()) {
-            if (!normalized_progress.has_value())
-                return;
-            if (AK::abs(*m_progress - *normalized_progress) < 0.005)
-                return;
-        }
-
-        m_progress = AK::move(normalized_progress);
-        update();
-    }
-
-    void set_progress_icon(QIcon icon)
-    {
-        m_progress_icon = icon;
-        update();
-    }
-
-protected:
-    virtual void paintEvent(QPaintEvent* event) override
-    {
-        QToolButton::paintEvent(event);
-
-        if (!m_progress.has_value())
-            return;
-
-        auto progress = *m_progress;
-        if (progress < 0.0)
-            progress = 0.0;
-        if (progress > 1.0)
-            progress = 1.0;
-
-        auto const icon_size = this->iconSize();
-        auto icon_rect = QRectF {
-            (static_cast<qreal>(width()) - icon_size.width()) / 2.0,
-            (static_cast<qreal>(height()) - icon_size.height()) / 2.0,
-            static_cast<qreal>(icon_size.width()),
-            static_cast<qreal>(icon_size.height())
-        };
-        auto fill_rect = QRectF {
-            icon_rect.left(),
-            icon_rect.top(),
-            icon_rect.width(),
-            icon_rect.height() * progress
-        };
-
-        QPainter painter(this);
-        painter.setClipRect(fill_rect);
-        auto pixmap = m_progress_icon.pixmap(icon_size, devicePixelRatioF(), isEnabled() ? QIcon::Normal : QIcon::Disabled);
-        painter.drawPixmap(icon_rect.toRect(), pixmap);
-    }
-
-private:
-    Optional<double> m_progress;
-    QIcon m_progress_icon;
-};
-
-static constexpr int TOOLBAR_BUTTON_SIZE = 34;
-
-static QToolButton* create_toolbar_button(QWidget& parent, QAction& action)
+static QIcon calendar_month_chevron_icon(QWidget const& widget, ChevronDirection direction)
 {
-    auto* button = new QToolButton(&parent);
-    button->setDefaultAction(&action);
-    button->setAutoRaise(true);
-    button->setFocusPolicy(Qt::NoFocus);
-    button->setIconSize({ 20, 20 });
-    button->setFixedSize(TOOLBAR_BUTTON_SIZE, TOOLBAR_BUTTON_SIZE);
+    bool const points_left = direction == ChevronDirection::Left;
+    static constexpr int size = 16;
+    auto device_pixel_ratio = widget.devicePixelRatioF();
+    QPixmap pixmap(QSize(size, size) * device_pixel_ratio);
+    pixmap.setDevicePixelRatio(device_pixel_ratio);
+    pixmap.fill(Qt::transparent);
 
-    // FIXME: In Menu.cpp, we set the initial visibility of the action before we've associated it with this QToolButton.
-    //        It would be nicer if we didn't have to do this here.
-    button->setVisible(action.isVisible());
+    QPainterPath chevron;
+    chevron.moveTo(points_left ? 10 : 6, 4);
+    chevron.lineTo(points_left ? 6 : 10, 8);
+    chevron.lineTo(points_left ? 10 : 6, 12);
 
-    return button;
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(widget.palette().color(QPalette::WindowText), 1.75, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.drawPath(chevron);
+    return QIcon(pixmap);
 }
 
-static QToolButton* create_navigation_history_toolbar_button(QWidget& parent, QAction& action, WebContentView& view, int direction)
-{
-    auto* button = create_toolbar_button(parent, action);
-    auto* menu = new QMenu(button);
-    QObject::connect(menu, &QMenu::aboutToShow, button, [menu, &view, direction] {
-        populate_session_history_traversal_menu(*menu, view, direction);
-    });
-    button->setMenu(menu);
-    button->setPopupMode(QToolButton::DelayedPopup);
-    button->setContextMenuPolicy(Qt::CustomContextMenu);
-    QObject::connect(button, &QToolButton::customContextMenuRequested, button, [button, menu, &view, direction](QPoint const&) {
-        populate_session_history_traversal_menu(*menu, view, direction);
-        if (!menu->isEmpty())
-            button->showMenu();
-    });
-    return button;
-}
-
-static constexpr int TOOLBAR_HORIZONTAL_MARGIN = 12;
-static constexpr int TOOLBAR_VERTICAL_MARGIN = 2;
-static constexpr int TOOLBAR_SIDEBAR_TOGGLE_NAVIGATION_GAP = 8;
-static constexpr int TOOLBAR_LOCATION_EDIT_SIDE_GAP = 32;
-static constexpr int TOOLBAR_WINDOW_CONTROLS_RIGHT_MARGIN = 4;
-static constexpr int DOWNLOADS_POPOVER_WIDTH = 380;
-static constexpr int DOWNLOADS_POPOVER_MAX_HEIGHT = 360;
 static constexpr int PRIVATE_SESSION_POPOVER_WIDTH = 320;
+// How long a tab that was not loaded keeps its favicon shrunk while it waits for its first load to start.
+static constexpr int LOAD_START_WAIT_FOR_SHRUNK_FAVICON_MS = 1000;
 
-class ElidedLabel final : public QLabel {
+// The page's zoom, with buttons to change it and a way back to the default.
+class ZoomPopover final : public Popover {
 public:
-    explicit ElidedLabel(QString text, Qt::TextElideMode elide_mode, QWidget* parent = nullptr)
-        : QLabel(text, parent)
-        , m_elide_mode(elide_mode)
+    AK_ALLOC_WITH_KMALLOC;
+
+    ZoomPopover(QWidget* parent, QAction& zoom_level)
+        : Popover(parent)
     {
-        setMinimumWidth(0);
-        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        setAccessibleName("Page zoom");
+        card().setObjectName("LadybirdZoomPopover");
+        card().setFixedWidth(148);
+
+        auto* layout = new QVBoxLayout(&card());
+        layout->setContentsMargins(10, 10, 10, 8);
+        layout->setSpacing(4);
+
+        auto* controls = new QHBoxLayout;
+        controls->setSpacing(6);
+        auto make_button = [&](ChromeIcon icon, QString const& name, auto callback) {
+            auto* button = new QPushButton(&card());
+            button->setObjectName("LadybirdZoomButton");
+            button->setIcon(create_chrome_icon(icon, Theme::panel().body));
+            button->setIconSize({ 16, 16 });
+            button->setFixedSize(26, 24);
+            button->setAccessibleName(name);
+            button->setToolTip(name);
+            QObject::connect(button, &QPushButton::clicked, this, [this, callback] {
+                callback(*this);
+            });
+            return button;
+        };
+        controls->addWidget(make_button(ChromeIcon::ZoomOut, "Zoom out", [](ZoomPopover& popover) { if (popover.on_zoom_out) popover.on_zoom_out(); }));
+
+        auto* level = new QLabel(&card());
+        level->setObjectName("LadybirdZoomLevel");
+        level->setAlignment(Qt::AlignCenter);
+        controls->addWidget(level, 1);
+        auto update_level = [&zoom_level, level]() {
+            level->setText(zoom_level.isVisible() && !zoom_level.text().isEmpty() ? zoom_level.text() : QStringLiteral("100%"));
+        };
+        QObject::connect(&zoom_level, &QAction::changed, level, update_level);
+        update_level();
+
+        controls->addWidget(make_button(ChromeIcon::NewTab, "Zoom in", [](ZoomPopover& popover) { if (popover.on_zoom_in) popover.on_zoom_in(); }));
+        layout->addLayout(controls);
+
+        auto* footer = new QHBoxLayout;
+        footer->addStretch(1);
+        auto* reset = new QPushButton("Reset", &card());
+        reset->setObjectName("LadybirdPopoverLink");
+        reset->setCursor(Qt::PointingHandCursor);
+        QObject::connect(reset, &QPushButton::clicked, this, [this] {
+            if (on_reset)
+                on_reset();
+        });
+        footer->addWidget(reset);
+        footer->addStretch(1);
+        layout->addLayout(footer);
     }
 
-    virtual QSize sizeHint() const override
-    {
-        auto size = QLabel::sizeHint();
-        size.setWidth(0);
-        return size;
-    }
-
-    virtual QSize minimumSizeHint() const override
-    {
-        return { 0, QLabel::minimumSizeHint().height() };
-    }
-
-protected:
-    virtual void paintEvent(QPaintEvent*) override
-    {
-        QPainter painter(this);
-        painter.setFont(font());
-        painter.setPen(palette().color(foregroundRole()));
-        painter.drawText(rect(), alignment() | Qt::TextSingleLine, fontMetrics().elidedText(text(), m_elide_mode, width()));
-    }
-
-private:
-    Qt::TextElideMode m_elide_mode { Qt::ElideRight };
+    Function<void()> on_zoom_in;
+    Function<void()> on_zoom_out;
+    Function<void()> on_reset;
 };
 
-class DownloadRow final : public QFrame {
-public:
-    explicit DownloadRow(WebView::FileDownloader::Download const& download, QWidget* parent)
-        : QFrame(parent)
-        , m_download_id(download.id)
-    {
-        setObjectName("LadybirdDownloadRow");
-        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-
-        auto* row_layout = new QHBoxLayout(this);
-        row_layout->setContentsMargins(10, 8, 10, 8);
-        row_layout->setSpacing(8);
-
-        auto* details_layout = new QVBoxLayout;
-        details_layout->setContentsMargins(0, 0, 0, 0);
-        details_layout->setSpacing(4);
-
-        m_file_name_label = new ElidedLabel({}, Qt::ElideRight, this);
-        m_file_name_label->setObjectName("LadybirdDownloadFileName");
-        details_layout->addWidget(m_file_name_label);
-
-        m_status_label = new ElidedLabel({}, Qt::ElideRight, this);
-        m_status_label->setObjectName("LadybirdDownloadStatus");
-        details_layout->addWidget(m_status_label);
-
-        m_progress_bar = new QProgressBar(this);
-        m_progress_bar->setObjectName("LadybirdDownloadProgress");
-        m_progress_bar->setRange(0, 1000);
-        m_progress_bar->setTextVisible(false);
-        details_layout->addWidget(m_progress_bar);
-
-        row_layout->addLayout(details_layout, 1);
-
-        m_pause_button = new QPushButton("Pause", this);
-        m_pause_button->setFocusPolicy(Qt::NoFocus);
-        QObject::connect(m_pause_button, &QPushButton::clicked, this, [this] {
-            if (m_is_paused) {
-                if (on_resume_download)
-                    on_resume_download(m_download_id);
-            } else if (on_pause_download) {
-                on_pause_download(m_download_id);
-            }
-        });
-        row_layout->addWidget(m_pause_button, 0, Qt::AlignTop);
-
-        m_cancel_button = new QPushButton("Cancel", this);
-        m_cancel_button->setFocusPolicy(Qt::NoFocus);
-        QObject::connect(m_cancel_button, &QPushButton::clicked, this, [this] {
-            if (on_cancel_download)
-                on_cancel_download(m_download_id);
-        });
-        row_layout->addWidget(m_cancel_button, 0, Qt::AlignTop);
-
-        (void)update_download(download);
-    }
-
-    u64 id() const { return m_download_id; }
-
-    bool update_download(WebView::FileDownloader::Download const& download)
-    {
-        VERIFY(download.id == m_download_id);
-
-        m_file_name_label->setText(qstring_from_ak_string(download.destination.basename()));
-        m_file_name_label->setToolTip(qstring_from_ak_string(download.destination.string()));
-
-        auto status_text = qstring_from_ak_string(WebView::download_status_text(download));
-        m_status_label->setText(status_text);
-        m_status_label->setToolTip(status_text);
-
-        bool geometry_changed = false;
-        auto progress = download.progress();
-        auto show_progress = WebView::FileDownloader::status_is_active(download.status) && progress.has_value();
-        auto progress_bar_is_visible = !m_progress_bar->isHidden();
-        if (progress_bar_is_visible != show_progress) {
-            m_progress_bar->setVisible(show_progress);
-            geometry_changed = true;
-        }
-        if (progress.has_value())
-            m_progress_bar->setValue(static_cast<int>(*progress * 1000.0));
-
-        m_is_paused = download.status == WebView::FileDownloader::DownloadStatus::Paused;
-        m_pause_button->setText(m_is_paused ? "Resume" : "Pause");
-
-        auto should_show_pause = download.can_resume && WebView::FileDownloader::status_is_active(download.status);
-        auto pause_button_is_visible = !m_pause_button->isHidden();
-        if (pause_button_is_visible != should_show_pause) {
-            m_pause_button->setVisible(should_show_pause);
-            geometry_changed = true;
-        }
-
-        auto should_show_cancel = WebView::FileDownloader::status_is_active(download.status);
-        auto cancel_button_is_visible = !m_cancel_button->isHidden();
-        if (cancel_button_is_visible != should_show_cancel) {
-            m_cancel_button->setVisible(should_show_cancel);
-            geometry_changed = true;
-        }
-
-        return geometry_changed;
-    }
-
-    Function<void(u64)> on_cancel_download;
-    Function<void(u64)> on_pause_download;
-    Function<void(u64)> on_resume_download;
-
-private:
-    u64 m_download_id { 0 };
-    bool m_is_paused { false };
-    ElidedLabel* m_file_name_label { nullptr };
-    ElidedLabel* m_status_label { nullptr };
-    QProgressBar* m_progress_bar { nullptr };
-    QPushButton* m_pause_button { nullptr };
-    QPushButton* m_cancel_button { nullptr };
-};
-
-class DownloadsPopover final : public QFrame {
-public:
-    explicit DownloadsPopover(QWidget* parent)
-        : QFrame(parent, Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint)
-    {
-        setObjectName("LadybirdDownloadsPopover");
-#if defined(AK_OS_MACOS)
-        setAttribute(Qt::WA_NativeWindow);
-#endif
-        setFrameShape(QFrame::StyledPanel);
-        setFrameShadow(QFrame::Raised);
-        setAutoFillBackground(true);
-        setFixedWidth(DOWNLOADS_POPOVER_WIDTH);
-
-        auto* layout = new QVBoxLayout(this);
-        layout->setContentsMargins(12, 10, 12, 12);
-        layout->setSpacing(8);
-
-        auto* title = new QLabel("Downloads", this);
-        title->setObjectName("LadybirdDownloadsPopoverTitle");
-        layout->addWidget(title);
-
-        m_empty_label = new QLabel("No downloads", this);
-        m_empty_label->setObjectName("LadybirdDownloadsEmpty");
-        m_empty_label->setAlignment(Qt::AlignCenter);
-        m_empty_label->setMinimumHeight(80);
-        layout->addWidget(m_empty_label);
-
-        m_scroll_area = new QScrollArea(this);
-        m_scroll_area->setObjectName("LadybirdDownloadsPopoverScroll");
-        m_scroll_area->setFrameShape(QFrame::NoFrame);
-        m_scroll_area->setWidgetResizable(true);
-        m_scroll_area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        m_scroll_area->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-
-        m_rows_widget = new QWidget(m_scroll_area);
-        m_rows_widget->setObjectName("LadybirdDownloadsPopoverRows");
-        m_rows_widget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-        m_rows_layout = new QVBoxLayout(m_rows_widget);
-        m_rows_layout->setContentsMargins(0, 0, 0, 0);
-        m_rows_layout->setSpacing(6);
-        m_scroll_area->setWidget(m_rows_widget);
-        layout->addWidget(m_scroll_area);
-
-        auto* show_all_button = new QPushButton("Show All Downloads", this);
-        QObject::connect(show_all_button, &QPushButton::clicked, this, [this] {
-            if (on_open_all_downloads)
-                on_open_all_downloads();
-        });
-        layout->addWidget(show_all_button);
-    }
-
-    void update_chrome_style(QPalette const& palette)
-    {
-        setPalette(palette);
-        setStyleSheet(ChromeStyle::downloads_popover_style_sheet(palette));
-    }
-
-    bool set_downloads(ReadonlySpan<WebView::FileDownloader::Download> downloads)
-    {
-        bool geometry_changed = false;
-        auto visible_downloads = WebView::recent_downloads_for_popover(downloads);
-
-        if (!rows_match(visible_downloads)) {
-            rebuild_rows(visible_downloads);
-            geometry_changed = true;
-        } else {
-            for (size_t i = 0; i < visible_downloads.size(); ++i) {
-                if (m_download_rows[i]->update_download(*visible_downloads[i]))
-                    geometry_changed = true;
-            }
-        }
-
-        auto is_empty = visible_downloads.is_empty();
-        auto empty_label_is_visible = !m_empty_label->isHidden();
-        if (empty_label_is_visible != is_empty) {
-            m_empty_label->setVisible(is_empty);
-            geometry_changed = true;
-        }
-        auto scroll_area_is_visible = !m_scroll_area->isHidden();
-        if (scroll_area_is_visible == is_empty) {
-            m_scroll_area->setVisible(!is_empty);
-            geometry_changed = true;
-        }
-
-        return geometry_changed;
-    }
-
-    Function<void(u64)> on_cancel_download;
-    Function<void(u64)> on_pause_download;
-    Function<void(u64)> on_resume_download;
-    Function<void()> on_open_all_downloads;
-
-private:
-    bool rows_match(Vector<WebView::FileDownloader::Download const*> const& downloads) const
-    {
-        if (m_download_rows.size() != downloads.size())
-            return false;
-
-        for (size_t i = 0; i < downloads.size(); ++i) {
-            if (m_download_rows[i]->id() != downloads[i]->id)
-                return false;
-        }
-
-        return true;
-    }
-
-    void rebuild_rows(Vector<WebView::FileDownloader::Download const*> const& downloads)
-    {
-        clear_rows();
-        m_download_rows.ensure_capacity(downloads.size());
-
-        for (auto* download : downloads) {
-            auto* row = new DownloadRow(*download, m_rows_widget);
-            row->on_cancel_download = [this](u64 id) {
-                if (on_cancel_download)
-                    on_cancel_download(id);
-            };
-            row->on_pause_download = [this](u64 id) {
-                if (on_pause_download)
-                    on_pause_download(id);
-            };
-            row->on_resume_download = [this](u64 id) {
-                if (on_resume_download)
-                    on_resume_download(id);
-            };
-            m_rows_layout->addWidget(row);
-            m_download_rows.append(row);
-        }
-    }
-
-    void clear_rows()
-    {
-        while (auto* item = m_rows_layout->takeAt(0)) {
-            if (auto* widget = item->widget())
-                delete widget;
-            delete item;
-        }
-        m_download_rows.clear();
-    }
-
-    QLabel* m_empty_label { nullptr };
-    QScrollArea* m_scroll_area { nullptr };
-    QWidget* m_rows_widget { nullptr };
-    QVBoxLayout* m_rows_layout { nullptr };
-    Vector<DownloadRow*> m_download_rows;
-};
-
-class PrivateSessionPopover final : public QFrame {
-public:
-    explicit PrivateSessionPopover(QWidget* parent)
-        : QFrame(parent, Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint)
-    {
-        setObjectName("LadybirdPrivateSessionPopover");
-#if defined(AK_OS_MACOS)
-        setAttribute(Qt::WA_NativeWindow);
-#endif
-        setFrameShape(QFrame::StyledPanel);
-        setFrameShadow(QFrame::Raised);
-        setAutoFillBackground(true);
-        setFixedWidth(PRIVATE_SESSION_POPOVER_WIDTH);
-
-        auto* layout = new QVBoxLayout(this);
-        layout->setContentsMargins(16, 14, 16, 14);
-        layout->setSpacing(10);
-
-        auto* title = new QLabel("Start a fresh private session?", this);
-        title->setObjectName("LadybirdPrivateSessionPopoverTitle");
-        title->setWordWrap(true);
-        layout->addWidget(title);
-
-        auto* body = new QLabel("This closes all private windows and deletes history and other site data from the current private browsing session.", this);
-        body->setObjectName("LadybirdPrivateSessionPopoverBody");
-        body->setWordWrap(true);
-        layout->addWidget(body);
-
-        auto* button_row = new QWidget(this);
-        auto* button_layout = new QHBoxLayout(button_row);
-        button_layout->setContentsMargins(0, 0, 0, 0);
-        button_layout->setSpacing(8);
-        button_layout->addStretch();
-
-        auto* cancel_button = new QPushButton("Cancel", button_row);
-        cancel_button->setObjectName("LadybirdPrivateSessionCancelButton");
-        cancel_button->setFocusPolicy(Qt::NoFocus);
-        QObject::connect(cancel_button, &QPushButton::clicked, this, [this] {
-            close();
-        });
-        button_layout->addWidget(cancel_button);
-
-        auto* restart_button = new QPushButton("Restart Private Session", button_row);
-        restart_button->setObjectName("LadybirdPrivateSessionRestartButton");
-        restart_button->setDefault(true);
-        QObject::connect(restart_button, &QPushButton::clicked, this, [this] {
-            close();
-            if (on_confirm)
-                on_confirm();
-        });
-        button_layout->addWidget(restart_button);
-
-        layout->addWidget(button_row);
-    }
-
-    void update_chrome_style(QPalette const& palette)
-    {
-        setPalette(palette);
-        setStyleSheet(ChromeStyle::private_session_popover_style_sheet(palette));
-    }
-
-    Function<void()> on_confirm;
-};
-
-Tab::Tab(BrowserWindow* window, RefPtr<WebView::WebContentClient> parent_client, size_t page_index)
+Tab::Tab(BrowserWindow* window, Optional<u64> hub_view_id)
     : QWidget(window)
+    , WebView::SettingsObserver(Application::settings())
     , m_window(window)
 {
-    auto& application = WebView::Application::the();
+    create_tab_shell();
+    initialize(hub_view_id);
+}
 
+Tab::Tab(BrowserWindow* window, DeferredTab deferred_tab)
+    : QWidget(window)
+    , WebView::SettingsObserver(Application::settings())
+    , m_window(window)
+    , m_title(deferred_tab.title)
+    , m_favicon(deferred_tab.favicon)
+    , m_session_tab_id(deferred_tab.session_tab_id)
+    , m_deferred_tab(AK::move(deferred_tab))
+{
+    create_tab_shell();
+}
+
+void Tab::create_tab_shell()
+{
     auto* tab_layout = new QBoxLayout(QBoxLayout::Direction::TopToBottom, this);
     tab_layout->setSpacing(0);
     tab_layout->setContentsMargins(0, 0, 0, 0);
 
+    create_tab_context_menu();
+}
+
+void Tab::initialize(Optional<u64> hub_view_id)
+{
+    auto* tab_layout = static_cast<QBoxLayout*>(layout());
+
     auto view_initial_state = WebContentViewInitialState {
-        .is_private = window->is_private(),
-        .maximum_frames_per_second = window->refresh_rate(),
-        .display_id = window->display_id(),
+        .is_private = m_window->is_private(),
+        .maximum_frames_per_second = m_window->refresh_rate(),
+        .display_id = m_window->display_id(),
+        .high_dynamic_range_headroom = m_window->high_dynamic_range_headroom(),
+        .owner_view_id = {},
+        .is_tab = true,
     };
 
-    m_view = new WebContentView(this, parent_client, page_index, AK::move(view_initial_state));
-    m_find_in_page = new FindInPageWidget(this, m_view);
-    m_find_in_page->setVisible(false);
+    m_view = new WebContentView(this, hub_view_id, AK::move(view_initial_state));
+    // The window reports its geometry to its tabs as it is moved and resized, so a tab opened later has to be told
+    // where the window stands now.
+    m_view->set_window_position({ m_window->x(), m_window->y() });
+    m_view->set_window_size({ m_window->width(), m_window->height() });
+    m_javascript_dialog = new JavaScriptDialog(m_view);
+    m_javascript_dialog->on_page_dim_change = [this](qreal dim) { m_view->set_page_dim(dim); };
 
-    m_toolbar_container = new QWidget(this);
-    m_toolbar_container->setObjectName("LadybirdToolbarContainer");
-    m_toolbar_container->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    // The window's toolbar holds the address field while it shows this tab.
+    m_location_edit = new LocationEdit(this, Application::settings(), make<SuggestionProvider>(m_window->is_private()));
+    m_location_edit->hide();
+    m_location_edit->installEventFilter(this);
 
-    m_toolbar = new QWidget(this);
-    m_toolbar->setObjectName("LadybirdNavigationToolbar");
-    m_toolbar->setFixedHeight(browser_chrome_layout_policy().toolbar_height);
-    m_toolbar->setSizePolicy(QSizePolicy::MinimumExpanding, QSizePolicy::Fixed);
-
-    auto* toolbar_container_layout = new QVBoxLayout(m_toolbar_container);
-    toolbar_container_layout->setSpacing(0);
-    toolbar_container_layout->setContentsMargins(0, 0, 0, 0);
-
-    auto* toolbar_layout = new QHBoxLayout(m_toolbar);
-    toolbar_layout->setSpacing(6);
-    toolbar_layout->setContentsMargins(TOOLBAR_HORIZONTAL_MARGIN, TOOLBAR_VERTICAL_MARGIN, TOOLBAR_HORIZONTAL_MARGIN, TOOLBAR_VERTICAL_MARGIN);
-
-    m_location_edit = new LocationEdit(this, m_window->is_private());
-    m_bookmarks_bar = new BookmarksBar(this);
-    m_loading_animation_timer = new QTimer(this);
-    m_loading_animation_timer->setInterval(80);
+    m_view->installEventFilter(this);
 
     m_hover_label = new HyperlinkLabel(this);
     m_hover_label->hide();
     m_hover_label->setContentsMargins(4, 2, 4, 2);
     m_hover_label->setAutoFillBackground(true);
 
-    QObject::connect(m_hover_label, &HyperlinkLabel::mouse_entered, [this] {
-        update_hover_label();
+    tab_layout->addWidget(m_view);
+
+    // NB: A page can block many requests in a burst while it loads, so the open popover catches up with them at most
+    //     ten times a second rather than for each one.
+    m_content_blocking_update_timer = new QTimer(this);
+    m_content_blocking_update_timer->setSingleShot(true);
+    m_content_blocking_update_timer->setInterval(100);
+    QObject::connect(m_content_blocking_update_timer, &QTimer::timeout, this, [this] {
+        // NB: A page that is not from a website has no content blocking settings to show.
+        if (m_site_settings_popover && m_site_settings_popover->isVisible() && m_site_settings_popover_origin.has_value())
+            m_site_settings_popover->set_content_blocking(view().content_blocking_snapshot());
     });
-    QObject::connect(m_loading_animation_timer, &QTimer::timeout, this, [this] {
-        m_loading_animation_frame = (m_loading_animation_frame + 1) % 12;
+    view().on_content_blocking_change = [this](auto const&) {
+        if (m_site_settings_popover && m_site_settings_popover->isVisible() && !m_content_blocking_update_timer->isActive())
+            m_content_blocking_update_timer->start();
+    };
+
+    // The star bookmarks the page, then shows the bookmark to name it or file it, rather than toggling it.
+    auto* bookmark_action = &view().toggle_bookmark_action();
+    QObject::connect(bookmark_action, &QAction::triggered, this, [this] { show_bookmark_popover(); });
+    m_location_edit->set_trailing_action(bookmark_action);
+
+    auto* zoom_level = &view().reset_zoom_action();
+    m_location_edit->set_zoom_action(zoom_level);
+
+    // The translate button shows the page's translation menu, rather than translating the page at once.
+    m_location_edit->set_translate_action(&view().translate_action());
+
+    view().on_performance_stats = [this](WebView::TabPerformanceStats const& stats) {
+        m_performance_stats = stats;
+        emit performance_stats_changed();
+    };
+    view().on_compositor_layers_change = [this](Compositing::CompositorLayersDescription const& layers) {
+        m_compositor_layers = layers;
+    };
+
+    view().update_action_icons();
+    update_chrome_style();
+
+    m_location_edit->on_site_settings_requested = [this] {
+        show_site_settings_popover();
+    };
+    m_location_edit->on_zoom_requested = [this, zoom_level] {
+        show_zoom_popover(*zoom_level);
+    };
+    m_location_edit->on_translate_requested = [this] {
+        show_translation_menu();
+    };
+
+    QObject::connect(m_view, &WebContentView::crash_overlay_changed, this, [this] {
         update_tab_icon();
     });
 
-    auto* focus_location_editor_action = new QAction("Edit Location", this);
-    focus_location_editor_action->setShortcuts({ QKeySequence("Ctrl+L"), QKeySequence("Alt+D") });
-    addAction(focus_location_editor_action);
-
-    toolbar_container_layout->addWidget(m_toolbar);
-    toolbar_container_layout->addWidget(m_bookmarks_bar);
-    tab_layout->addWidget(m_view);
-    tab_layout->addWidget(m_find_in_page);
-
-    m_navigate_back_action = create_application_action(*this, view().navigate_back_action());
-    m_navigate_forward_action = create_application_action(*this, view().navigate_forward_action());
-    m_reload_action = create_application_action(*this, application.reload_action());
-    m_toggle_vertical_tabs_expanded_action = create_application_action(*this, application.toggle_vertical_tabs_expanded_action());
-    m_open_downloads_page_action = create_application_action(*this, application.open_downloads_page_action());
-
-    m_downloads_button = new DownloadsButton(m_toolbar);
-    m_downloads_button->setText("Downloads");
-    m_downloads_button->setAutoRaise(true);
-    m_downloads_button->setFocusPolicy(Qt::NoFocus);
-    m_downloads_button->setIconSize({ 20, 20 });
-    m_downloads_button->setFixedSize(TOOLBAR_BUTTON_SIZE, TOOLBAR_BUTTON_SIZE);
-    m_downloads_button->setVisible(m_open_downloads_page_action->isVisible());
-    QObject::connect(m_downloads_button, &QToolButton::clicked, this, [this] {
-        show_downloads_popover();
-    });
-
-    m_private_badge = new QPushButton("Private", m_toolbar);
-    m_private_badge->setObjectName("LadybirdPrivateBadge");
-    m_private_badge->setFixedHeight(22);
-    m_private_badge->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    m_private_badge->setFocusPolicy(Qt::NoFocus);
-    m_private_badge->setToolTip("Close all private windows and start a fresh private browsing session");
-    m_private_badge->setVisible(m_window->is_private() == WebView::IsPrivate::Yes);
-    QObject::connect(m_private_badge, &QPushButton::clicked, this, [this] {
-        show_private_session_popover();
-    });
-
-    m_hamburger_button = new HamburgerButton(m_toolbar);
-    m_hamburger_button->setObjectName("LadybirdHamburgerButton");
-    m_hamburger_button->setText("Show &Menu");
-    m_hamburger_button->setToolTip("Show Menu");
-    m_hamburger_button->setIcon(create_chrome_icon(ChromeIcon::Menu, palette()));
-    m_hamburger_button->setIconSize({ 20, 20 });
-    m_hamburger_button->setFixedSize(TOOLBAR_BUTTON_SIZE, TOOLBAR_BUTTON_SIZE);
-    m_hamburger_button->setAutoRaise(true);
-    m_hamburger_button->setFocusPolicy(Qt::NoFocus);
-    m_hamburger_button->setPopupMode(QToolButton::InstantPopup);
-    m_hamburger_button->setMenu(&m_window->hamburger_menu());
-    connect_hamburger_menu();
-
-    m_toolbar_window_controls_separator = new QWidget(m_toolbar);
-    m_toolbar_window_controls_separator->setObjectName("LadybirdToolbarWindowControlsSeparator");
-    m_toolbar_window_controls_separator->setFixedSize(1, 22);
-
-    if constexpr (use_native_macos_window_controls()) {
-        auto const native_controls_width = NATIVE_MACOS_WINDOW_CONTROLS_WIDTH + NATIVE_MACOS_WINDOW_CONTROLS_GAP;
-        m_toolbar_window_controls = create_window_controls_spacer(*m_toolbar, "LadybirdToolbarWindowControls", { native_controls_width, 38 });
-    } else {
-        auto window_control_buttons = create_window_control_buttons(*m_toolbar, "LadybirdToolbarWindowControls", { 16, 16 }, { 38, 38 });
-        m_toolbar_window_controls = window_control_buttons.container;
-        m_minimize_window_button = window_control_buttons.minimize;
-        m_maximize_window_button = window_control_buttons.maximize;
-        m_close_window_button = window_control_buttons.close;
-
-        QObject::connect(m_minimize_window_button, &QToolButton::clicked, this, [this] {
-            m_window->showMinimized();
-        });
-        QObject::connect(m_maximize_window_button, &QToolButton::clicked, this, [this] {
-            if (m_window->isMaximized())
-                m_window->showNormal();
-            else
-                m_window->showMaximized();
-        });
-        QObject::connect(m_close_window_button, &QToolButton::clicked, this, [this] {
-            m_window->close();
-        });
-    }
-
-    recreate_toolbar_icons();
-
-    m_page_context_menu = create_context_menu(*this, view(), view().page_context_menu());
-    m_link_context_menu = create_context_menu(*this, view(), view().link_context_menu());
-    m_selected_text_link_context_menu = create_context_menu(*this, view(), view().selected_text_link_context_menu());
-    m_image_context_menu = create_context_menu(*this, view(), view().image_context_menu());
-    m_media_context_menu = create_context_menu(*this, view(), view().media_context_menu());
-
-    auto* navigation_button_cluster = new QWidget(m_toolbar);
-    navigation_button_cluster->setProperty(WINDOW_DRAG_REGION_PROPERTY, true);
-    auto* navigation_button_layout = new QHBoxLayout(navigation_button_cluster);
-    navigation_button_layout->setSpacing(2);
-    navigation_button_layout->setContentsMargins(0, 0, 0, 0);
-    m_left_toggle_vertical_tabs_expanded_button = create_toolbar_button(*navigation_button_cluster, *m_toggle_vertical_tabs_expanded_action);
-    navigation_button_layout->addWidget(m_left_toggle_vertical_tabs_expanded_button);
-    m_sidebar_toggle_navigation_spacer = new QSpacerItem(0, 0, QSizePolicy::Fixed, QSizePolicy::Minimum);
-    navigation_button_layout->addItem(m_sidebar_toggle_navigation_spacer);
-    navigation_button_layout->addWidget(create_navigation_history_toolbar_button(*navigation_button_cluster, *m_navigate_back_action, view(), -1));
-    navigation_button_layout->addWidget(create_navigation_history_toolbar_button(*navigation_button_cluster, *m_navigate_forward_action, view(), 1));
-    navigation_button_layout->addWidget(create_toolbar_button(*navigation_button_cluster, *m_reload_action));
-
-    if constexpr (use_native_macos_window_controls())
-        toolbar_layout->addWidget(m_toolbar_window_controls, 0, Qt::AlignVCenter);
-
-    auto* location_edit_container = new QWidget(m_toolbar);
-    location_edit_container->setProperty(WINDOW_DRAG_REGION_PROPERTY, true);
-    auto* location_edit_layout = new QHBoxLayout(location_edit_container);
-    location_edit_layout->setSpacing(0);
-    location_edit_layout->setContentsMargins(TOOLBAR_LOCATION_EDIT_SIDE_GAP, 0, TOOLBAR_LOCATION_EDIT_SIDE_GAP, 0);
-
-    toolbar_layout->addWidget(navigation_button_cluster, 0, Qt::AlignVCenter);
-    m_location_edit->set_trailing_action(create_application_action(*m_location_edit, view().toggle_bookmark_action()));
-    m_location_edit->set_zoom_action(create_application_action(*m_location_edit, view().reset_zoom_action(), IncludeActionIcon::No));
-    location_edit_layout->addWidget(m_location_edit);
-    toolbar_layout->addWidget(location_edit_container, 1);
-    m_right_toggle_vertical_tabs_expanded_button = create_toolbar_button(*m_toolbar, *m_toggle_vertical_tabs_expanded_action);
-    toolbar_layout->addWidget(m_right_toggle_vertical_tabs_expanded_button, 0, Qt::AlignVCenter);
-
-    toolbar_layout->addWidget(m_downloads_button, 0, Qt::AlignVCenter);
-    toolbar_layout->addWidget(m_private_badge, 0, Qt::AlignVCenter);
-    toolbar_layout->addWidget(m_hamburger_button, 0, Qt::AlignVCenter);
-
-    if constexpr (!use_native_macos_window_controls()) {
-        toolbar_layout->addWidget(m_toolbar_window_controls_separator, 0, Qt::AlignVCenter);
-        toolbar_layout->addWidget(m_toolbar_window_controls, 0, Qt::AlignVCenter);
-    }
-
-    update_chrome_style();
-    update_downloads_button();
-    set_toolbar_window_controls_visible(false);
-
+    // NB: A tab that was discarded keeps its view until the event loop deletes it, and messages from the view that were
+    //     on their way still arrive, but the tab is no longer one of the window's tabs.
     view().on_activate_tab = [this] {
-        m_window->activate_tab(tab_index());
+        if (auto index = tab_index(); index >= 0)
+            m_window->activate_tab(index);
     };
+
+    view().on_discard = [this] {
+        m_window->discard_tab(*this);
+    };
+    view().set_pinned(m_is_pinned);
+    view().set_current_tab_of_window(m_window->current_tab() == this);
 
     view().on_close = [this] {
-        m_window->definitely_close_tab(tab_index());
+        auto index = tab_index();
+        if (index < 0)
+            return;
+        if (m_tab_to_activate_on_close) {
+            if (auto index_to_activate = m_window->tab_index(m_tab_to_activate_on_close); index_to_activate >= 0)
+                m_window->activate_tab(index_to_activate);
+        }
+        if (!m_window_is_closing)
+            m_window->definitely_close_tab(index);
     };
 
+    view().on_request_web_compat_report_review = [this](WebCompatReportCapture capture) {
+        auto& tab = m_window->new_tab_from_url(URL::about_blank(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_tab(*this));
+        tab.view().on_close_web_compat_report_tab = [&tab] {
+            tab.m_tab_to_activate_on_close = nullptr;
+            tab.view().on_close();
+        };
+        tab.view().review_web_compat_report(AK::move(capture));
+        tab.enter_report_review(this, tr("Report Website Issue"));
+    };
+
+    // A review takes its screenshot on the page it reports, in the tab it was opened from, and comes back once done.
+    view().on_request_web_compat_report_screenshot = [this](Function<void(QImage)> on_selected) {
+        auto* reported_tab = m_tab_to_activate_on_close.data();
+        if (!reported_tab)
+            return;
+        m_window->activate_tab(m_window->tab_index(reported_tab));
+        reported_tab->view().select_web_compat_report_screenshot(AK::move(on_selected), [this, review_tab = QPointer { this }] {
+            if (review_tab)
+                m_window->activate_tab(m_window->tab_index(this));
+        });
+    };
+
+    QObject::connect(m_view, &WebContentView::image_overlay_unavailable, this, &Tab::update_hover_label);
+
     view().on_link_hover = [this](auto const& url) {
-        m_hover_label->setText(qstring_from_ak_string(url.to_byte_string()));
+        m_hover_text = qstring_from_ak_string(url.to_byte_string());
         update_hover_label();
-        m_hover_label->setCursor(view().cursor());
-        m_hover_label->show();
     };
 
     view().on_link_unhover = [this]() {
-        m_hover_label->hide();
+        hide_hover_label();
     };
 
     view().on_loading_state_change = [this](bool is_loading) {
         set_loading(is_loading);
     };
+    view().on_load_start = [this] {
+        m_window->on_tab_load_start(*this);
+    };
+    view().on_load_from_user_input = [this] {
+        m_window->on_tab_navigated_by_user(*this);
+    };
     set_loading(view().is_loading());
+
+    view().on_load_finish = [this](auto const&) {
+        m_suppress_javascript_dialogs_until_navigation = false;
+    };
+
+    view().on_top_level_navigation_commit = [this] {
+        m_is_waiting_for_response = false;
+        m_suppress_javascript_dialogs_until_navigation = false;
+        m_javascript_dialogs_shown_by_document = 0;
+        m_javascript_dialogs_blocked_for_document = false;
+    };
+
+    view().on_browser_history_traversal_complete = [this] {
+        m_suppress_javascript_dialogs_until_navigation = false;
+        m_javascript_dialogs_shown_by_document = 0;
+        m_javascript_dialogs_blocked_for_document = false;
+    };
 
     view().on_url_change = [this](auto const& url) {
         m_location_edit->set_url(url);
     };
 
-    QObject::connect(m_location_edit, &QLineEdit::returnPressed, this, &Tab::location_edit_return_pressed);
+    m_location_edit->on_navigation = [this](auto input, auto fallback_url, auto destination_kind) {
+        location_edit_return_pressed(AK::move(input), AK::move(fallback_url), destination_kind);
+    };
     QObject::connect(m_location_edit, &LocationEdit::focus_return_requested, this, [this] {
         view().setFocus();
     });
 
     view().on_title_change = [this](auto const& title) {
-        m_title = qstring_from_utf16_string(title);
+        auto new_title = qstring_from_utf16_string(title);
+        if (!m_is_loading && !m_title.isEmpty() && new_title != m_title && m_window->current_tab() != this)
+            m_needs_attention = true;
+        m_title = AK::move(new_title);
         update_tab_title();
     };
 
@@ -798,105 +409,429 @@ Tab::Tab(BrowserWindow* window, RefPtr<WebView::WebContentClient> parent_client,
         if (qpixmap.isNull())
             return;
 
-        m_favicon = qpixmap;
+        m_favicon = favicon_with_rounded_corners(qpixmap);
         update_tab_icon();
     };
 
-    view().on_request_alert = [this](auto const& message) {
-        m_dialog = new QMessageBox(QMessageBox::Icon::Warning, "Ladybird", qstring_from_utf16_string(message), QMessageBox::StandardButton::Ok, &view());
+    // A dialog from a page says which site it comes from.
+    auto javascript_dialog_title = [this] {
+        auto origin = view().url().origin();
+        if (!origin.is_opaque())
+            return qformatted("{} says", qstring_from_ak_string(origin.host().serialize()));
+        return qformatted("{}:// says", qstring_from_ak_string(view().url().scheme()));
+    };
 
-        QObject::connect(m_dialog, &QDialog::finished, this, [this]() {
+    auto offer_to_block_further_dialogs = [this] {
+        return m_javascript_dialogs_shown_by_document++ > 0 ? JavaScriptDialog::OfferToBlockFurtherDialogs::Yes : JavaScriptDialog::OfferToBlockFurtherDialogs::No;
+    };
+
+    view().on_request_alert = [this, javascript_dialog_title, offer_to_block_further_dialogs](auto const& message) {
+        if (m_suppress_javascript_dialogs_until_navigation || m_javascript_dialogs_blocked_for_document) {
             view().alert_closed();
-            m_dialog = nullptr;
-        });
-
-        m_dialog->open();
+            return;
+        }
+        hide_hover_label();
+        m_javascript_dialog->set_title_icon(tab_icon());
+        m_javascript_dialog->show_alert(javascript_dialog_title(), qstring_from_utf16_string(message), offer_to_block_further_dialogs());
     };
 
-    view().on_request_confirm = [this](auto const& message) {
-        m_dialog = new QMessageBox(QMessageBox::Icon::Question, "Ladybird", qstring_from_utf16_string(message), QMessageBox::StandardButton::Ok | QMessageBox::StandardButton::Cancel, &view());
-
-        QObject::connect(m_dialog, &QDialog::finished, this, [this](auto result) {
-            view().confirm_closed(result == QMessageBox::StandardButton::Ok || result == QDialog::Accepted);
-            m_dialog = nullptr;
-        });
-
-        m_dialog->open();
+    view().on_request_before_unload = [this](auto const& source, auto on_complete) {
+        hide_hover_label();
+        m_before_unload_completion = AK::move(on_complete);
+        m_window->raise_for_close_prompt();
+        m_javascript_dialog->set_title_icon(tab_icon());
+        m_javascript_dialog->show_before_unload(qstring_from_ak_string(source));
     };
 
-    view().on_request_prompt = [this](auto const& message, auto const& default_) {
-        m_dialog = new QInputDialog(&view());
+    view().on_request_confirm = [this, javascript_dialog_title, offer_to_block_further_dialogs](auto const& message) {
+        if (m_suppress_javascript_dialogs_until_navigation || m_javascript_dialogs_blocked_for_document) {
+            view().confirm_closed(false);
+            return;
+        }
+        hide_hover_label();
+        m_javascript_dialog->set_title_icon(tab_icon());
+        m_javascript_dialog->show_confirm(javascript_dialog_title(), qstring_from_utf16_string(message), offer_to_block_further_dialogs());
+    };
 
-        auto& dialog = static_cast<QInputDialog&>(*m_dialog);
-        dialog.setWindowTitle("Ladybird");
-        dialog.setLabelText(qstring_from_utf16_string(message));
-        dialog.setTextValue(qstring_from_utf16_string(default_));
-
-        QObject::connect(m_dialog, &QDialog::finished, this, [this](auto result) {
-            if (result == QDialog::Accepted) {
-                auto& dialog = static_cast<QInputDialog&>(*m_dialog);
-                view().prompt_closed(utf16_string_from_qstring(dialog.textValue()));
-            } else {
-                view().prompt_closed({});
-            }
-
-            m_dialog = nullptr;
-        });
-
-        m_dialog->open();
+    view().on_request_prompt = [this, javascript_dialog_title, offer_to_block_further_dialogs](auto const& message, auto const& default_) {
+        if (m_suppress_javascript_dialogs_until_navigation || m_javascript_dialogs_blocked_for_document) {
+            view().prompt_closed({});
+            return;
+        }
+        hide_hover_label();
+        m_javascript_dialog->set_title_icon(tab_icon());
+        m_javascript_dialog->show_prompt(javascript_dialog_title(), qstring_from_utf16_string(message), qstring_from_utf16_string(default_), offer_to_block_further_dialogs());
     };
 
     view().on_request_set_prompt_text = [this](auto const& message) {
-        if (m_dialog && is<QInputDialog>(*m_dialog))
-            static_cast<QInputDialog&>(*m_dialog).setTextValue(qstring_from_utf16_string(message));
+        m_javascript_dialog->set_prompt_text(qstring_from_utf16_string(message));
     };
 
+    m_javascript_dialog->on_complete = [this](auto type, bool accepted, auto const& prompt_text) {
+        if (m_javascript_dialog->blocks_further_dialogs())
+            m_javascript_dialogs_blocked_for_document = true;
+        switch (type) {
+        case JavaScriptDialog::Type::Alert:
+            view().alert_closed();
+            break;
+        case JavaScriptDialog::Type::BeforeUnload: {
+            auto on_complete = AK::move(m_before_unload_completion);
+            VERIFY(on_complete);
+            on_complete(accepted);
+            if (!accepted) {
+                if (!m_preserve_close_retry_state_on_dialog_dismissal)
+                    m_already_requested_close = false;
+                m_suppress_javascript_dialogs_until_navigation = false;
+            }
+            break;
+        }
+        case JavaScriptDialog::Type::Confirm:
+            view().confirm_closed(accepted);
+            break;
+        case JavaScriptDialog::Type::Prompt:
+            if (accepted)
+                view().prompt_closed(utf16_string_from_qstring(prompt_text));
+            else
+                view().prompt_closed({});
+            break;
+        }
+    };
+
+    view().on_before_browser_initiated_navigation = [this] {
+        m_suppress_javascript_dialogs_until_navigation = true;
+        m_javascript_dialog->dismiss();
+    };
+
+    view().on_web_content_crashed = [this](auto) {
+        m_suppress_javascript_dialogs_until_navigation = false;
+        m_javascript_dialog->reset();
+
+        // Close pickers owned by the crashed renderer with their completion signals disconnected; they
+        // must not reply to its replacement.
+        if (m_color_picker_dialog) {
+            auto* dialog = m_color_picker_dialog.data();
+            m_color_picker_dialog = nullptr;
+            QObject::disconnect(dialog, nullptr, this, nullptr);
+            dialog->close();
+            dialog->deleteLater();
+        }
+        if (m_date_picker_dialog) {
+            auto* dialog = m_date_picker_dialog.data();
+            m_date_picker_dialog = nullptr;
+            QObject::disconnect(dialog, nullptr, this, nullptr);
+            dialog->close();
+            dialog->deleteLater();
+        }
+        if (m_file_picker_dialog) {
+            auto* dialog = m_file_picker_dialog.data();
+            m_file_picker_dialog = nullptr;
+            QObject::disconnect(dialog, nullptr, this, nullptr);
+            dialog->close();
+        }
+        if (m_external_url_confirmation_dialog)
+            m_external_url_confirmation_dialog->close();
+        if (m_paste_popover)
+            m_paste_popover->close();
+        m_permission_prompts.ignore_all();
+        if (m_passkey_popover)
+            m_passkey_popover->abandon();
+    };
+
+    view().on_request_paste_confirmation = [this](Function<void(bool)> on_answer) {
+        if (!m_paste_popover)
+            m_paste_popover = new PastePopover(this);
+        m_paste_popover->close();
+        m_paste_popover->update_chrome_style(palette());
+        m_paste_popover->ask(AK::move(on_answer));
+        m_paste_popover->adjustSize();
+
+        auto anchor = view().mapFromGlobal(QCursor::pos());
+        if (!view().rect().contains(anchor))
+            anchor = QPoint(view().width() / 2, 0);
+        move_popover_below(*m_paste_popover, view(), PopoverAlignment::Leading, QRect(anchor, QSize(1, 1)));
+        m_paste_popover->show();
+        m_paste_popover->raise();
+    };
+
+    view().on_cancel_paste_confirmation = [this] {
+        if (m_paste_popover)
+            m_paste_popover->close();
+    };
+
+    view().on_request_external_url_confirmation = [this](auto const& url, auto const& initiator_origin, String const& handler_name, auto on_complete) {
+        if (m_javascript_dialog->is_open() || m_color_picker_dialog || m_external_url_confirmation_dialog) {
+            on_complete(false);
+            return;
+        }
+
+        hide_hover_label();
+
+        auto initiator = initiator_origin.is_opaque() ? "This page"_string : initiator_origin.serialize();
+        auto application_name = handler_name.is_empty() ? "another application"sv : handler_name.bytes_as_string_view();
+        auto title = handler_name.is_empty() ? "Open external application?"_string : MUST(String::formatted("Open {}?", application_name));
+        auto message = MUST(String::formatted("{} wants to open a {} link with {}.", initiator, url.scheme(), application_name));
+        auto details = MUST(String::formatted("URL: '{}'", url));
+        auto open_button_text = handler_name.is_empty() ? "Open"_string : MUST(String::formatted("Open {}", application_name));
+
+        auto* dialog = new QMessageBox(&view());
+        m_external_url_confirmation_dialog = dialog;
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setIcon(QMessageBox::Icon::Question);
+        dialog->setWindowTitle(qstring_from_ak_string(title));
+        dialog->setTextFormat(Qt::PlainText);
+        dialog->setText(qstring_from_ak_string(message));
+        dialog->setDetailedText(qstring_from_ak_string(details));
+        auto* open_button = dialog->addButton(qstring_from_ak_string(open_button_text), QMessageBox::ButtonRole::AcceptRole);
+        dialog->addButton(QMessageBox::StandardButton::Cancel);
+        dialog->setDefaultButton(QMessageBox::StandardButton::Cancel);
+
+        QObject::connect(dialog, &QDialog::finished, this, [this, dialog = QPointer<QMessageBox> { dialog }, open_button, on_complete = AK::move(on_complete)](auto) mutable {
+            auto accepted = dialog && dialog->clickedButton() == open_button;
+            if (m_external_url_confirmation_dialog == dialog)
+                m_external_url_confirmation_dialog = nullptr;
+            on_complete(accepted);
+        });
+
+        dialog->open();
+    };
+
+    m_permission_prompts.create_popover = [this](WebView::PermissionPromptRequest const& request) {
+        auto* popover = new PermissionPromptPopover(this, request);
+        popover->update_chrome_style(palette());
+        auto position = [this, popover] {
+            move_popover_below(*popover, site_settings_anchor(), PopoverAlignment::Leading);
+        };
+        popover->adjustSize();
+        position();
+        popover->on_shown = [this, position = AK::move(position), request] {
+            position();
+            view().did_show_permission_prompt(request);
+        };
+        popover->on_device_chosen = [this, request](ByteString const& device_id) {
+            view().did_choose_permission_prompt_device(request, device_id);
+        };
+        popover->on_open_settings = [device = WebView::capture_device_of(request.name)] {
+            if (auto* authorizer = Application::the().capture_authorizer(); authorizer && device.has_value())
+                authorizer->open_system_settings(*device);
+        };
+        return popover;
+    };
+
+    view().on_request_permission = [this](WebView::PermissionPromptRequest const& request, WebView::PermissionPromptCallback on_outcome) {
+        // A tab opened in the background, or in a window that was never active, has had nothing hold its prompts yet.
+        update_permission_prompts();
+        m_permission_prompts.enqueue(request, AK::move(on_outcome));
+    };
+
+    view().on_request_passkey_choice = [this](WebView::PasskeyChoiceKind kind, String const& rp_id, Vector<Utf16String> const& options, WebView::PasskeyChoiceCallback on_choice) {
+        passkey_popover().show_choice(kind, qstring_from_ak_string(rp_id), options, AK::move(on_choice));
+    };
+
+    view().on_request_security_key_prompt = [this](WebView::SecurityKeyPromptKind kind, String const& rp_id, ReadonlyBytes qr_code, Function<void()> on_cancel) {
+        passkey_popover().show_security_key_prompt(kind, qstring_from_ak_string(rp_id), qr_code, AK::move(on_cancel));
+    };
+
+    view().on_update_phone_prompt = [this](WebView::PhonePromptState state) {
+        if (m_passkey_popover)
+            m_passkey_popover->show_phone_state(state);
+    };
+
+    view().on_request_pin = [this](WebView::PinPromptReason reason, String const& rp_id, Function<void(Optional<String>)> on_pin) {
+        passkey_popover().show_pin_prompt(reason, qstring_from_ak_string(rp_id), AK::move(on_pin));
+    };
+
+    view().on_show_passkey_message = [this](WebView::PasskeyMessage message, String const& rp_id) {
+        passkey_popover().show_message(message, qstring_from_ak_string(rp_id));
+    };
+
+    view().on_dismiss_passkey_prompt = [this] {
+        if (m_passkey_popover)
+            m_passkey_popover->dismiss();
+    };
+
+    view().on_cancel_permission_prompt = [this](WebView::PermissionPromptRequest const& request) {
+        m_permission_prompts.cancel(request);
+    };
+
+    view().on_state_change = [this](Hub::ViewState const& previous_state) {
+        if (previous_state.url != view().url())
+            emit url_changed();
+        if (previous_state.page_mute_state != view().page_mute_state())
+            emit audio_state_changed(tab_index());
+    };
+
+    view().on_tab_indicator_change = [this](WebView::TabIndicator indicator, bool visible) {
+        switch (indicator) {
+        case WebView::TabIndicator::PlayingAudio:
+            emit audio_state_changed(tab_index());
+            break;
+        case WebView::TabIndicator::UsingLocation:
+            m_location_edit->set_location_in_use(visible);
+            break;
+        case WebView::TabIndicator::UsingMicrophone:
+            m_location_edit->set_microphone_in_use(visible);
+            emit capture_in_use_changed();
+            break;
+        case WebView::TabIndicator::UsingCamera:
+            m_location_edit->set_camera_in_use(visible);
+            emit capture_in_use_changed();
+            break;
+        }
+    };
+    // The view may be capturing already, which is only told of again when that changes.
+    m_location_edit->set_camera_in_use(view().tab_indicator_visible(WebView::TabIndicator::UsingCamera));
+
     view().on_request_accept_dialog = [this]() {
-        if (m_dialog)
-            m_dialog->accept();
+        m_javascript_dialog->accept();
     };
 
     view().on_request_dismiss_dialog = [this]() {
-        if (m_dialog)
-            m_dialog->reject();
+        m_javascript_dialog->dismiss();
     };
 
     view().on_request_color_picker = [this](Color current_color) {
-        m_dialog = new QColorDialog(QColor(current_color.red(), current_color.green(), current_color.blue()), &view());
+        m_color_picker_dialog = new QColorDialog(QColor(current_color.red(), current_color.green(), current_color.blue()), &view());
 
-        auto& dialog = static_cast<QColorDialog&>(*m_dialog);
+        auto& dialog = *m_color_picker_dialog;
         dialog.setWindowTitle("Ladybird");
         dialog.setOption(QColorDialog::ShowAlphaChannel, false);
         QObject::connect(&dialog, &QColorDialog::currentColorChanged, this, [this](QColor const& color) {
             view().color_picker_update(Color(color.red(), color.green(), color.blue()), Web::HTML::ColorPickerUpdateState::Update);
         });
 
-        QObject::connect(m_dialog, &QDialog::finished, this, [this](auto result) {
+        QObject::connect(m_color_picker_dialog, &QDialog::finished, this, [this](auto result) {
             if (result == QDialog::Accepted) {
-                auto& dialog = static_cast<QColorDialog&>(*m_dialog);
+                auto& dialog = *m_color_picker_dialog;
                 view().color_picker_update(Color(dialog.selectedColor().red(), dialog.selectedColor().green(), dialog.selectedColor().blue()), Web::HTML::ColorPickerUpdateState::Closed);
             } else {
                 view().color_picker_update({}, Web::HTML::ColorPickerUpdateState::Closed);
             }
 
-            m_dialog = nullptr;
+            m_color_picker_dialog = nullptr;
         });
 
-        m_dialog->open();
+        m_color_picker_dialog->open();
+    };
+
+    view().on_request_date_picker = [this](Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum) {
+        if (m_date_picker_dialog) {
+            view().date_picker_closed({});
+            return;
+        }
+
+        // NB: The values come from the page, so anything that does not parse leaves the picker at its defaults. The
+        //     page sanitizes the value the picker sends back.
+        auto type = qstring_from_utf16_string(input_type);
+        bool const picks_date = type != "time";
+        bool const picks_time = type == "time" || type == "datetime-local";
+
+        auto parse_date = [&](QString const& string) -> QDate {
+            if (type == "month")
+                return QDate::fromString(string + "-01", "yyyy-MM-dd");
+            if (type == "week") {
+                auto parts = string.split("-W");
+                if (parts.size() != 2)
+                    return {};
+                bool year_ok = false;
+                bool week_ok = false;
+                auto year = parts[0].toInt(&year_ok);
+                auto week = parts[1].toInt(&week_ok);
+                if (!year_ok || !week_ok)
+                    return {};
+                // The first ISO week of a year holds January 4th.
+                auto january_fourth = QDate(year, 1, 4);
+                return january_fourth.addDays(1 - january_fourth.dayOfWeek() + (week - 1) * 7);
+            }
+            return QDate::fromString(string.left(10), "yyyy-MM-dd");
+        };
+        auto current_value = qstring_from_utf16_string(value);
+        auto current_time = type == "datetime-local" ? current_value.mid(11) : current_value;
+        // NB: A value with seconds or a fraction of a second keeps them, so that confirming the picker does not drop
+        //     them. The "z" format reads and writes one to three digits of the fraction.
+        bool const picks_seconds = current_time.length() > 5;
+        bool const picks_milliseconds = current_time.contains('.');
+        auto const time_format = picks_milliseconds ? QStringLiteral("HH:mm:ss.z")
+            : picks_seconds                         ? QStringLiteral("HH:mm:ss")
+                                                    : QStringLiteral("HH:mm");
+        auto* dialog = new QDialog(&view());
+        m_date_picker_dialog = dialog;
+        dialog->setWindowTitle("Ladybird");
+        auto* layout = new QVBoxLayout(dialog);
+
+        QCalendarWidget* calendar = nullptr;
+        if (picks_date) {
+            calendar = new QCalendarWidget(dialog);
+            calendar->setGridVisible(false);
+            calendar->setVerticalHeaderFormat(type == "week" ? QCalendarWidget::ISOWeekNumbers : QCalendarWidget::NoVerticalHeader);
+            calendar->setFirstDayOfWeek(type == "week" ? Qt::Monday : QLocale().firstDayOfWeek());
+            // Draw weekends like other days, rather than in Qt's default red.
+            calendar->setWeekdayTextFormat(Qt::Saturday, {});
+            calendar->setWeekdayTextFormat(Qt::Sunday, {});
+            calendar->setStyleSheet(
+                "#qt_calendar_navigationbar { background: transparent; }"
+                "#qt_calendar_navigationbar QToolButton { background: transparent; border: none; padding: 2px 6px; font-weight: 600; }"
+                "#qt_calendar_navigationbar QToolButton::menu-indicator { image: none; width: 0; }"
+                "#qt_calendar_navigationbar QToolButton:hover { background: palette(midlight); border-radius: 4px; }"
+                "QCalendarWidget QAbstractItemView { selection-background-color: palette(accent); selection-color: palette(highlighted-text); }");
+            if (auto* previous_month = calendar->findChild<QToolButton*>("qt_calendar_prevmonth"))
+                previous_month->setIcon(calendar_month_chevron_icon(*calendar, ChevronDirection::Left));
+            if (auto* next_month = calendar->findChild<QToolButton*>("qt_calendar_nextmonth"))
+                next_month->setIcon(calendar_month_chevron_icon(*calendar, ChevronDirection::Right));
+            if (auto date = parse_date(current_value); date.isValid())
+                calendar->setSelectedDate(date);
+            if (auto date = parse_date(qstring_from_utf16_string(minimum)); date.isValid())
+                calendar->setMinimumDate(date);
+            if (auto date = parse_date(qstring_from_utf16_string(maximum)); date.isValid())
+                calendar->setMaximumDate(date);
+            layout->addWidget(calendar);
+        }
+
+        QTimeEdit* time_edit = nullptr;
+        if (picks_time) {
+            time_edit = new QTimeEdit(dialog);
+            time_edit->setDisplayFormat(picks_milliseconds ? QStringLiteral("HH:mm:ss.zzz") : time_format);
+            if (auto time = QTime::fromString(current_time, time_format); time.isValid())
+                time_edit->setTime(time);
+            layout->addWidget(time_edit);
+        }
+
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
+        QObject::connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+        QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+        layout->addWidget(buttons);
+
+        QObject::connect(dialog, &QDialog::finished, this, [this, dialog, calendar, time_edit, type, time_format](int result) {
+            Optional<Utf16String> picked_value;
+            if (result == QDialog::Accepted) {
+                QString picked;
+                if (calendar) {
+                    auto date = calendar->selectedDate();
+                    if (type == "month") {
+                        picked = date.toString("yyyy-MM");
+                    } else if (type == "week") {
+                        int week_year = 0;
+                        auto week = date.weekNumber(&week_year);
+                        picked = QString("%1-W%2").arg(week_year, 4, 10, QChar('0')).arg(week, 2, 10, QChar('0'));
+                    } else {
+                        picked = date.toString("yyyy-MM-dd");
+                    }
+                }
+                if (time_edit) {
+                    if (!picked.isEmpty())
+                        picked += "T";
+                    picked += time_edit->time().toString(time_format);
+                }
+                picked_value = utf16_string_from_qstring(picked);
+            }
+            m_date_picker_dialog = nullptr;
+            dialog->deleteLater();
+            view().date_picker_closed(AK::move(picked_value));
+        });
+
+        dialog->open();
     };
 
     view().on_request_file_picker = [this](auto const& accepted_file_types, auto allow_multiple_files) {
-        Vector<Web::HTML::SelectedFile> selected_files;
-
-        auto create_selected_file = [&](auto const& qfile_path) {
-            auto file_path = ak_byte_string_from_qstring(qfile_path);
-
-            if (auto file = WebView::create_selected_file(file_path); file.is_error())
-                warnln("Unable to open file {}: {}", file_path, file.error());
-            else
-                selected_files.append(file.release_value());
-        };
-
         QStringList accepted_file_filters;
         QMimeDatabase mime_database;
 
@@ -942,25 +877,38 @@ Tab::Tab(BrowserWindow* window, RefPtr<WebView::WebContentClient> parent_client,
         accepted_file_filters.size() > 1 ? accepted_file_filters.prepend("All files (*)") : accepted_file_filters.append("All files (*)");
         auto filters = accepted_file_filters.join(";;");
 
-        if (allow_multiple_files == Web::HTML::AllowMultipleFiles::Yes) {
-            auto paths = QFileDialog::getOpenFileNames(this, "Select files", QDir::homePath(), filters);
-            selected_files.ensure_capacity(static_cast<size_t>(paths.size()));
+        auto allow_multiple = allow_multiple_files == Web::HTML::AllowMultipleFiles::Yes;
+        auto* dialog = new QFileDialog(this, allow_multiple ? "Select files" : "Select file", QDir::homePath(), filters);
+        m_file_picker_dialog = dialog;
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setFileMode(allow_multiple ? QFileDialog::ExistingFiles : QFileDialog::ExistingFile);
 
-            for (auto const& path : paths)
-                create_selected_file(path);
-        } else {
-            auto path = QFileDialog::getOpenFileName(this, "Select file", QDir::homePath(), filters);
-            create_selected_file(path);
-        }
+        QObject::connect(dialog, &QDialog::finished, this, [this, dialog = QPointer<QFileDialog> { dialog }](int result) {
+            Vector<Web::HTML::SelectedFile> selected_files;
 
-        view().file_picker_closed(std::move(selected_files));
+            if (dialog && result == QDialog::Accepted) {
+                for (auto const& path : dialog->selectedFiles()) {
+                    auto file_path = ak_byte_string_from_qstring(path);
+
+                    if (auto file = WebView::create_selected_file(file_path); file.is_error())
+                        warnln("Unable to open file {}: {}", file_path, file.error());
+                    else
+                        selected_files.append(file.release_value());
+                }
+            }
+
+            if (m_file_picker_dialog == dialog)
+                m_file_picker_dialog = nullptr;
+            view().file_picker_closed(std::move(selected_files));
+        });
+
+        dialog->open();
     };
 
     view().on_find_in_page = [this](auto current_match_index, auto const& total_match_count) {
-        m_find_in_page->update_result_label(current_match_index, total_match_count);
+        if (m_find_in_page)
+            m_find_in_page->update_result_label(current_match_index, total_match_count);
     };
-
-    QObject::connect(focus_location_editor_action, &QAction::triggered, this, &Tab::focus_location_editor);
 
     view().on_restore_window = [this]() {
         m_window->showNormal();
@@ -968,17 +916,14 @@ Tab::Tab(BrowserWindow* window, RefPtr<WebView::WebContentClient> parent_client,
 
     view().on_reposition_window = [this](auto const& position) {
         m_window->move(position.x(), position.y());
-        view().did_update_window_rect();
     };
 
     view().on_resize_window = [this](auto const& size) {
         m_window->resize(size.width(), size.height());
-        view().did_update_window_rect();
     };
 
     view().on_maximize_window = [this]() {
         m_window->showMaximized();
-        view().did_update_window_rect();
     };
 
     view().on_minimize_window = [this]() {
@@ -986,59 +931,103 @@ Tab::Tab(BrowserWindow* window, RefPtr<WebView::WebContentClient> parent_client,
     };
 
     view().on_fullscreen_window = [this]() {
+        // NB: Only the tab on display goes full screen. A request from another tab came after the user moved on.
+        if (m_window->current_tab() != this) {
+            view().deny_fullscreen_window();
+            return;
+        }
         m_window->fullscreen_mode().enter(this);
     };
 
     view().on_exit_fullscreen_window = [this]() {
-        m_window->fullscreen_mode().exit(FullscreenMode::ExitInitiatedBy::WebContent);
+        m_window->fullscreen_mode().exit(FullscreenMode::ExitInitiatedBy::WebContent, this);
     };
 
-    view().on_audio_play_state_changed = [this](auto play_state) {
-        emit audio_play_state_changed(tab_index(), play_state);
+    view().on_pointer_lock_notice = [this] {
+        m_window->did_change_pointer_lock(*this);
     };
 
     view().on_screen_wake_lock_state_changed = [this](auto wake_lock_state) {
         set_screen_wake_lock_state(wake_lock_state);
     };
+}
+
+void Tab::create_tab_context_menu()
+{
+    // The application's reload action reloads the current tab, so this one is the tab's own, showing the same shortcuts.
+    auto* reload_tab_action = create_action(*this, "Reload"sv, [this]() {
+        if (is_loaded())
+            view().reload();
+    });
+    set_shortcut_hint(*reload_tab_action, *Application::the().reload_action());
 
     auto* duplicate_tab_action = new QAction("&Duplicate Tab", this);
     QObject::connect(duplicate_tab_action, &QAction::triggered, this, [this]() {
-        m_window->new_tab_from_url(view().url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_tab(*this));
+        m_window->duplicate_tab(*this);
     });
 
-    auto* move_to_start_action = new QAction("Move to &Start", this);
-    QObject::connect(move_to_start_action, &QAction::triggered, this, [this]() {
-        m_window->move_tab(tab_index(), 0);
+    m_pin_tab_action = new QAction("&Pin Tab", this);
+    QObject::connect(m_pin_tab_action, &QAction::triggered, this, [this]() {
+        if (m_is_pinned)
+            m_window->unpin_tab(*this);
+        else
+            m_window->pin_tab(*this);
     });
 
-    auto* move_to_end_action = new QAction("Move to &End", this);
-    QObject::connect(move_to_end_action, &QAction::triggered, this, [this]() {
-        m_window->move_tab(tab_index(), m_window->tab_count() - 1);
+    auto* new_tab_action = new QAction(this);
+    QObject::connect(new_tab_action, &QAction::triggered, this, [this]() {
+        m_window->new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_tab(*this));
+    });
+
+    auto* mute_tab_action = new QAction("&Mute Tab", this);
+    QObject::connect(mute_tab_action, &QAction::triggered, this, [this]() {
+        if (is_loaded())
+            view().toggle_page_mute_state();
+    });
+
+    auto* unload_tab_action = new QAction("&Unload Tab", this);
+    QObject::connect(unload_tab_action, &QAction::triggered, this, [this]() {
+        m_window->unload_tab(*this);
+    });
+
+    auto* move_to_new_window_action = new QAction("Move to New &Window", this);
+    QObject::connect(move_to_new_window_action, &QAction::triggered, this, [this]() {
+        m_window->detach_tab_to_new_window(tab_index(), m_window->mapToGlobal(QPoint(m_window->width() / 4, m_window->height() / 4)));
+    });
+
+    auto* copy_link_action = new QAction("Copy &Link", this);
+    QObject::connect(copy_link_action, &QAction::triggered, this, [this]() {
+        QGuiApplication::clipboard()->setText(qstring_from_ak_string(url().serialize()));
     });
 
     auto* close_tab_action = new QAction("&Close Tab", this);
+    // NB: The shortcuts belong to the application's actions. The menu only shows them.
+    close_tab_action->setShortcut(QKeySequence(QKeySequence::Close));
+    close_tab_action->setShortcutContext(Qt::WidgetShortcut);
+    close_tab_action->setShortcutVisibleInContextMenu(true);
     QObject::connect(close_tab_action, &QAction::triggered, this, [this]() {
         request_close();
     });
 
-    auto* close_tabs_to_left_action = new QAction("C&lose Tabs to Left", this);
-    QObject::connect(close_tabs_to_left_action, &QAction::triggered, this, [this]() {
-        for (auto i = tab_index() - 1; i >= 0; i--) {
-            m_window->request_to_close_tab(i);
-        }
-    });
-
-    auto* close_tabs_to_right_action = new QAction("Close Tabs to R&ight", this);
-    QObject::connect(close_tabs_to_right_action, &QAction::triggered, this, [this]() {
+    auto* close_following_tabs_action = new QAction(this);
+    QObject::connect(close_following_tabs_action, &QAction::triggered, this, [this]() {
+        // Closing the current tab selects a neighbor, which may be a tab about to close too, and selecting a tab that
+        // hasn't loaded loads it. So, this tab, which stays open, becomes the current tab first.
+        if (auto* current = m_window->current_tab(); current && m_window->tab_index(current) > tab_index() && !current->is_pinned())
+            m_window->activate_tab(tab_index());
         for (auto i = m_window->tab_count() - 1; i > tab_index(); i--) {
-            m_window->request_to_close_tab(i);
+            if (!m_window->tab_at(i)->is_pinned())
+                m_window->request_to_close_tab(i);
         }
     });
 
     auto* close_other_tabs_action = new QAction("Cl&ose Other Tabs", this);
     QObject::connect(close_other_tabs_action, &QAction::triggered, this, [this]() {
+        // As with closing the following tabs, activate this tab first if the current tab is among those closing.
+        if (auto* current = m_window->current_tab(); current && current != this && !current->is_pinned())
+            m_window->activate_tab(tab_index());
         for (auto i = m_window->tab_count() - 1; i >= 0; i--) {
-            if (i == tab_index())
+            if (i == tab_index() || m_window->tab_at(i)->is_pinned())
                 continue;
 
             m_window->request_to_close_tab(i);
@@ -1046,28 +1035,151 @@ Tab::Tab(BrowserWindow* window, RefPtr<WebView::WebContentClient> parent_client,
     });
 
     m_context_menu = new QMenu("Context menu", this);
-    m_context_menu->addAction(create_application_action(*this, application.reload_action(), IncludeActionIcon::No));
-    m_context_menu->addAction(duplicate_tab_action);
+    m_context_menu->addAction(new_tab_action);
     m_context_menu->addSeparator();
-    auto* move_tab_menu = m_context_menu->addMenu("Mo&ve Tab");
-    move_tab_menu->addAction(move_to_start_action);
-    move_tab_menu->addAction(move_to_end_action);
+    m_context_menu->addAction(reload_tab_action);
+    m_context_menu->addAction(duplicate_tab_action);
+    m_context_menu->addAction(m_pin_tab_action);
+    m_context_menu->addAction(mute_tab_action);
+    m_context_menu->addAction(unload_tab_action);
+    m_context_menu->addSeparator();
+    m_context_menu->addAction(move_to_new_window_action);
+    m_context_menu->addAction(copy_link_action);
     m_context_menu->addSeparator();
     m_context_menu->addAction(close_tab_action);
-    auto* close_multiple_tabs_menu = m_context_menu->addMenu("Close &Multiple Tabs");
-    close_multiple_tabs_menu->addAction(close_tabs_to_left_action);
-    close_multiple_tabs_menu->addAction(close_tabs_to_right_action);
-    close_multiple_tabs_menu->addAction(close_other_tabs_action);
+    m_context_menu->addAction(close_other_tabs_action);
+    m_context_menu->addAction(close_following_tabs_action);
+    m_context_menu->addSeparator();
+    m_context_menu->addAction(Application::the().reopen_recently_closed_tab_action());
+
+    QObject::connect(m_context_menu, &QMenu::aboutToShow, this, [this, new_tab_action, reload_tab_action, close_following_tabs_action, mute_tab_action, unload_tab_action, move_to_new_window_action]() {
+        auto is_horizontal = m_window->tab_widget().tab_bar()->tab_layout() == TabLayout::Horizontal;
+        new_tab_action->setText(is_horizontal ? "New Tab to the &Right" : "New Tab &Below");
+        close_following_tabs_action->setText(is_horizontal ? "Close Tabs to the R&ight" : "Close Tabs B&elow");
+
+        // A tab that hasn't loaded has no page to reload or mute yet.
+        reload_tab_action->setEnabled(is_loaded());
+        mute_tab_action->setEnabled(is_loaded());
+        mute_tab_action->setText(is_loaded() && view().page_mute_state() == Web::HTML::MuteState::Muted ? "Un&mute Tab" : "&Mute Tab");
+        move_to_new_window_action->setEnabled(m_window->tab_count() > 1);
+
+        // The process hosting the tab exits only once every tab it hosts is unloaded, so those tabs go together. A
+        // tab that the user sees, or one that can't be unloaded, keeps the process, so then unloading frees nothing.
+        auto other_view_ids = m_window->other_tabs_to_unload_with(*this);
+        unload_tab_action->setEnabled(other_view_ids.has_value());
+        auto other_tab_count = other_view_ids.has_value() ? other_view_ids->size() : 0;
+        if (other_tab_count == 0)
+            unload_tab_action->setText("&Unload Tab");
+        else if (other_tab_count == 1)
+            unload_tab_action->setText("&Unload This and 1 Other Tab from the Same Site");
+        else
+            unload_tab_action->setText(QString("&Unload This and %1 Other Tabs from the Same Site").arg(other_tab_count));
+    });
 }
 
-Tab::~Tab() = default;
-
-void Tab::focus_location_editor()
+// The window's toolbar can hold the address field while the tab goes away with the window.
+Tab::~Tab()
 {
+    if (m_deferred_tab.has_value() && m_deferred_tab->discarded_tab_state_id.has_value())
+        WebContentView::forget_state_of_discarded_tab(*m_deferred_tab->discarded_tab_state_id);
+    if (m_deferred_tab.has_value()) {
+        if (auto const* navigation = m_deferred_tab->first_load.get_pointer<Web::HTML::PreparedNavigationDescriptor>())
+            WebContentView::release_held_source_of_navigation(navigation->navigation_id);
+    }
+    delete m_location_edit;
+}
+
+void Tab::park_location_editing()
+{
+    // A tab that hasn't loaded has no omnibox yet, so it has no editing session to park.
+    if (!is_loaded())
+        return;
+    m_location_edit->park_editing_session();
+}
+
+void Tab::ensure_loaded()
+{
+    if (is_loaded())
+        return;
+
+    // Until initialize() has built the view, url() reads the deferred tab's URL, so the deferred tab stays until then.
+    auto deferred_url = m_deferred_tab->url;
+    auto history = AK::move(m_deferred_tab->history);
+    auto discarded_tab_state_id = m_deferred_tab->discarded_tab_state_id;
+    auto first_load = AK::move(m_deferred_tab->first_load);
+    initialize({});
+    m_deferred_tab.clear();
+    m_favicon_shrunk_until_loaded = true;
+    // NB: The view tells that its load started only later. Should no load start by then, the favicon grows back.
+    QTimer::singleShot(LOAD_START_WAIT_FOR_SHRUNK_FAVICON_MS, this, [this] {
+        if (m_is_loading || !m_favicon_shrunk_until_loaded)
+            return;
+        m_favicon_shrunk_until_loaded = false;
+        emit loading_changed();
+    });
+
+    if (discarded_tab_state_id.has_value())
+        view().restore_state_of_discarded_tab(*discarded_tab_state_id);
+
+    if (m_session_tab_id.has_value())
+        view().set_session_tab_id(*m_session_tab_id);
+    emit loaded();
+
+    if (auto* navigation = first_load.get_pointer<Web::HTML::PreparedNavigationDescriptor>()) {
+        view().load(AK::move(*navigation));
+        return;
+    }
+    if (auto* url = first_load.get_pointer<URL::URL>()) {
+        navigate(*url);
+        return;
+    }
+
+    if (!history.has_value() && m_session_tab_id.has_value())
+        history = m_window->session().load_tab_history(*m_session_tab_id);
+    if (!history.has_value() || view().restore_session_history_from_snapshot(history.release_value()).is_error())
+        navigate(deferred_url);
+}
+
+URL::URL Tab::url() const
+{
+    if (!is_loaded())
+        return m_deferred_tab->url;
+    return view().url();
+}
+
+Optional<SessionTabId> Tab::session_tab_id() const
+{
+    // A loaded tab's view holds the ID it reports its state under.
+    if (is_loaded())
+        return view().session_tab_id();
+    return m_session_tab_id;
+}
+
+void Tab::set_session_tab_id(SessionTabId session_tab_id)
+{
+    m_session_tab_id = session_tab_id;
+    if (is_loaded())
+        view().set_session_tab_id(session_tab_id);
+}
+
+void Tab::clear_session_tab_id()
+{
+    m_session_tab_id.clear();
+    if (is_loaded())
+        view().clear_session_tab_id();
+}
+
+void Tab::focus_location_editor(FocusRingTransition focus_ring_transition)
+{
+    if (!is_loaded())
+        return;
+
 #if defined(AK_OS_MACOS)
     make_appkit_window_first_responder(*m_location_edit);
 #endif
     m_location_edit->setFocus();
+    if (focus_ring_transition == FocusRingTransition::Immediate)
+        m_location_edit->show_focus_ring_at_once();
     m_location_edit->selectAll();
     m_location_edit->show_autocomplete();
 }
@@ -1077,99 +1189,30 @@ void Tab::set_window(BrowserWindow& window)
     if (&window == m_window)
         return;
 
-    QObject::disconnect(&m_window->hamburger_menu(), nullptr, m_hamburger_button, nullptr);
+    if (!is_loaded()) {
+        m_window = &window;
+        return;
+    }
 
     m_window = &window;
-    m_hamburger_button->setMenu(&m_window->hamburger_menu());
-    connect_hamburger_menu();
-    recreate_toolbar_icons();
+    view().update_action_icons();
+
+    // The tab's pages hold the geometry of the window that hosted them until now.
+    m_view->set_window_position({ window.x(), window.y() });
+    m_view->set_window_size({ window.width(), window.height() });
 }
 
-void Tab::set_vertical_tabs_enabled(bool enabled)
+void Tab::set_pinned(bool pinned)
 {
-    m_vertical_tabs_enabled = enabled;
-    m_toolbar->setProperty(WINDOW_DRAG_REGION_PROPERTY, true);
-    if (m_sidebar_toggle_navigation_spacer)
-        m_sidebar_toggle_navigation_spacer->changeSize(enabled ? TOOLBAR_SIDEBAR_TOGGLE_NAVIGATION_GAP : 0, 0, QSizePolicy::Fixed, QSizePolicy::Minimum);
-    update_vertical_tabs_toolbar_button_placement();
-    m_toolbar->layout()->invalidate();
-}
-
-void Tab::set_vertical_tabs_position(WebView::VerticalTabsPosition position)
-{
-    if (m_vertical_tabs_position == position)
-        return;
-
-    m_vertical_tabs_position = position;
-    recreate_toolbar_icons();
-    update_vertical_tabs_toolbar_button_placement();
-    m_toolbar->layout()->invalidate();
-}
-
-void Tab::set_toolbar_container_in_tab_layout(bool in_tab_layout)
-{
-    auto* tab_layout = static_cast<QBoxLayout*>(layout());
-    auto index = tab_layout->indexOf(m_toolbar_container);
-
-    if (in_tab_layout) {
-        if (index == -1) {
-            m_toolbar_container->setParent(this);
-            tab_layout->insertWidget(0, m_toolbar_container);
-        }
-        m_toolbar_container->show();
-        return;
-    }
-
-    if (index != -1) {
-        tab_layout->removeWidget(m_toolbar_container);
-        m_toolbar_container->hide();
-    }
-}
-
-void Tab::set_toolbar_window_controls_visible(bool visible)
-{
-    auto const has_native_window_controls = use_native_macos_window_controls() && visible;
-    auto const has_custom_window_controls = !use_native_macos_window_controls() && visible;
-
-    m_toolbar_window_controls_separator->setVisible(has_custom_window_controls);
-    m_toolbar_window_controls->setVisible(has_native_window_controls || has_custom_window_controls);
-    m_toolbar->layout()->setContentsMargins(TOOLBAR_HORIZONTAL_MARGIN, TOOLBAR_VERTICAL_MARGIN, has_custom_window_controls ? TOOLBAR_WINDOW_CONTROLS_RIGHT_MARGIN : TOOLBAR_HORIZONTAL_MARGIN, TOOLBAR_VERTICAL_MARGIN);
-    m_toolbar->layout()->invalidate();
-}
-
-void Tab::update_window_control_icons()
-{
-    if (!m_minimize_window_button || !m_maximize_window_button || !m_close_window_button)
-        return;
-
-    auto is_maximized = m_window->isMaximized();
-    m_minimize_window_button->setIcon(create_chrome_icon(ChromeIcon::WindowMinimize, palette()));
-    m_maximize_window_button->setIcon(create_chrome_icon(is_maximized ? ChromeIcon::WindowRestore : ChromeIcon::WindowMaximize, palette()));
-    m_maximize_window_button->setToolTip(is_maximized ? "Restore" : "Maximize");
-    m_close_window_button->setIcon(create_chrome_icon(ChromeIcon::WindowClose, palette()));
-}
-
-void Tab::connect_hamburger_menu()
-{
-    QObject::connect(&m_window->hamburger_menu(), &QMenu::aboutToShow, m_hamburger_button, [this]() {
-        m_hamburger_button->setDown(true);
-    });
-    QObject::connect(&m_window->hamburger_menu(), &QMenu::aboutToHide, m_hamburger_button, [this]() {
-        m_hamburger_button->setDown(false);
-    });
-
-    update_hamburger_menu();
-}
-
-void Tab::update_hamburger_menu()
-{
-    auto show_menu_bar = show_menubar_option_available() && WebView::Application::settings().show_menu_bar();
-    m_hamburger_button->setVisible(!show_menu_bar);
+    m_is_pinned = pinned;
+    m_pin_tab_action->setText(pinned ? "Un&pin Tab" : "&Pin Tab");
+    if (is_loaded())
+        view().set_pinned(pinned);
 }
 
 void Tab::navigate(URL::URL const& url)
 {
-    view().load(url);
+    view().load_from_user_input(url);
 }
 
 void Tab::load_html(StringView html)
@@ -1177,35 +1220,90 @@ void Tab::load_html(StringView html)
     view().load_html(html);
 }
 
-void Tab::location_edit_return_pressed()
+void Tab::location_edit_return_pressed(String input, Optional<URL::URL> fallback_url, WebView::OmniboxDestinationKind destination_kind)
 {
-    auto text = m_location_edit->text();
-    if (text.isEmpty())
+    if (input.is_empty())
         return;
 
-    if (auto url = m_location_edit->url(); url.has_value()) {
-        view().set_next_history_visit_transition(WebView::HistoryVisitTransition::Omnibox);
-        navigate(*url);
+    view().set_next_history_visit_transition(WebView::HistoryVisitTransition::Omnibox);
+    if (destination_kind == WebView::OmniboxDestinationKind::Search) {
+        m_window->on_tab_navigated_by_user(*this);
+        if (fallback_url.has_value())
+            view().load(*fallback_url);
+        else
+            view().load_navigation_error_page(input);
     } else {
-        view().load_navigation_error_page(ak_string_from_qstring(text));
+        view().load_from_user_input(input, AK::move(fallback_url));
     }
+
+    auto is_external_url = destination_kind == WebView::OmniboxDestinationKind::URL
+        && WebView::classify_user_input(input).classification == WebView::UserInputClassification::ExternalURL;
+    if (is_external_url)
+        m_location_edit->set_url(view().displayed_url());
 
     view().setFocus();
 }
 
+// A tab whose page crashed shows a warning in place of its favicon.
 QIcon Tab::tab_icon() const
 {
-    if (m_is_loading)
-        return loading_spinner_icon(palette(), m_loading_animation_frame);
+    if (is_loaded() && view().crash_overlay_active())
+        return create_chrome_icon(ChromeIcon::Warning, Theme::chrome(*this).warning);
     return m_favicon;
 }
 
 QString Tab::title() const
 {
-    if (!WebView::Application::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowWebContentProcessIDInTabTitle))
-        return m_title;
+    auto title = m_fixed_title.value_or(m_title);
+    // A blank page is what a new tab shows, so it is called a new tab.
+    if (!m_fixed_title.has_value() && is_loaded() && view().url() == URL::about_blank() && (title.isEmpty() || title == QStringLiteral("about:blank")))
+        title = "New Tab";
+    if (!is_loaded() || !Application::settings().config_variable_as_bool(WebView::ConfigVariableID::ShowWebContentProcessIDInTabTitle))
+        return title;
 
-    return QString("%1 [%2]").arg(m_title).arg(view().client().pid());
+    return QString("%1 [%2]").arg(title).arg(view().web_content_pid());
+}
+
+// A tab opened only for a review shows it over a blank page, under the review's own title if it has one, and closing it
+// goes back to the tab it was opened from. That lasts until the user takes the tab somewhere else. The tab starts out
+// loading about:blank, which is not somewhere else, but any page loaded after that is, about:blank included.
+void Tab::enter_report_review(Tab* tab_to_activate_on_close, Optional<QString> title)
+{
+    VERIFY(!m_report_review_navigation_listener.has_value());
+    m_tab_to_activate_on_close = tab_to_activate_on_close;
+    m_fixed_title = AK::move(title);
+    update_tab_title();
+
+    WebView::ViewImplementation::NavigationListener listener;
+    listener.on_load_start = [this](URL::URL const& url) {
+        if (m_has_loaded_report_review_page || url != URL::about_blank())
+            leave_report_review();
+    };
+    listener.on_load_finish = [this](URL::URL const&) { m_has_loaded_report_review_page = true; };
+    m_report_review_navigation_listener = view().add_navigation_listener(AK::move(listener));
+}
+
+void Tab::did_replace_tab(Tab const& old_tab, Tab& new_tab)
+{
+    if (m_tab_to_activate_on_close == &old_tab)
+        m_tab_to_activate_on_close = &new_tab;
+}
+
+// A report on its way keeps being sent, as it does when the tab closes.
+void Tab::leave_report_review()
+{
+    if (!m_report_review_navigation_listener.has_value())
+        return;
+
+    view().leave_report_review();
+    m_tab_to_activate_on_close = nullptr;
+    m_fixed_title.clear();
+    update_tab_title();
+
+    // The view is still telling its listeners about this navigation, so the listener goes once it is done.
+    QTimer::singleShot(0, this, [this, listener = m_report_review_navigation_listener.release_value()] {
+        view().remove_navigation_listener(listener);
+    });
 }
 
 void Tab::update_tab_title()
@@ -1213,27 +1311,41 @@ void Tab::update_tab_title()
     emit title_changed(tab_index(), title());
 }
 
-void Tab::show_menu_bar_changed()
-{
-    update_hamburger_menu();
-}
-
 void Tab::tab_settings_changed()
 {
-    auto const& tab_settings = WebView::Application::settings().tab_settings();
-    m_vertical_tabs_enabled = tab_settings.vertical_tabs_enabled;
-    m_vertical_tabs_position = tab_settings.vertical_tabs_position;
-    if (m_sidebar_toggle_navigation_spacer)
-        m_sidebar_toggle_navigation_spacer->changeSize(m_vertical_tabs_enabled ? TOOLBAR_SIDEBAR_TOGGLE_NAVIGATION_GAP : 0, 0, QSizePolicy::Fixed, QSizePolicy::Minimum);
-    recreate_toolbar_icons();
-    update_vertical_tabs_toolbar_button_placement();
-    m_toolbar->layout()->invalidate();
+    if (!is_loaded())
+        return;
+
+    view().update_action_icons();
 }
 
 void Tab::config_variable_changed(WebView::ConfigVariableID variable)
 {
+    if (!is_loaded())
+        return;
+
     if (variable == WebView::ConfigVariableID::ShowWebContentProcessIDInTabTitle)
         update_tab_title();
+}
+
+qreal Tab::loading_ring_opacity() const
+{
+    if (m_is_loading)
+        return 1;
+    if (!m_load_finished_clock.isValid())
+        return 0;
+    auto elapsed = static_cast<qreal>(m_load_finished_clock.elapsed());
+    return max(0.0, 1 - (elapsed / Motion::FAST));
+}
+
+qreal Tab::loading_favicon_shrink() const
+{
+    if (!is_loaded() || m_favicon_shrunk_until_loaded)
+        return 1;
+    if (!m_is_loading)
+        return loading_ring_opacity();
+    auto elapsed = static_cast<qreal>(m_load_started_clock.elapsed());
+    return Motion::enter_easing().valueForProgress(min(1.0, elapsed / Motion::BASE));
 }
 
 void Tab::set_loading(bool is_loading)
@@ -1242,14 +1354,14 @@ void Tab::set_loading(bool is_loading)
         return;
 
     m_is_loading = is_loading;
-    m_loading_animation_frame = 0;
-
-    if (m_is_loading)
-        m_loading_animation_timer->start();
-    else
-        m_loading_animation_timer->stop();
-
-    update_tab_icon();
+    m_is_waiting_for_response = is_loading;
+    if (is_loading) {
+        m_load_started_clock.start();
+    } else {
+        m_favicon_shrunk_until_loaded = false;
+        m_load_finished_clock.start();
+    }
+    emit loading_changed();
 }
 
 void Tab::update_tab_icon()
@@ -1263,9 +1375,8 @@ void Tab::update_tab_icon()
 void Tab::open_file()
 {
     auto filename = QFileDialog::getOpenFileUrl(this, "Open file", QDir::homePath(), "All Files (*.*)");
-    if (filename.isValid()) {
-        navigate(ak_url_from_qurl(filename));
-    }
+    if (auto url = ak_url_from_qurl(filename); url.has_value())
+        navigate(url.release_value());
 }
 
 int Tab::tab_index()
@@ -1282,8 +1393,7 @@ void Tab::set_screen_wake_lock_state(Web::ScreenWakeLockState wake_lock_state)
     case Web::ScreenWakeLockState::Acquired:
         if (m_screen_display_sleep_inhibitor.has_value())
             break;
-        if (auto inhibitor = WakeLock::DisplaySleepInhibitor::create("Ladybird Content"sv); !inhibitor.is_error())
-            m_screen_display_sleep_inhibitor = inhibitor.release_value();
+        m_screen_display_sleep_inhibitor = WakeLock::DisplaySleepInhibitor::create(WebView::sleep_inhibition_reason("Playing video"sv, url(), view().is_private()));
         break;
     }
 }
@@ -1291,34 +1401,169 @@ void Tab::set_screen_wake_lock_state(Web::ScreenWakeLockState wake_lock_state)
 void Tab::resizeEvent(QResizeEvent* event)
 {
     QWidget::resizeEvent(event);
-    if (m_hover_label->isVisible())
+    if (isVisible())
+        did_get_real_size();
+    if (!is_loaded())
+        return;
+
+    if (!m_hover_text.isEmpty())
         update_hover_label();
+}
+
+void Tab::hideEvent(QHideEvent* event)
+{
+    QWidget::hideEvent(event);
+    if (!is_loaded())
+        return;
+
+    hide_hover_label();
+    update_permission_prompts();
+}
+
+void Tab::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
+    update_permission_prompts();
+}
+
+// A tab's permission prompt waits, unanswered, while another tab is shown or another window is active. A popup that
+// comes up over an inactive window is closed by the next click or activation anywhere else.
+void Tab::update_permission_prompts()
+{
+    bool is_shown_to_user = isVisible() && isActiveWindow();
+    if (is_shown_to_user)
+        m_permission_prompts.resume();
+    else
+        m_permission_prompts.suspend();
+
+    if (!m_passkey_popover)
+        return;
+    if (is_shown_to_user)
+        m_passkey_popover->resume();
+    else
+        m_passkey_popover->suspend();
+}
+
+// The steps of a passkey ceremony share one popover, which hangs from the site settings button as a permission prompt
+// does.
+PasskeyPopover& Tab::passkey_popover()
+{
+    if (!m_passkey_popover) {
+        m_passkey_popover = new PasskeyPopover(this);
+        m_passkey_popover->update_chrome_style(palette());
+        m_passkey_popover->on_layout_change = [this] {
+            move_popover_below(*m_passkey_popover, site_settings_anchor(), PopoverAlignment::Leading);
+        };
+        if (!isVisible() || !isActiveWindow())
+            m_passkey_popover->suspend();
+    }
+    return *m_passkey_popover;
 }
 
 void Tab::update_hover_label()
 {
-    m_hover_label->setText(QFontMetrics(m_hover_label->font()).elidedText(m_hover_label->text(), Qt::ElideRight, width() / 2 - 10));
-    m_hover_label->resize(m_hover_label->sizeHint());
+    if (m_hover_text.isEmpty())
+        return;
+    m_hover_text_is_on_right = hover_text_belongs_on_right(m_view->mapFromGlobal(QCursor::pos()));
+    auto text = QFontMetrics(m_hover_label->font()).elidedText(m_hover_text, Qt::ElideRight, width() / 2 - 10);
 
-    auto hover_label_height = height() - m_hover_label->height();
-    if (m_find_in_page->isVisible())
-        hover_label_height -= m_find_in_page->height();
+    // NB: Where the view can stack the text above the page itself, it stays inside the window and costs the page
+    //     nothing. A tooltip is a window of its own instead, which can stick out of the browser window.
+    auto image = render_hover_text(text);
+    auto size = image.deviceIndependentSize().toSize();
+    QPoint position { m_hover_text_is_on_right ? m_view->width() - size.width() : 0, m_view->height() - size.height() };
+    if (m_view->show_image_over_page(image, position)) {
+        m_hover_text_is_over_page = true;
+        m_hover_label->hide();
+        return;
+    }
+    if (m_hover_text_is_over_page) {
+        m_view->hide_image_over_page();
+        m_hover_text_is_over_page = false;
+    }
 
-    auto left_position = mapToGlobal(QPoint { 0, hover_label_height });
-
-    if (m_hover_label->underMouse() && m_hover_label->pos() == left_position)
-        m_hover_label->move(mapToGlobal(QPoint { width() - m_hover_label->width(), hover_label_height }));
-    else
-        m_hover_label->move(left_position);
-
+    update_chrome_style();
+    m_hover_label->setText(text);
+    // NB: The label adds room of its own around the text, so only its size hint is wide enough for the whole text.
+    size = m_hover_label->sizeHint();
+    position = { m_hover_text_is_on_right ? m_view->width() - size.width() : 0, m_view->height() - size.height() };
+    m_hover_label->resize(size);
+    m_hover_label->move(m_view->mapToGlobal(position));
     m_hover_label->raise();
+    m_hover_label->show();
+}
+
+void Tab::hide_hover_label()
+{
+    m_hover_text = {};
+    if (m_hover_text_is_over_page) {
+        m_view->hide_image_over_page();
+        m_hover_text_is_over_page = false;
+    }
+    m_hover_label->hide();
+}
+
+// NB: This looks only at the pointer and not at the width of the text, so that links with URLs of different lengths
+//     all put the text on the same side. The text is at most half as wide as the tab, so it stays clear of the
+//     pointer.
+bool Tab::hover_text_belongs_on_right(QPoint pointer) const
+{
+    // NB: Text on the right returns only when the pointer is clearly away, so it can't flip at the edge of the strip.
+    auto text_height = QFontMetrics { m_hover_label->font() }.height() + 2 * HOVER_TEXT_VERTICAL_PADDING;
+    auto strip_height = m_hover_text_is_on_right ? 2 * text_height : text_height;
+    return pointer.y() >= m_view->height() - strip_height && pointer.x() < m_view->width() / 2;
+}
+
+// Paints the hover text the way the hover label's style sheet does. It sits in a bottom corner of the page, and only
+// its corner toward the page is rounded.
+QImage Tab::render_hover_text(QString const& text) const
+{
+    static constexpr int horizontal_padding = 4 + 1;
+
+    QFontMetrics metrics { m_hover_label->font() };
+    QSize size { metrics.horizontalAdvance(text) + 2 * horizontal_padding, metrics.height() + 2 * HOVER_TEXT_VERTICAL_PADDING };
+    auto device_pixel_ratio = devicePixelRatioF();
+    QImage image { size * device_pixel_ratio, QImage::Format_ARGB32_Premultiplied };
+    image.setDevicePixelRatio(device_pixel_ratio);
+    image.fill(Qt::transparent);
+
+    auto palette = Theme::chrome_palette(*this);
+    QPainter painter { &image };
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(ChromeStyle::chrome_border(palette));
+    painter.setBrush(ChromeStyle::chrome_surface(palette));
+    auto rect = QRectF { QPointF {}, size }.adjusted(0.5, 0.5, -0.5, -0.5);
+    QPainterPath path;
+    path.moveTo(rect.bottomLeft());
+    if (m_hover_text_is_on_right) {
+        path.lineTo(rect.left(), rect.top() + HOVER_TEXT_CORNER_RADIUS);
+        path.arcTo(rect.left(), rect.top(), 2 * HOVER_TEXT_CORNER_RADIUS, 2 * HOVER_TEXT_CORNER_RADIUS, 180, -90);
+        path.lineTo(rect.topRight());
+    } else {
+        path.lineTo(rect.topLeft());
+        path.lineTo(rect.right() - HOVER_TEXT_CORNER_RADIUS, rect.top());
+        path.arcTo(rect.right() - 2 * HOVER_TEXT_CORNER_RADIUS, rect.top(), 2 * HOVER_TEXT_CORNER_RADIUS, 2 * HOVER_TEXT_CORNER_RADIUS, 90, -90);
+    }
+    path.lineTo(rect.bottomRight());
+    path.closeSubpath();
+    painter.drawPath(path);
+    painter.setFont(m_hover_label->font());
+    painter.setPen(ChromeStyle::chrome_text(palette));
+    painter.drawText(QRect { QPoint {}, size }, Qt::AlignCenter, text);
+    return image;
 }
 
 bool Tab::event(QEvent* event)
 {
-    if (event->type() == QEvent::PaletteChange) {
+    if ((event->type() == QEvent::WindowActivate || event->type() == QEvent::WindowDeactivate) && is_loaded()) {
+        // An inactive window's toolbar icons drop to the muted color.
+        view().update_action_icons();
+        update_permission_prompts();
+    }
+
+    if (event->type() == QEvent::PaletteChange && is_loaded()) {
         update_chrome_style();
-        recreate_toolbar_icons();
+        view().update_action_icons();
         if (m_is_loading)
             update_tab_icon();
         return QWidget::event(event);
@@ -1327,191 +1572,220 @@ bool Tab::event(QEvent* event)
     return QWidget::event(event);
 }
 
+bool Tab::eventFilter(QObject* watched, QEvent* event)
+{
+    // NB: The hover text lets the pointer through, so it moves aside when the pointer comes near it.
+    if (watched == m_view && event->type() == QEvent::MouseMove && !m_hover_text.isEmpty()
+        && hover_text_belongs_on_right(static_cast<QMouseEvent*>(event)->position().toPoint()) != m_hover_text_is_on_right)
+        update_hover_label();
+    if (watched == m_view && (event->type() == QEvent::Resize || event->type() == QEvent::Move)) {
+        if (m_find_in_page && m_find_in_page->isVisible())
+            m_find_in_page->reposition();
+    }
+    if (watched == m_location_edit && event->type() == QEvent::DynamicPropertyChange && static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName() == "autocompleteOpen")
+        m_view->set_suggestions_over_page(m_location_edit->property("autocompleteOpen").toBool());
+    return QWidget::eventFilter(watched, event);
+}
+
 void Tab::update_chrome_style()
 {
     if (m_is_updating_chrome_style)
         return;
     m_is_updating_chrome_style = true;
-    m_toolbar_container->setStyleSheet(ChromeStyle::toolbar_container_style_sheet(palette()));
-    auto hover_surface = ChromeStyle::style_sheet_color(ChromeStyle::chrome_surface(palette()));
-    auto hover_border = ChromeStyle::style_sheet_color(ChromeStyle::chrome_border(palette()));
-    auto hover_text = ChromeStyle::style_sheet_color(ChromeStyle::chrome_text(palette()));
-    m_hover_label->setStyleSheet(qformatted("background: {}; color: {}; border: 1px solid {}; border-radius: 6px;",
-        hover_surface, hover_text, hover_border));
-    if (m_downloads_popover)
-        m_downloads_popover->update_chrome_style(palette());
+    if (m_passkey_popover)
+        m_passkey_popover->update_chrome_style(palette());
+    auto hover_surface = ChromeStyle::style_sheet_color(ChromeStyle::chrome_surface(Theme::chrome_palette(*this)));
+    auto hover_border = ChromeStyle::style_sheet_color(ChromeStyle::chrome_border(Theme::chrome_palette(*this)));
+    auto hover_text = ChromeStyle::style_sheet_color(ChromeStyle::chrome_text(Theme::chrome_palette(*this)));
+    // NB: Only the corner toward the page is rounded. Setting a style sheet repolishes the label, even if unchanged.
+    auto hover_label_style = qformatted("background: {}; color: {}; border: 1px solid {}; border-top-{}-radius: {}px;",
+        hover_surface, hover_text, hover_border, m_hover_text_is_on_right ? "left" : "right", HOVER_TEXT_CORNER_RADIUS);
+    if (m_hover_label->styleSheet() != hover_label_style)
+        m_hover_label->setStyleSheet(hover_label_style);
     m_is_updating_chrome_style = false;
 }
 
-void Tab::recreate_toolbar_icons()
+void Tab::show_translation_menu()
 {
-    auto vertical_tabs_are_expanded = WebView::Application::settings().tab_settings().vertical_tabs_expanded;
-    auto vertical_tabs_icon = m_vertical_tabs_position == WebView::VerticalTabsPosition::Right
-        ? (vertical_tabs_are_expanded ? ChromeIcon::VerticalTabBarCollapseRight : ChromeIcon::VerticalTabBarExpandRight)
-        : (vertical_tabs_are_expanded ? ChromeIcon::VerticalTabBarCollapse : ChromeIcon::VerticalTabBarExpand);
-    m_toggle_vertical_tabs_expanded_action->setIcon(create_chrome_icon(vertical_tabs_icon, palette()));
-    m_navigate_back_action->setIcon(create_chrome_icon(ChromeIcon::Back, palette()));
-    m_navigate_forward_action->setIcon(create_chrome_icon(ChromeIcon::Forward, palette()));
-    m_reload_action->setIcon(create_chrome_icon(ChromeIcon::Reload, palette()));
-    m_downloads_button_icon = {};
-    update_downloads_button();
-    m_hamburger_button->setIcon(create_chrome_icon(ChromeIcon::Menu, palette()));
-    update_window_control_icons();
-
-    if (auto* action = m_location_edit->trailing_action()) {
-        auto icon = view().toggle_bookmark_action().engaged() ? ChromeIcon::StarFilled : ChromeIcon::Star;
-        action->setIcon(create_chrome_icon(icon, palette()));
+    if (!m_translation_menu) {
+        m_translation_menu = new QMenu("Translation", this);
+        view().populate_translation_menu(*m_translation_menu);
+        m_location_edit->follow_translation_menu(*m_translation_menu);
     }
+    auto& button = m_location_edit->translate_button();
+    m_translation_menu->popup(button.mapToGlobal(QPoint { 0, button.height() }));
 }
 
-void Tab::update_downloads_button()
+void Tab::show_zoom_popover(QAction& zoom_level)
 {
-    if (!m_downloads_button)
-        return;
-
-    auto downloads = WebView::Application::the().file_downloader().downloads();
-    auto button_state = WebView::downloads_button_state(downloads);
-
-    m_downloads_button->setVisible(button_state.has_downloads);
-    if (!button_state.has_downloads) {
-        static_cast<DownloadsButton*>(m_downloads_button)->set_progress({});
-        if (m_downloads_popover)
-            m_downloads_popover->close();
-    }
-
-    auto downloads_icon = button_state.active_download_count > 0 && !button_state.active_download_progress.has_value() ? ChromeIcon::DownloadActive : ChromeIcon::Download;
-    if (!m_downloads_button_icon.has_value() || *m_downloads_button_icon != downloads_icon) {
-        auto icon = create_chrome_icon(downloads_icon, palette());
-        m_open_downloads_page_action->setIcon(icon);
-        m_downloads_button->setIcon(icon);
-        static_cast<DownloadsButton*>(m_downloads_button)->set_progress_icon(create_chrome_icon(ChromeIcon::DownloadActive, palette()));
-        m_downloads_button_icon = downloads_icon;
-    }
-
-    static_cast<DownloadsButton*>(m_downloads_button)->set_progress(button_state.active_download_count > 0 ? button_state.active_download_progress : Optional<double> {});
-
-    auto tooltip = qstring_from_ak_string(button_state.tooltip);
-    if (m_downloads_button_tooltip != tooltip) {
-        m_downloads_button_tooltip = tooltip;
-        m_open_downloads_page_action->setToolTip(tooltip);
-        m_downloads_button->setToolTip(tooltip);
-    }
-}
-
-void Tab::update_downloads_popover()
-{
-    if (!m_downloads_popover || !m_downloads_popover->isVisible())
-        return;
-
-    if (m_downloads_popover->set_downloads(WebView::Application::the().file_downloader().downloads()))
-        position_downloads_popover();
-}
-
-void Tab::show_downloads_popover()
-{
-    if (!m_downloads_button || !m_downloads_button->isVisible())
-        return;
-
-    if (!m_downloads_popover) {
-        m_downloads_popover = new DownloadsPopover(this);
-        m_downloads_popover->on_cancel_download = [this](u64 id) {
-            auto& file_downloader = WebView::Application::the().file_downloader();
-            if (auto download = file_downloader.download(id); download.has_value() && WebView::FileDownloader::status_is_active(download->status))
-                file_downloader.cancel_download(id);
-            update_downloads_popover();
+    if (!m_zoom_popover) {
+        auto* popover = new ZoomPopover(this, zoom_level);
+        popover->on_zoom_in = [this] { view().zoom_in(); };
+        popover->on_zoom_out = [this] { view().zoom_out(); };
+        popover->on_reset = [this] {
+            view().reset_zoom();
+            m_zoom_popover->close();
         };
-        m_downloads_popover->on_pause_download = [this](u64 id) {
-            WebView::Application::the().file_downloader().pause_download(id);
-            update_downloads_popover();
-        };
-        m_downloads_popover->on_resume_download = [this](u64 id) {
-            WebView::Application::the().file_downloader().resume_download(id);
-            update_downloads_popover();
-        };
-        m_downloads_popover->on_open_all_downloads = [this] {
-            if (m_downloads_popover)
-                m_downloads_popover->close();
-            m_open_downloads_page_action->trigger();
-        };
+        m_zoom_popover = popover;
     }
 
-    m_downloads_popover->update_chrome_style(palette());
-    (void)m_downloads_popover->set_downloads(WebView::Application::the().file_downloader().downloads());
-    position_downloads_popover();
-    m_downloads_popover->show();
-    position_downloads_popover();
-    m_downloads_popover->raise();
+    auto& popover = *m_zoom_popover;
+    popover.setStyleSheet(ChromeStyle::zoom_popover_style_sheet(Theme::chrome_palette(*this)));
+    popover.adjustSize();
+    // The panel hangs from the address field, lined up with its right edge.
+    move_popover_below(popover, *m_location_edit);
+    popover.show();
+    move_popover_below(popover, *m_location_edit);
 }
 
-void Tab::position_downloads_popover()
+void Tab::show_bookmark_popover()
 {
-    if (!m_downloads_popover || !m_downloads_button)
+    auto& store = Application::bookmark_store();
+    auto just_added = BookmarkPopover::JustAdded::No;
+    auto bookmark = store.find_bookmark_by_url(view().url());
+    if (!bookmark.has_value()) {
+        Optional<String> title;
+        if (auto page_title = view().title().to_utf8(); !page_title.is_empty())
+            title = AK::move(page_title);
+        m_location_edit->animate_trailing_action_change(LocationEdit::TrailingActionMotion::Pop, [&] {
+            Application::bookmarks().add_bookmark({
+                .url = view().url(),
+                .title = AK::move(title),
+                .favicon_hash = view().favicon_hash(),
+                .favicon_is_site_fallback = view().favicon_is_root(),
+            });
+        });
+        bookmark = store.find_bookmark_by_url(view().url());
+        just_added = BookmarkPopover::JustAdded::Yes;
+    }
+    if (!bookmark.has_value())
         return;
 
-    m_downloads_popover->adjustSize();
-    auto size = m_downloads_popover->sizeHint();
-    size.setWidth(DOWNLOADS_POPOVER_WIDTH);
-    if (size.height() > DOWNLOADS_POPOVER_MAX_HEIGHT)
-        size.setHeight(DOWNLOADS_POPOVER_MAX_HEIGHT);
-    m_downloads_popover->setFixedSize(size);
-
-    auto anchor_position = m_downloads_button->mapToGlobal(m_downloads_button->rect().bottomRight());
-    auto popup_position = QPoint(anchor_position.x() - m_downloads_popover->width(), anchor_position.y() + 4);
-
-    if (auto* screen = QGuiApplication::screenAt(anchor_position)) {
-        auto available_geometry = screen->availableGeometry();
-        if (popup_position.x() < available_geometry.left())
-            popup_position.setX(available_geometry.left());
-        if (popup_position.x() + m_downloads_popover->width() > available_geometry.right())
-            popup_position.setX(available_geometry.right() - m_downloads_popover->width() + 1);
-        if (popup_position.y() + m_downloads_popover->height() > available_geometry.bottom())
-            popup_position.setY(m_downloads_button->mapToGlobal(m_downloads_button->rect().topRight()).y() - m_downloads_popover->height() - 4);
+    if (!m_bookmark_popover) {
+        m_bookmark_popover = new BookmarkPopover(this);
+        m_bookmark_popover->on_remove = [this](Function<void()> const& remove) {
+            m_location_edit->animate_trailing_action_change(LocationEdit::TrailingActionMotion::Fade, remove);
+        };
+        m_location_edit->follow_bookmark_popover(*m_bookmark_popover);
     }
-
-    m_downloads_popover->move(popup_position);
+    m_bookmark_popover->update_chrome_style(palette());
+    m_bookmark_popover->set_bookmark(bookmark->id, just_added);
+    auto& anchor = m_location_edit->trailing_action_button();
+    move_popover_below(*m_bookmark_popover, anchor);
+    m_bookmark_popover->show();
+    move_popover_below(*m_bookmark_popover, anchor);
 }
 
-void Tab::download_added(WebView::FileDownloader::Download const&)
+void Tab::close_popovers()
 {
-    update_downloads_button();
-    if (Application::the().active_tab() == this && m_window->isActiveWindow()) {
-        show_downloads_popover();
+    for (auto* popover : { static_cast<QWidget*>(m_private_session_popover), static_cast<QWidget*>(m_site_settings_popover), static_cast<QWidget*>(m_zoom_popover), static_cast<QWidget*>(m_bookmark_popover) }) {
+        if (popover)
+            popover->close();
+    }
+}
+
+// Settings are kept for websites, so a page that is not from one says why it has none.
+static QString explanation_for_page_without_site(URL::URL const& url)
+{
+    if (url.scheme() == "about"sv)
+        return QStringLiteral("Ladybird pages have no site settings.");
+    if (url.scheme() == "file"sv)
+        return QStringLiteral("Files on this computer have no site settings.");
+    // NB: A page from a website can still have no origin of its own to keep settings for, for example when its
+    //     Content-Security-Policy sandboxes it.
+    if (url.scheme().is_one_of("http"sv, "https"sv))
+        return QStringLiteral("This page has no site settings.");
+    return QStringLiteral("Pages that are not from a website have no site settings.");
+}
+
+void Tab::show_site_settings_popover()
+{
+    auto origin = view().permission_origin();
+
+    if (!m_site_settings_popover) {
+        m_site_settings_popover = new SiteSettingsPopover(this, Application::settings());
+        m_location_edit->follow_site_settings_popover(*m_site_settings_popover);
+        m_site_settings_popover->on_content_blocking_toggle = [this](bool enabled) {
+            auto snapshot = view().content_blocking_snapshot();
+            if (!snapshot.site.has_value() || !snapshot.can_toggle())
+                return;
+            if (Application::settings().set_content_blocker_enabled_for_site(*snapshot.site, enabled).is_error())
+                return;
+            view().reload();
+        };
+        m_site_settings_popover->on_open_all_site_settings = [this] {
+            m_window->new_tab_from_url(URL::Parser::basic_parse("about:settings#permissions"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+        };
+        m_site_settings_popover->on_report_broken_site = [] {
+            Application::the().report_website_issue_action()->trigger();
+        };
+        m_site_settings_popover->on_open_filter_lists = [this] {
+            m_window->new_tab_from_url(URL::Parser::basic_parse("about:settings#blocking"sv).release_value(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_current_tab());
+        };
+        // A change reaches every page of the site at once, and the panel shows it right away. It applies to the site
+        // the panel was opened for, as the tab may move on to another while a menu of the panel is open.
+        m_site_settings_popover->on_permission_change = [this](Web::Permissions::PermissionName name, Optional<WebView::PermissionDecision> decision) {
+            view().set_site_permission(*m_site_settings_popover_origin, name, decision);
+            refresh_site_settings_popover();
+        };
+        m_site_settings_popover->on_reset_permissions = [this] {
+            view().reset_site_permissions(*m_site_settings_popover_origin);
+            refresh_site_settings_popover();
+        };
+    }
+
+    m_site_settings_popover->update_chrome_style(palette());
+    if (origin.is_opaque()) {
+        // NB: The popover no longer shows the site it was last opened for.
+        m_site_settings_popover_origin = {};
+        m_site_settings_popover->set_page_without_site(title(), explanation_for_page_without_site(url()), m_favicon);
+    } else {
+        m_site_settings_popover_origin = origin;
+        m_site_settings_popover->set_site({
+            .origin = AK::move(origin),
+            .host_for_settings = view().current_host_for_settings(),
+            .is_private = view().is_private() == WebView::IsPrivate::Yes,
+            .favicon = m_favicon,
+            .content_blocking = view().content_blocking_snapshot(),
+            .permissions = view().site_permission_rows(),
+        });
+    }
+    move_popover_below(*m_site_settings_popover, site_settings_anchor(), PopoverAlignment::Leading);
+    m_site_settings_popover->show();
+    move_popover_below(*m_site_settings_popover, site_settings_anchor(), PopoverAlignment::Leading);
+    m_site_settings_popover->raise();
+}
+
+// What the popovers about a site hang from: the site settings button, or the field before the button is first shown.
+QWidget& Tab::site_settings_anchor() const
+{
+    auto& button = m_location_edit->site_settings_button();
+    return button.isVisible() ? button : static_cast<QWidget&>(*m_location_edit);
+}
+
+// The rows are read again for the site the panel was opened for; a panel whose tab has moved on to another site closes
+// instead, since its rows would be the new site's.
+void Tab::refresh_site_settings_popover()
+{
+    if (!m_site_settings_popover || !m_site_settings_popover_origin.has_value())
+        return;
+    if (!view().permission_origin().is_same_origin(*m_site_settings_popover_origin)) {
+        m_site_settings_popover->close();
         return;
     }
-    update_downloads_popover();
-}
-
-void Tab::download_updated(WebView::FileDownloader::Download const&)
-{
-    update_downloads_button();
-    update_downloads_popover();
-}
-
-void Tab::download_removed(u64)
-{
-    update_downloads_button();
-    update_downloads_popover();
-}
-
-void Tab::update_vertical_tabs_toolbar_button_placement()
-{
-    auto show_left_button = m_vertical_tabs_enabled && m_vertical_tabs_position == WebView::VerticalTabsPosition::Left;
-    auto show_right_button = m_vertical_tabs_enabled && m_vertical_tabs_position == WebView::VerticalTabsPosition::Right;
-
-    if (m_left_toggle_vertical_tabs_expanded_button)
-        m_left_toggle_vertical_tabs_expanded_button->setVisible(show_left_button);
-    if (m_right_toggle_vertical_tabs_expanded_button)
-        m_right_toggle_vertical_tabs_expanded_button->setVisible(show_right_button);
+    m_site_settings_popover->set_permissions(view().site_permission_rows());
 }
 
 void Tab::show_private_session_popover()
 {
-    if (!m_private_badge || !m_private_badge->isVisible())
+    if (m_window->is_private() == WebView::IsPrivate::No)
         return;
 
     if (!m_private_session_popover) {
-        m_private_session_popover = new PrivateSessionPopover(this);
-        m_private_session_popover->on_confirm = [] {
+        m_private_session_popover = new MessagePopover(this, PRIVATE_SESSION_POPOVER_WIDTH, "Start a fresh private session?",
+            "This closes all private windows and deletes history and other site data from the current private browsing session.",
+            "Cancel", "Start fresh session");
+        m_private_session_popover->on_accept = [] {
             Application::the().restart_private_browsing_session();
         };
     }
@@ -1525,49 +1799,59 @@ void Tab::show_private_session_popover()
 
 void Tab::position_private_session_popover()
 {
-    if (!m_private_session_popover || !m_private_badge)
+    if (!m_private_session_popover)
         return;
 
     m_private_session_popover->adjustSize();
 
-    auto anchor_position = m_private_badge->mapToGlobal(m_private_badge->rect().bottomRight());
-    auto popup_position = QPoint(anchor_position.x() - m_private_session_popover->width(), anchor_position.y() + 4);
+    move_popover_below(*m_private_session_popover, m_window->ladybird_button(), PopoverAlignment::Leading, m_window->ladybird_button().tile_rect());
+}
 
-    if (auto* screen = QGuiApplication::screenAt(anchor_position)) {
-        auto available_geometry = screen->availableGeometry();
-        if (popup_position.x() < available_geometry.left())
-            popup_position.setX(available_geometry.left());
-        if (popup_position.x() + m_private_session_popover->width() > available_geometry.right())
-            popup_position.setX(available_geometry.right() - m_private_session_popover->width() + 1);
-        if (popup_position.y() + m_private_session_popover->height() > available_geometry.bottom())
-            popup_position.setY(m_private_badge->mapToGlobal(m_private_badge->rect().topRight()).y() - m_private_session_popover->height() - 4);
+FindInPageWidget& Tab::ensure_find_in_page()
+{
+    if (!m_find_in_page) {
+        m_find_in_page = new FindInPageWidget(this, m_view);
+        m_view->add_floating_surface(*m_find_in_page);
+        m_find_in_page->setVisible(false);
     }
-
-    m_private_session_popover->move(popup_position);
+    return *m_find_in_page;
 }
 
 void Tab::show_find_in_page()
 {
-    m_find_in_page->setVisible(true);
-    m_find_in_page->setFocus();
+    auto& find_in_page = ensure_find_in_page();
+    find_in_page.setVisible(true);
+    find_in_page.focus_search_field();
 }
 
 void Tab::find_previous()
 {
-    m_find_in_page->find_previous();
+    ensure_find_in_page().find_previous();
 }
 
 void Tab::find_next()
 {
-    m_find_in_page->find_next();
+    ensure_find_in_page().find_next();
 }
 
 void Tab::request_close()
 {
+    m_window->cancel_window_close_preflight();
+
+    // A tab that hasn't loaded has no page to ask, so it closes at once.
+    if (!is_loaded()) {
+        m_window->definitely_close_tab(tab_index());
+        return;
+    }
+
+    m_suppress_javascript_dialogs_until_navigation = true;
+    m_preserve_close_retry_state_on_dialog_dismissal = m_already_requested_close;
+    m_javascript_dialog->dismiss();
+    m_preserve_close_retry_state_on_dialog_dismissal = false;
+
     if (!view().needs_beforeunload_check()) {
-        auto request_close = view().prepare_for_immediate_close();
-        if (m_window->definitely_close_tab(tab_index()))
-            Core::deferred_invoke(AK::move(request_close));
+        view().prepare_for_immediate_close();
+        m_window->definitely_close_tab(tab_index());
         return;
     }
 
@@ -1582,6 +1866,55 @@ void Tab::request_close()
     // If the user has already requested a close, then respect the user's request and just close the tab.
     // For example, the WebContent process may not be responding.
     m_window->definitely_close_tab(tab_index());
+}
+
+void Tab::request_window_close_preflight(Function<void(bool)> on_complete)
+{
+    if (!is_loaded()) {
+        on_complete(true);
+        return;
+    }
+
+    m_suppress_javascript_dialogs_until_navigation = true;
+
+    if (m_javascript_dialog->type() != JavaScriptDialog::Type::BeforeUnload)
+        m_javascript_dialog->dismiss();
+
+    if (!view().needs_beforeunload_check()) {
+        on_complete(true);
+        return;
+    }
+
+    auto weak_this = QPointer<Tab>(this);
+    view().request_close_preflight([weak_this, on_complete = AK::move(on_complete)](bool approved) mutable {
+        if (!weak_this) {
+            on_complete(true);
+            return;
+        }
+        on_complete(approved);
+    });
+}
+
+void Tab::cancel_window_close_preflight()
+{
+    if (!is_loaded())
+        return;
+
+    if (m_javascript_dialog->type() == JavaScriptDialog::Type::BeforeUnload)
+        m_javascript_dialog->dismiss();
+    m_already_requested_close = false;
+    m_suppress_javascript_dialogs_until_navigation = false;
+}
+
+Function<void()> Tab::prepare_for_window_close()
+{
+    if (!is_loaded())
+        return [] { };
+
+    m_window_is_closing = true;
+    m_suppress_javascript_dialogs_until_navigation = true;
+    m_javascript_dialog->dismiss();
+    return view().prepare_for_close_without_prompting();
 }
 
 }

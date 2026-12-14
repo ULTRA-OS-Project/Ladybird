@@ -7,11 +7,11 @@
 #pragma once
 
 #include <AK/Utf16String.h>
+#include <LibGC/Cell.h>
 #include <LibGC/CellAllocator.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibURL/URL.h>
-#include <LibWeb/ContentSecurityPolicy/Policy.h>
 #include <LibWeb/Forward.h>
+#include <LibWebCommon/ContentSecurityPolicy/Policy.h>
 
 namespace Web::ContentSecurityPolicy {
 
@@ -25,8 +25,8 @@ namespace Web::ContentSecurityPolicy {
 // https://w3c.github.io/webappsec-csp/#violation
 // A violation represents an action or resource which goes against the set of policy objects associated with a global
 // object.
-class Violation final : public JS::Cell {
-    GC_CELL(Violation, JS::Cell);
+class Violation final : public GC::Cell {
+    GC_CELL(Violation, GC::Cell);
     GC_DECLARE_ALLOCATOR(Violation);
 
 public:
@@ -40,8 +40,8 @@ public:
 
     virtual ~Violation() = default;
 
-    [[nodiscard]] static GC::Ref<Violation> create_a_violation_object_for_global_policy_and_directive(GC::Ptr<JS::Object> global_object, GC::Ref<Policy const> policy, String directive);
-    [[nodiscard]] static GC::Ref<Violation> create_a_violation_object_for_request_and_policy(GC::Ref<Fetch::Infrastructure::Request> request, GC::Ref<Policy const>);
+    // NB: This takes the relevant settings object of the global object, or null for a null global object.
+    [[nodiscard]] static GC::Ref<Violation> create_a_violation_object_for_global_policy_and_directive(GC::Ptr<HTML::EnvironmentSettingsObject> global_settings_object, NonnullRefPtr<Policy const> policy, String directive);
 
     // https://w3c.github.io/webappsec-csp/#violation-url
     [[nodiscard]] URL::URL url() const;
@@ -76,16 +76,17 @@ public:
     [[nodiscard]] Utf16String const& sample() const { return m_sample; }
     void set_sample(Utf16String sample) { m_sample = move(sample); }
 
-    void report_a_violation(JS::Realm&);
+    // NB: The violation is reported with the settings object.
+    void report_a_violation(HTML::EnvironmentSettingsObject&);
 
 protected:
     virtual void visit_edges(Cell::Visitor&) override;
 
 private:
-    Violation(GC::Ptr<DOM::EventTarget> global_scope, GC::Ref<Policy const> policy, String directive);
+    Violation(GC::Ptr<DOM::EventTarget> global_scope, NonnullRefPtr<Policy const> policy, String directive);
 
     [[nodiscard]] String obtain_the_blocked_uri_of_resource() const;
-    [[nodiscard]] ByteBuffer obtain_the_deprecated_serialization(JS::Realm&) const;
+    [[nodiscard]] ByteBuffer obtain_the_deprecated_serialization(HTML::EnvironmentSettingsObject&) const;
 
     // https://w3c.github.io/webappsec-csp/#violation-global-object
     // Each violation has a global object, which is the global object whose policy has been violated.
@@ -111,7 +112,7 @@ private:
 
     // https://w3c.github.io/webappsec-csp/#violation-policy
     // Each violation has a policy, which is the policy that has been violated.
-    GC::Ref<Policy const> m_policy;
+    NonnullRefPtr<Policy const> m_policy;
 
     // https://w3c.github.io/webappsec-csp/#violation-effective-directive
     // Each violation has an effective directive which is a non-empty string representing the directive whose enforcement

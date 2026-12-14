@@ -7,14 +7,14 @@
 #pragma once
 
 #include <AK/AtomicRefCounted.h>
+#include <AK/ConditionVariable.h>
 #include <AK/Function.h>
+#include <AK/Mutex.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/ThreadID.h>
 #include <LibCore/EventLoop.h>
 #include <LibMedia/Demuxer.h>
 #include <LibMedia/MediaStream.h>
-#include <LibSync/ConditionVariable.h>
-#include <LibSync/Mutex.h>
 #include <LibThreading/Thread.h>
 
 namespace Media {
@@ -23,14 +23,14 @@ namespace Media {
 template<typename Payload>
 class DemuxerScanThread final : public AtomicRefCounted<DemuxerScanThread<Payload>> {
 public:
-    using ScanFunction = Function<DemuxerScanState(MediaStream&, Payload&)>;
+    using ScanFunction = Function<DemuxerScanState(MediaStream::Availability const&, Payload&)>;
 
     static NonnullRefPtr<DemuxerScanThread> start(NonnullRefPtr<MediaStream> stream, DemuxerScanState initial_state, Payload payload, ScanFunction scan)
     {
         auto scan_thread = adopt_ref(*new DemuxerScanThread(move(stream), move(initial_state), move(payload), move(scan)));
 
         scan_thread->m_stream->set_available_ranges_change_observer([scan_thread] {
-            Sync::MutexLocker locker { scan_thread->m_mutex };
+            MutexLocker locker { scan_thread->m_mutex };
             scan_thread->m_rescan_requested = true;
             scan_thread->m_condition.broadcast();
         });
@@ -48,7 +48,7 @@ public:
     void shutdown()
     {
         m_stream->set_available_ranges_change_observer(nullptr);
-        Sync::MutexLocker locker { m_mutex };
+        MutexLocker locker { m_mutex };
         m_exit_requested = true;
         m_condition.broadcast();
     }
@@ -70,7 +70,7 @@ public:
         m_handler_thread_id = AK::ThreadID::current();
         m_on_change = move(handler);
 
-        Sync::MutexLocker locker { m_mutex };
+        MutexLocker locker { m_mutex };
         m_handler_event_loop = &Core::EventLoop::current();
 
         // Deliver any state that was scanned before a home event loop existed.
@@ -91,7 +91,7 @@ private:
     {
         while (true) {
             {
-                Sync::MutexLocker locker { m_mutex };
+                MutexLocker locker { m_mutex };
                 while (!m_rescan_requested && !m_exit_requested)
                     m_condition.wait();
                 if (m_exit_requested)
@@ -99,14 +99,18 @@ private:
                 m_rescan_requested = false;
             }
 
-            auto new_state = m_scan(*m_stream, m_payload);
+            // Derive completeness from the same snapshot the scan uses, never from later stream state.
+            // Changes during the scan request another pass through the availability observer.
+            auto availability = m_stream->availability();
+            auto new_state = m_scan(availability, m_payload);
+            new_state.resource_is_complete = availability.is_closed && availability.all_bytes_are_available();
 
             if (new_state == m_last_dispatched_state)
                 continue;
 
             Core::EventLoop* handler_event_loop;
             {
-                Sync::MutexLocker locker { m_mutex };
+                MutexLocker locker { m_mutex };
                 handler_event_loop = m_handler_event_loop;
             }
             if (handler_event_loop == nullptr)
@@ -125,8 +129,8 @@ private:
     Payload m_payload;
     ScanFunction m_scan;
 
-    Sync::Mutex m_mutex;
-    Sync::ConditionVariable m_condition { m_mutex };
+    Mutex m_mutex;
+    ConditionVariable m_condition { m_mutex };
     bool m_rescan_requested { true };
     bool m_exit_requested { false };
     Core::EventLoop* m_handler_event_loop { nullptr };

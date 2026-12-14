@@ -10,88 +10,108 @@
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
-#include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/StaticNodeList.h>
 #include <LibWeb/Geometry/DOMPoint.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
-#include <LibWeb/Layout/SVGSVGBox.h>
 #include <LibWeb/SVG/AttributeNames.h>
 #include <LibWeb/SVG/FragmentIdentifier.h>
+#include <LibWeb/SVG/SMILTimeContainer.h>
 #include <LibWeb/SVG/SVGAnimatedRect.h>
-#include <LibWeb/SVG/SVGNumber.h>
 #include <LibWeb/SVG/SVGSVGElement.h>
 #include <LibWeb/SVG/SVGViewElement.h>
 #include <LibWeb/Selection/Selection.h>
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGSVGElement);
-
-SVGSVGElement::SVGSVGElement(DOM::Document& document, DOM::QualifiedName qualified_name)
-    : SVGGraphicsElement(document, qualified_name)
+SVGSVGElement::SVGSVGElement(DOM::RustMadePrefix prefix)
+    : SVGGraphicsElement(prefix)
 {
 }
 
 void SVGSVGElement::initialize_element()
 {
-    SVGFitToViewBox::initialize_fit_to_view_box();
+    SVGFitToViewBox::initialize_fit_to_view_box(*this);
 }
 
 void SVGSVGElement::visit_edges(Visitor& visitor)
 {
     Base::visit_edges(visitor);
     SVGFitToViewBox::visit_edges(visitor);
+    visitor.visit(m_current_translate);
     visitor.visit(m_active_view_element);
+    visitor.visit(m_time_container);
 }
 
-RefPtr<Layout::Node> SVGSVGElement::create_layout_node(NonnullRefPtr<CSS::ComputedValues const> style)
+void SVGSVGElement::inserted()
 {
-    return make_ref_counted<Layout::SVGSVGBox>(document(), *this, style);
+    Base::inserted();
+    create_time_container_if_outermost();
 }
 
-RefPtr<CSS::StyleValue const> SVGSVGElement::width_style_value_from_attribute() const
+void SVGSVGElement::adopted_from(DOM::Document& old_document)
 {
-    if (m_cached_width_style_value.has_value())
-        return *m_cached_width_style_value;
+    Base::adopted_from(old_document);
+
+    // A time container follows the document timeline of the document it was created for, so an adopted svg element
+    // creates a new one once it is inserted.
+    m_time_container = nullptr;
+}
+
+void SVGSVGElement::moved_from(IsSubtreeRoot is_subtree_root, GC::Ptr<Node> old_ancestor)
+{
+    Base::moved_from(is_subtree_root, old_ancestor);
+    create_time_container_if_outermost();
+}
+
+void SVGSVGElement::create_time_container_if_outermost()
+{
+    // The outermost svg element of an SVG document fragment defines its timeline, which it keeps when it is removed or
+    // moved and inserted again. The animations inside it update after it, as it comes first in tree order.
+    if (m_time_container || !is_connected() || owner_svg_element())
+        return;
+    m_time_container = SMILTimeContainer::create(document());
+    document().begin_smil_time_container_once_loaded(*m_time_container);
+}
+
+Optional<CSS::Length> SVGSVGElement::width_attribute_length() const
+{
+    if (m_cached_width_attribute_length.has_value())
+        return *m_cached_width_attribute_length;
 
     auto parsing_context = CSS::Parser::ParsingParams { document(), CSS::Parser::ParsingMode::SVGPresentationAttribute };
     auto width_attribute = attribute(SVG::AttributeNames::width);
 
-    RefPtr<CSS::StyleValue const> result;
+    // NB: If the `width` attribute is an empty string, WebKit and Blink treat it as 100% while Firefox does not (the
+    //     spec is unclear); a percentage never contributes here either way, so nothing distinguishes it from any other
+    //     non-<length> value.
+    Optional<CSS::Length> result;
     if (auto width_value = parse_css_value(parsing_context, width_attribute.value_or({}), CSS::PropertyID::Width)) {
-        result = width_value.release_nonnull();
-    } else if (width_attribute == ""sv) {
-        // If the `width` attribute is an empty string, it defaults to 100%.
-        // This matches WebKit and Blink, but not Firefox. The spec is unclear.
-        // FIXME: Figure out what to do here.
-        result = CSS::PercentageStyleValue::create(CSS::Percentage { 100 });
+        if (width_value->is_length())
+            result = width_value->as_length().length();
     }
 
-    m_cached_width_style_value = result;
+    m_cached_width_attribute_length = result;
     return result;
 }
 
-RefPtr<CSS::StyleValue const> SVGSVGElement::height_style_value_from_attribute() const
+Optional<CSS::Length> SVGSVGElement::height_attribute_length() const
 {
-    if (m_cached_height_style_value.has_value())
-        return *m_cached_height_style_value;
+    if (m_cached_height_attribute_length.has_value())
+        return *m_cached_height_attribute_length;
 
     auto parsing_context = CSS::Parser::ParsingParams { document(), CSS::Parser::ParsingMode::SVGPresentationAttribute };
     auto height_attribute = attribute(SVG::AttributeNames::height);
 
-    RefPtr<CSS::StyleValue const> result;
+    // NB: See the `width` note above; an empty string `height` likewise never contributes a <length>.
+    Optional<CSS::Length> result;
     if (auto height_value = parse_css_value(parsing_context, height_attribute.value_or({}), CSS::PropertyID::Height)) {
-        result = height_value.release_nonnull();
-    } else if (height_attribute == ""sv) {
-        // If the `height` attribute is an empty string, it defaults to 100%.
-        // This matches WebKit and Blink, but not Firefox. The spec is unclear.
-        // FIXME: Figure out what to do here.
-        result = CSS::PercentageStyleValue::create(CSS::Percentage { 100 });
+        if (height_value->is_length())
+            result = height_value->as_length().length();
     }
 
-    m_cached_height_style_value = result;
+    m_cached_height_attribute_length = result;
     return result;
 }
 
@@ -101,27 +121,90 @@ void SVGSVGElement::attribute_changed(Utf16FlyString const& name, Optional<Utf16
     SVGFitToViewBox::attribute_changed(*this, name, value);
 
     if (name.equals_ignoring_ascii_case(SVG::AttributeNames::width)) {
-        m_cached_width_style_value = {};
+        m_cached_width_attribute_length = {};
         update_fallback_view_box_for_svg_as_image();
     }
     if (name.equals_ignoring_ascii_case(SVG::AttributeNames::height)) {
-        m_cached_height_style_value = {};
+        m_cached_height_attribute_length = {};
         update_fallback_view_box_for_svg_as_image();
     }
 }
 
+// The view box an SVG view specification gives, if fragment is one: the fragment is no view specification at all
+// when it doesn't follow the grammar, names an attribute more than once, or holds an attribute value that doesn't parse.
+// https://svgwg.org/svg2-draft/linking.html#SVGFragmentIdentifiersDefinitions
+static Optional<Optional<ViewBox>> view_box_of_view_specification(Utf16View fragment)
+{
+    // "SVGViewSpec ::= 'svgView(' SVGViewAttributes ')'"
+    constexpr auto prefix = u"svgView("sv;
+    if (!fragment.starts_with(prefix) || !fragment.ends_with(u")"sv))
+        return {};
+    // "Spaces are allowed in fragment specifications."
+    auto attributes = fragment.substring_view(prefix.length_in_code_units(), fragment.length_in_code_units() - prefix.length_in_code_units() - 1)
+                          .trim_ascii_whitespace();
+    if (attributes.is_empty())
+        return {};
+
+    // "SVGViewAttributes ::= SVGViewAttribute | SVGViewAttribute ';' SVGViewAttributes"
+    // "SVGViewAttribute ::= viewBoxSpec | preserveAspectRatioSpec | transformSpec | zoomAndPanSpec"
+    Optional<ViewBox> view_box;
+    bool has_view_box = false;
+    bool has_preserve_aspect_ratio = false;
+    bool has_transform = false;
+    bool has_zoom_and_pan = false;
+    bool is_valid = true;
+    attributes.for_each_split_view(';', SplitBehavior::KeepEmpty, [&](Utf16View attribute) {
+        attribute = attribute.trim_ascii_whitespace();
+        auto open_paren = attribute.find_code_unit_offset('(');
+        if (!open_paren.has_value() || *open_paren == 0 || !attribute.ends_with(u")"sv)) {
+            is_valid = false;
+            return IterationDecision::Break;
+        }
+        auto name = attribute.substring_view(0, *open_paren).trim_ascii_whitespace();
+        auto value = attribute.substring_view(*open_paren + 1, attribute.length_in_code_units() - *open_paren - 2);
+        auto take = [&](bool& seen, bool value_parses) {
+            if (seen || !value_parses)
+                is_valid = false;
+            seen = true;
+        };
+        if (name == u"viewBox"sv) {
+            view_box = parse_viewbox(value);
+            take(has_view_box, view_box.has_value());
+        } else if (name == u"preserveAspectRatio"sv) {
+            take(has_preserve_aspect_ratio, parse_preserve_aspect_ratio(value).has_value());
+        } else if (name == u"transform"sv) {
+            take(has_transform, parse_transform(value).has_value());
+        } else if (name == u"zoomAndPan"sv) {
+            auto keyword = value.trim_ascii_whitespace();
+            take(has_zoom_and_pan, keyword == u"disable"sv || keyword == u"magnify"sv);
+        } else {
+            is_valid = false;
+        }
+        return is_valid ? IterationDecision::Continue : IterationDecision::Break;
+    });
+    if (!is_valid)
+        return {};
+    return view_box;
+}
+
 void SVGSVGElement::children_changed(ChildrenChangedMetadata const&)
 {
-    // FIXME: Add support for all types of SVG fragment identifier.
+    // FIXME: Add support for the other types of SVG fragment identifier, and for the preserveAspectRatio, transform
+    //        and zoomAndPan of a view specification.
     //        See: https://svgwg.org/svg2-draft/linking.html#LinksIntoSVG
     if (auto url = document().url(); url.fragment().has_value()) {
-        if (auto referenced_element = get_element_by_id(decode_fragment_identifier(*url.fragment()))) {
+        auto fragment = decode_fragment_identifier(*url.fragment());
+        if (auto view_box = view_box_of_view_specification(fragment); view_box.has_value()) {
+            set_active_view({}, *view_box);
+            return;
+        }
+        if (auto referenced_element = get_element_by_id(fragment)) {
             if (auto* view_element = as_if<SVGViewElement>(*referenced_element)) {
-                set_active_view_element(*view_element);
+                set_active_view(*view_element, {});
                 return;
             }
         }
-        set_active_view_element({});
+        set_active_view({}, {});
     }
 }
 
@@ -136,18 +219,11 @@ void SVGSVGElement::update_fallback_view_box_for_svg_as_image()
 
     auto resolution_context = CSS::Length::ResolutionContext::for_document(document());
 
-    auto width_attribute = get_attribute_value(SVG::AttributeNames::width);
-    auto parsing_context = CSS::Parser::ParsingParams { document(), CSS::Parser::ParsingMode::SVGPresentationAttribute };
-    if (auto width_value = parse_css_value(parsing_context, width_attribute, CSS::PropertyID::Width)) {
-        if (width_value->is_length())
-            width = width_value->as_length().length().to_px(resolution_context).to_double();
-    }
+    if (auto width_length = width_attribute_length(); width_length.has_value())
+        width = width_length->to_px(resolution_context).to_double();
 
-    auto height_attribute = get_attribute_value(SVG::AttributeNames::height);
-    if (auto height_value = parse_css_value(parsing_context, height_attribute, CSS::PropertyID::Height)) {
-        if (height_value->is_length())
-            height = height_value->as_length().length().to_px(resolution_context).to_double();
-    }
+    if (auto height_length = height_attribute_length(); height_length.has_value())
+        height = height_length->to_px(resolution_context).to_double();
 
     if (width.has_value() && width.value() > 0 && height.has_value() && height.value() > 0) {
         m_fallback_view_box_for_svg_as_image = ViewBox { 0, 0, width.value(), height.value() };
@@ -156,15 +232,37 @@ void SVGSVGElement::update_fallback_view_box_for_svg_as_image()
     }
 }
 
-void SVGSVGElement::set_fallback_view_box_for_svg_as_image(Optional<ViewBox> view_box)
+// The active view is the one input to the published attribute facts that no attribute of this element names, so
+// changing it republishes them.
+void SVGSVGElement::set_active_view(GC::Ptr<SVGViewElement> view_element, Optional<ViewBox> view_specification_view_box)
 {
-    m_fallback_view_box_for_svg_as_image = view_box;
+    auto same_view_box = [](Optional<ViewBox> const& a, Optional<ViewBox> const& b) {
+        if (a.has_value() != b.has_value())
+            return false;
+        return !a.has_value()
+            || (a->min_x == b->min_x && a->min_y == b->min_y && a->width == b->width && a->height == b->height);
+    };
+    if (m_active_view_element == view_element
+        && same_view_box(m_view_specification_view_box, view_specification_view_box))
+        return;
+    m_active_view_element = view_element;
+    m_view_specification_view_box = view_specification_view_box;
+    publish_svg_attribute_facts();
+}
+
+Optional<ViewBox> SVGSVGElement::active_view_box_of_svg_view() const
+{
+    if (m_view_specification_view_box.has_value())
+        return m_view_specification_view_box;
+    if (m_active_view_element)
+        return m_active_view_element->view_box();
+    return {};
 }
 
 Optional<ViewBox> SVGSVGElement::active_view_box() const
 {
-    if (m_active_view_element && m_active_view_element->view_box().has_value())
-        return m_active_view_element->view_box().value();
+    if (auto view_box = active_view_box_of_svg_view(); view_box.has_value())
+        return view_box;
 
     if (auto view_box = SVGFitToViewBox::view_box(); view_box.has_value())
         return view_box;
@@ -187,31 +285,34 @@ void SVGSVGElement::set_current_scale(float)
     dbgln("(STUBBED) SVGSVGElement::set_current_scale(). Called on: {}", debug_description());
 }
 
+// https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__currentTranslate
+// On getting currentTranslate, the SVGSVGElement object's current translate point object is returned.
 GC::Ref<Geometry::DOMPointReadOnly> SVGSVGElement::current_translate() const
 {
-    dbgln("(STUBBED) SVGSVGElement::current_translate(). Called on: {}", debug_description());
-    return Geometry::DOMPointReadOnly::create();
+    if (!m_current_translate)
+        m_current_translate = Geometry::DOMPointReadOnly::create();
+    return *m_current_translate;
 }
 
-GC::Ref<DOM::NodeList> SVGSVGElement::get_intersection_list(GC::Ref<Geometry::DOMRectReadOnly>, GC::Ptr<SVGElement>) const
+GC::Ref<DOM::NodeList> SVGSVGElement::get_intersection_list() const
 {
     dbgln("(STUBBED) SVGSVGElement::get_intersection_list(). Called on: {}", debug_description());
-    return DOM::StaticNodeList::create({});
+    return DOM::StaticNodeList::create(ReadonlySpan<GC::Ref<DOM::Node>> {});
 }
 
-GC::Ref<DOM::NodeList> SVGSVGElement::get_enclosure_list(GC::Ref<Geometry::DOMRectReadOnly>, GC::Ptr<SVGElement>) const
+GC::Ref<DOM::NodeList> SVGSVGElement::get_enclosure_list() const
 {
     dbgln("(STUBBED) SVGSVGElement::get_enclosure_list(). Called on: {}", debug_description());
-    return DOM::StaticNodeList::create({});
+    return DOM::StaticNodeList::create(ReadonlySpan<GC::Ref<DOM::Node>> {});
 }
 
-bool SVGSVGElement::check_intersection(GC::Ref<SVGElement>, GC::Ref<Geometry::DOMRectReadOnly>) const
+bool SVGSVGElement::check_intersection() const
 {
     dbgln("(STUBBED) SVGSVGElement::check_intersection(). Called on: {}", debug_description());
     return false;
 }
 
-bool SVGSVGElement::check_enclosure(GC::Ref<SVGElement>, GC::Ref<Geometry::DOMRectReadOnly>) const
+bool SVGSVGElement::check_enclosure() const
 {
     dbgln("(STUBBED) SVGSVGElement::check_enclosure(). Called on: {}", debug_description());
     return false;
@@ -224,99 +325,203 @@ void SVGSVGElement::deselect_all() const
         selection->remove_all_ranges();
 }
 
-// https://w3c.github.io/svgwg/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGNumber
-GC::Ref<SVGNumber> SVGSVGElement::create_svg_number() const
+// https://svgwg.org/specs/animations/#__svg__SVGSVGElement__pauseAnimations
+void SVGSVGElement::pause_animations()
 {
-    return SVGNumber::create(0, SVGNumber::ReadOnly::No);
+    // When pauseAnimations() is called, the following steps are run:
+    // 1. If the current ‘svg’ element is not the outermost svg element, then return.
+    if (owner_svg_element())
+        return;
+
+    // 2. Pause the timeline that controls SVG animations for the SVG document fragment that the ‘svg’ element is in.
+    // NB: An svg element that has never been connected has no timeline.
+    if (m_time_container)
+        m_time_container->pause();
 }
 
-GC::Ref<SVGLength> SVGSVGElement::create_svg_length() const
+// https://svgwg.org/specs/animations/#__svg__SVGSVGElement__unpauseAnimations
+void SVGSVGElement::unpause_animations()
 {
-    // A new, detached SVGLength object whose value is the unitless <number> 0.
-    return SVGLength::create_detached(document().relevant_settings_object().realm(), CSS::NumberStyleValue::create(0), SVGLength::ReadOnly::No);
+    // When unpauseAnimations() is called, the following steps are run:
+    // 1. If the current ‘svg’ element is not the outermost svg element, then return.
+    if (owner_svg_element())
+        return;
+
+    // 2. Unpause the timeline that controls SVG animations for the SVG document fragment that the ‘svg’ element is in.
+    if (m_time_container)
+        m_time_container->unpause();
 }
 
-GC::Ref<Geometry::DOMPoint> SVGSVGElement::create_svg_point() const
+// https://svgwg.org/specs/animations/#__svg__SVGSVGElement__animationsPaused
+bool SVGSVGElement::animations_paused()
 {
-    // A new, detached DOMPoint object whose coordinates are all 0.
-    return Geometry::DOMPoint::create();
+    // When animationsPaused() is called, true is returned if the timeline that controls SVG animations for the SVG
+    // document fragment that the ‘svg’ element in has been paused by pauseAnimations; otherwise, false is returned.
+    auto time_container = outermost_svg_element()->time_container();
+    return time_container && time_container->is_paused();
 }
 
-GC::Ref<Geometry::DOMMatrix> SVGSVGElement::create_svg_matrix() const
+// https://svgwg.org/specs/animations/#__svg__SVGSVGElement__getCurrentTime
+float SVGSVGElement::get_current_time()
 {
-    // A new, detached DOMMatrix object representing the identity matrix.
-    return Geometry::DOMMatrix::create();
+    // When getCurrentTime() is called, the following steps are run:
+    // 1. If the timeline for the current SVG document fragment has not yet begun, then return 0.
+    auto time_container = outermost_svg_element()->time_container();
+    if (!time_container || !time_container->has_begun())
+        return 0;
+
+    // 2. Otherwise, the timeline for the current SVG document fragment has begun. Return the current time in seconds
+    //    relative to the start time of the timeline.
+    return static_cast<float>(time_container->current_time_in_milliseconds() / 1000.);
 }
 
-GC::Ref<Geometry::DOMRect> SVGSVGElement::create_svg_rect() const
+// https://svgwg.org/specs/animations/#__svg__SVGSVGElement__setCurrentTime
+void SVGSVGElement::set_current_time(float seconds)
 {
-    // A new, DOMRect object whose x, y, width and height are all 0.
-    return Geometry::DOMRect::create(0, 0, 0, 0);
+    // When setCurrentTime(seconds) is called, the following steps are run:
+    // 1. If the current ‘svg’ element is not the outermost svg element, then return.
+    if (owner_svg_element() || !m_time_container)
+        return;
+
+    // 2. If the timeline for the current SVG document fragment has begun, then the timeline's current time (in seconds,
+    //    relative to the start time of the timeline) is set to seconds.
+    auto milliseconds = static_cast<double>(seconds) * 1000.;
+    if (m_time_container->has_begun()) {
+        m_time_container->seek_to_time_in_milliseconds(milliseconds);
+        return;
+    }
+
+    // 3. Otherwise, the timeline has not begun. seconds is recorded on the current SVG document fragment as the time to
+    //    be seeked to once the timeline has begun. If multiple calls to setCurrentTime are made before the timeline has
+    //    begun, the most recent call's time will be used to seek the timeline once it begins.
+    m_time_container->record_time_to_seek_to_once_begun_in_milliseconds(milliseconds);
 }
 
-GC::Ref<SVGTransform> SVGSVGElement::create_svg_transform() const
+// https://www.w3.org/TR/SVG2/coords.html#SizingSVGInCSS
+Optional<CSSPixelFraction> SVGSVGElement::view_box_natural_aspect_ratio(SVGSVGElement const& svg_root)
 {
-    return SVGTransform::create();
-}
+    // 2. If an SVG View is active:
+    if (auto active_view_box = svg_root.active_view_box_of_svg_view(); active_view_box.has_value()) {
+        // 1. let viewbox be the viewbox defined by the active SVG View
+        auto view_box = active_view_box.value();
 
-CSS::SizeWithAspectRatio SVGSVGElement::negotiate_natural_metrics(SVG::SVGSVGElement const& svg_root, CSS::Length::ResolutionContext const& resolution_context)
-{
-    // https://www.w3.org/TR/SVG2/coords.html#SizingSVGInCSS
+        // 2. return viewbox.width / viewbox.height
+        if (view_box.width != 0 && view_box.height != 0)
+            return view_box.width / view_box.height;
 
-    CSS::SizeWithAspectRatio natural_metrics;
-
-    // The intrinsic dimensions must also be determined from the width and height sizing properties.
-    // If either width or height are not specified, the used value is the initial value 'auto'.
-    // 'auto' and percentage lengths must not be used to determine an intrinsic width or intrinsic height.
-
-    if (auto width = svg_root.width_style_value_from_attribute(); width && width->is_length())
-        natural_metrics.width = width->as_length().length().to_px(resolution_context);
-
-    if (auto height = svg_root.height_style_value_from_attribute(); height && height->is_length())
-        natural_metrics.height = height->as_length().length().to_px(resolution_context);
-
-    // The intrinsic aspect ratio must be calculated using the following algorithm. If the algorithm returns null, then there is no intrinsic aspect ratio.
-    natural_metrics.aspect_ratio = [&]() -> Optional<CSSPixelFraction> {
-        // 1. If the width and height sizing properties on the ‘svg’ element are both absolute values:
-        if (natural_metrics.width.has_value() && natural_metrics.height.has_value()) {
-            if (natural_metrics.width != 0 && natural_metrics.height != 0) {
-                // 1. return width / height
-                return *natural_metrics.width / *natural_metrics.height;
-            }
-            return {};
-        }
-
-        // 2. If an SVG View is active:
-        if (auto active_view_element = svg_root.active_view_element(); active_view_element && active_view_element->view_box().has_value()) {
-            // 1. let viewbox be the viewbox defined by the active SVG View
-            auto view_box = active_view_element->view_box().value();
-
-            // 2. return viewbox.width / viewbox.height
-            if (view_box.width != 0 || view_box.height != 0)
-                return view_box.width / view_box.height;
-
-            return {};
-        }
-
-        // 3. If the ‘viewBox’ on the ‘svg’ element is correctly specified:
-        if (svg_root.view_box().has_value()) {
-            // 1. let viewbox be the viewbox defined by the ‘viewBox’ attribute on the ‘svg’ element
-            auto const& viewbox = svg_root.view_box().value();
-
-            // 2. return viewbox.width / viewbox.height
-            auto viewbox_width = CSSPixels::nearest_value_for(viewbox.width);
-            auto viewbox_height = CSSPixels::nearest_value_for(viewbox.height);
-            if (viewbox_width != 0 && viewbox_height != 0)
-                return viewbox_width / viewbox_height;
-
-            return {};
-        }
-
-        // 4. return null
         return {};
-    }();
+    }
 
-    return natural_metrics;
+    // 3. If the ‘viewBox’ on the ‘svg’ element is correctly specified:
+    if (svg_root.view_box().has_value()) {
+        // 1. let viewbox be the viewbox defined by the ‘viewBox’ attribute on the ‘svg’ element
+        auto const& viewbox = svg_root.view_box().value();
+
+        // 2. return viewbox.width / viewbox.height
+        auto viewbox_width = CSSPixels::nearest_value_for(viewbox.width);
+        auto viewbox_height = CSSPixels::nearest_value_for(viewbox.height);
+        if (viewbox_width != 0 && viewbox_height != 0)
+            return viewbox_width / viewbox_height;
+
+        return {};
+    }
+
+    // 4. return null
+    return {};
+}
+
+}
+
+// NB: The exports for the Rust bindings of SVGSVGElement, declared on the Rust side in
+//     Libraries/LibWeb/Bindings/Rust/src/svg/svgsvg_element.rs.
+namespace Web::SVG {
+
+enum class SVGSVGElementNodeList : u8 {
+    Intersection,
+    Enclosure,
+};
+
+enum class SVGSVGElementBoolean : u8 {
+    CheckIntersection,
+    CheckEnclosure,
+    AnimationsPaused,
+};
+
+enum class SVGSVGElementNumber : u8 {
+    CurrentScale,
+    CurrentTime,
+};
+
+enum class SVGSVGElementSteps : u8 {
+    SetCurrentScale,
+    DeselectAll,
+    PauseAnimations,
+    UnpauseAnimations,
+    SetCurrentTime,
+};
+
+extern "C" {
+DOM::NodeList* web_svg_svg_element_node_list(SVGSVGElement*, SVGSVGElementNodeList);
+bool web_svg_svg_element_boolean(SVGSVGElement*, SVGSVGElementBoolean);
+float web_svg_svg_element_number(SVGSVGElement*, SVGSVGElementNumber);
+void web_svg_svg_element_steps(SVGSVGElement*, SVGSVGElementSteps, float value);
+}
+
+DOM::NodeList* web_svg_svg_element_node_list(SVGSVGElement* element, SVGSVGElementNodeList which)
+{
+    switch (which) {
+    case SVGSVGElementNodeList::Intersection:
+        return element->get_intersection_list().ptr();
+    case SVGSVGElementNodeList::Enclosure:
+        return element->get_enclosure_list().ptr();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+bool web_svg_svg_element_boolean(SVGSVGElement* element, SVGSVGElementBoolean which)
+{
+    switch (which) {
+    case SVGSVGElementBoolean::CheckIntersection:
+        return element->check_intersection();
+    case SVGSVGElementBoolean::CheckEnclosure:
+        return element->check_enclosure();
+    case SVGSVGElementBoolean::AnimationsPaused:
+        return element->animations_paused();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+float web_svg_svg_element_number(SVGSVGElement* element, SVGSVGElementNumber which)
+{
+    switch (which) {
+    case SVGSVGElementNumber::CurrentScale:
+        return element->current_scale();
+    case SVGSVGElementNumber::CurrentTime:
+        return element->get_current_time();
+    }
+    VERIFY_NOT_REACHED();
+}
+
+void web_svg_svg_element_steps(SVGSVGElement* element, SVGSVGElementSteps which, float value)
+{
+    switch (which) {
+    case SVGSVGElementSteps::SetCurrentScale:
+        element->set_current_scale(value);
+        return;
+    case SVGSVGElementSteps::DeselectAll:
+        element->deselect_all();
+        return;
+    case SVGSVGElementSteps::PauseAnimations:
+        element->pause_animations();
+        return;
+    case SVGSVGElementSteps::UnpauseAnimations:
+        element->unpause_animations();
+        return;
+    case SVGSVGElementSteps::SetCurrentTime:
+        element->set_current_time(value);
+        return;
+    }
+    VERIFY_NOT_REACHED();
 }
 
 }

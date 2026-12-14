@@ -11,9 +11,9 @@
 #include <AK/MemoryStream.h>
 #include <AK/Noncopyable.h>
 #include <AK/NonnullOwnPtr.h>
-#include <AK/RefCounted.h>
 #include <LibCore/Export.h>
 #include <LibCore/Forward.h>
+#include <LibCore/Handle.h>
 
 namespace Core {
 
@@ -24,8 +24,13 @@ class CORE_API MappedFile : public FixedMemoryStream {
 public:
     static ErrorOr<NonnullOwnPtr<MappedFile>> map(StringView path, Mode mode = Mode::ReadOnly);
     static ErrorOr<NonnullOwnPtr<MappedFile>> map_from_file(NonnullOwnPtr<Core::File>, StringView path);
+#if !defined(AK_OS_WINDOWS)
     static ErrorOr<NonnullOwnPtr<MappedFile>> map_from_fd_and_close(int fd, StringView path, Mode mode = Mode::ReadOnly);
     static ErrorOr<NonnullOwnPtr<MappedFile>> map_from_fd_range_and_close(int fd, StringView path, off_t offset, size_t size, Mode mode = Mode::ReadOnly);
+#endif
+    static ErrorOr<NonnullOwnPtr<MappedFile>> map_from_handle(Handle, StringView path, Mode mode = Mode::ReadOnly);
+    static ErrorOr<NonnullOwnPtr<MappedFile>> map_from_handle_range(Handle, StringView path, off_t offset, size_t size, Mode mode = Mode::ReadOnly);
+    static ErrorOr<NonnullOwnPtr<MappedFile>> map_from_shared_memory(Handle, StringView path, size_t size, Mode mode = Mode::ReadOnly);
     virtual ~MappedFile();
 
     // Non-stream APIs for using MappedFile as a simple POSIX API wrapper.
@@ -40,20 +45,6 @@ private:
     size_t m_mapping_size { 0 };
     void* m_data { nullptr };
     size_t m_size { 0 };
-};
-
-class SharedMappedFile : public RefCounted<SharedMappedFile> {
-public:
-    explicit SharedMappedFile(NonnullOwnPtr<MappedFile> file)
-        : m_file(move(file))
-    {
-    }
-
-    MappedFile const& operator->() const { return *m_file; }
-    MappedFile& operator->() { return *m_file; }
-
-private:
-    NonnullOwnPtr<MappedFile> m_file;
 };
 
 }

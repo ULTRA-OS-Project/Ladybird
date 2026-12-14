@@ -30,6 +30,9 @@ pub(crate) mod identity;
 pub(crate) mod intrinsic;
 pub(crate) mod low_ir;
 pub mod metadata;
+pub(crate) mod profile;
+pub mod runtime_interface;
+pub mod rust_bytecode;
 pub(crate) mod ssa;
 pub(crate) mod target;
 pub(crate) mod types;
@@ -54,6 +57,7 @@ use types::BlockTemperature;
 
 pub use frontend::diagnostic::{SourceLocation, SourceSpan};
 pub use low_ir::Program as LowProgram;
+pub use profile::Profile;
 pub use ssa::report::{
     FixedPointOptimizationReport, FunctionOptimizationReport, OptimizationRecord, OptimizationRemark,
     OptimizationRemarkKind, OptimizationReport, PassRunReport,
@@ -87,7 +91,19 @@ pub struct Target {
 pub struct CompileOptions {
     pub target: Target,
     pub has_jscvt: bool,
+    /// Whether the x86-64 target has LZCNT. Without it, `lzcnt` runs as `bsr`, which counts from the other end.
+    pub has_lzcnt: bool,
+    /// Whether the x86-64 target has BMI1, and with it TZCNT. Without it, `tzcnt` runs as `bsf`, which leaves the
+    /// destination undefined for zero.
+    pub has_bmi1: bool,
     pub enable_assertions: bool,
+    /// Compile the profiling variant of the interpreter: inline functions
+    /// annotated with `@profiling` keep their bodies, and the entry points get
+    /// a `_profiling` suffix so both variants can be linked together. The
+    /// plain variant compiles those functions to nothing.
+    pub profiling: bool,
+    /// The virtual machine the interpreter is compiled for.
+    pub profile: Profile,
 }
 
 /// Controls optional diagnostics collected while optimizing a program.
@@ -159,6 +175,7 @@ pub struct PreparedProgram {
 struct BytecodeMetadata {
     handler_layouts: Vec<BytecodeHandlerLayout>,
     dispatch_handlers: Vec<Option<HandlerId>>,
+    dispatch: identity::DispatchLayout,
 }
 
 /// Textual assembly produced by a Flap backend.
@@ -360,7 +377,9 @@ impl Compiler {
         let machine_instructions = machine
             .functions
             .iter()
-            .map(|function| function.hot_instructions.len() + function.cold_instructions.len())
+            .map(|function| {
+                function.hot_instructions.len() + function.cold_instructions.len() + function.assertion_traps.len()
+            })
             .sum();
 
         let started_at = Instant::now();
@@ -428,9 +447,20 @@ impl Compiler {
                 .iter()
                 .map(|specialization| specialization.definition.clone()),
         );
+        let encoding = self.options.profile.instruction_encoding();
+        if self.options.profile == Profile::WebAssembly
+            && self.options.target.architecture == Architecture::Aarch64
+            && self.options.target.object_format == ObjectFormat::Coff
+        {
+            return Err(CompileError::new(
+                CompileStage::Parse,
+                None,
+                "the WebAssembly profile is not implemented for AArch64 Windows",
+            ));
+        }
         // The interpreter dispatches on a single opcode byte, so a table beyond
         // 256 entries would have unreachable handlers.
-        if ops.len() > DISPATCH_TABLE_SIZE {
+        if encoding == profile::InstructionEncoding::FixedLayout && ops.len() > DISPATCH_TABLE_SIZE {
             return Err(CompileError::new(
                 CompileStage::Parse,
                 None,
@@ -444,6 +474,9 @@ impl Compiler {
 
         let mut ast = frontend::parser::parse(unit.source.name, unit.source.contents)
             .map_err(|diagnostic| CompileError::from_diagnostic(CompileStage::Parse, diagnostic))?;
+        if !self.options.profiling {
+            ast.strip_profiling_code();
+        }
         frontend::specialize::expand_declarative_specializations(unit.source.name, &mut ast, &specialized_ops)
             .map_err(|diagnostic| CompileError::from_diagnostic(CompileStage::Semantic, diagnostic))?;
         let typed_program = if let Some(layouts) = &layouts {
@@ -471,6 +504,7 @@ impl Compiler {
             .enumerate()
             .map(|(index, typed_handler)| {
                 let mut function = ssa::lowering::lower_handler(typed_handler)?;
+                function.exact_u32_arithmetic = self.options.profile == Profile::WebAssembly;
                 ssa::inline::inline_calls(&mut function, &ssa_inline_functions)?;
                 ssa::optimize::resolve_constants(&mut function, &constants);
                 Ok(HandlerTemplate {
@@ -504,27 +538,51 @@ impl Compiler {
 
         for handler in &mut handlers {
             ssa::optimize::resolve_layout_constants(&mut handler.function, &constants)?;
+            check_profile_registers(&handler.function, self.options.profile)?;
         }
 
         let handler_ids = handlers
             .iter()
             .map(|handler| (handler.name(), handler.id))
             .collect::<HashMap<_, _>>();
-        let dispatch_handlers = ops
-            .iter()
-            .map(|op| handler_ids.get(op.name.as_str()).copied())
-            .collect();
+        let (dispatch_handlers, dispatch) = match encoding {
+            profile::InstructionEncoding::FixedLayout => (
+                ops.iter()
+                    .map(|op| handler_ids.get(op.name.as_str()).copied())
+                    .collect(),
+                identity::DispatchLayout::default(),
+            ),
+            profile::InstructionEncoding::RawBytes => raw_bytes_dispatch(&ops, &handler_ids)?,
+        };
         let ops_by_name = ops.iter().map(|op| (op.name.as_str(), op)).collect::<HashMap<_, _>>();
         let handler_layouts = handlers
             .iter()
             .map(|handler| {
-                BytecodeHandlerLayout::new(
+                let op = ops_by_name.get(handler.name()).copied();
+                let mut layout = BytecodeHandlerLayout::new(
                     handler.name(),
                     &handler.function.parameter_names,
                     &handler.function.parameter_types,
-                    ops_by_name.get(handler.name()).copied(),
+                    op,
                 )
-                .map_err(|message| CompileError::new(CompileStage::Semantic, Some(handler.name()), message))
+                .map_err(|message| CompileError::new(CompileStage::Semantic, Some(handler.name()), message))?;
+                if encoding == profile::InstructionEncoding::RawBytes {
+                    if !handler.function.parameter_names.is_empty() {
+                        return Err(CompileError::new(
+                            CompileStage::Semantic,
+                            Some(handler.name()),
+                            "a raw-bytes handler decodes its own immediates and cannot declare parameters",
+                        ));
+                    }
+                    // `dispatch_next` steps over a primary opcode byte. Prefixed handlers
+                    // decode the length of their sub-opcode themselves.
+                    layout.size = match op.and_then(|op| op.opcode) {
+                        Some(metadata::RawOpcode::Primary(_)) => Some(1),
+                        _ => None,
+                    };
+                    layout.slow_path = None;
+                }
+                Ok(layout)
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -534,6 +592,7 @@ impl Compiler {
                 bytecode: BytecodeMetadata {
                     handler_layouts,
                     dispatch_handlers,
+                    dispatch,
                 },
                 handlers,
             },
@@ -545,7 +604,16 @@ impl Compiler {
     pub fn lower(&self, prepared: &PreparedProgram) -> Result<LowProgram, CompileError> {
         let mut program = LowProgram::new();
         program.runtime = low_ir::RuntimeConstants::from_layout(&prepared.constants);
+        for (handler, layout) in prepared.handlers.iter().zip(&prepared.bytecode.handler_layouts) {
+            if let Some(layout) = &layout.slow_path {
+                program
+                    .runtime
+                    .slow_paths
+                    .insert(handler.name().to_string(), layout.clone());
+            }
+        }
         program.dispatch_handlers = prepared.bytecode.dispatch_handlers.clone();
+        program.dispatch = prepared.bytecode.dispatch.clone();
 
         for template in &prepared.handlers {
             let mut handler = low_ir::lowering::lower_handler_with_constants(
@@ -625,9 +693,130 @@ impl Compiler {
         self.emit_program(&machine)
     }
 
+    /// List the runtime functions the assembly compiled from `prepared` calls,
+    /// ordered by symbol and classified for this compiler's target. Fails if
+    /// one symbol is called in two ways that need different definitions.
+    pub fn runtime_functions(
+        &self,
+        prepared: &PreparedProgram,
+    ) -> Result<Vec<runtime_interface::RuntimeFunction>, CompileError> {
+        runtime_interface::runtime_functions(prepared, self.options.target)
+    }
+
     fn architecture(&self) -> Architecture {
         self.options.target.architecture
     }
+}
+
+/// The number of entries of each secondary dispatch table. Sub-opcodes are
+/// LEB128 values, so handlers bounds check them before dispatching.
+pub(crate) const SECONDARY_DISPATCH_TABLE_SIZE: usize = 512;
+
+/// Build the dispatch tables of a raw-bytes program from the `@opcode`
+/// annotations of its handlers.
+fn raw_bytes_dispatch(
+    ops: &[metadata::InstructionDefinition],
+    handler_ids: &HashMap<&str, HandlerId>,
+) -> Result<(Vec<Option<HandlerId>>, identity::DispatchLayout), CompileError> {
+    let mut primary = vec![None; DISPATCH_TABLE_SIZE];
+    let mut dispatch = identity::DispatchLayout::default();
+    let semantic_error = |op: &metadata::InstructionDefinition, message: String| {
+        CompileError::new(CompileStage::Semantic, Some(&op.name), message)
+    };
+    for op in ops {
+        let Some(&id) = handler_ids.get(op.name.as_str()) else {
+            continue;
+        };
+        if op.is_fallback {
+            if op.opcode.is_some() {
+                return Err(semantic_error(
+                    op,
+                    "a @fallback handler cannot have an opcode".to_string(),
+                ));
+            }
+            if dispatch.fallback.replace(id).is_some() {
+                return Err(semantic_error(
+                    op,
+                    "a program can only have one @fallback handler".to_string(),
+                ));
+            }
+            continue;
+        }
+        let slot = match op.opcode {
+            None => {
+                return Err(semantic_error(
+                    op,
+                    "a raw-bytes handler needs an @opcode or @fallback annotation".to_string(),
+                ));
+            }
+            Some(metadata::RawOpcode::Primary(opcode)) => &mut primary[usize::from(opcode)],
+            Some(metadata::RawOpcode::Prefixed { prefix, sub_opcode }) => {
+                if !(0xfb..=0xff).contains(&prefix) {
+                    return Err(semantic_error(
+                        op,
+                        format!("secondary dispatch tables exist for the prefixes 0xfb to 0xff, not {prefix:#x}"),
+                    ));
+                }
+                if sub_opcode as usize >= SECONDARY_DISPATCH_TABLE_SIZE {
+                    return Err(semantic_error(
+                        op,
+                        format!("sub-opcode {sub_opcode:#x} exceeds the {SECONDARY_DISPATCH_TABLE_SIZE}-entry table"),
+                    ));
+                }
+                let index = match dispatch.secondary.iter().position(|table| table.prefix == prefix) {
+                    Some(index) => index,
+                    None => {
+                        dispatch.secondary.push(identity::SecondaryDispatchTable {
+                            prefix,
+                            handlers: vec![None; SECONDARY_DISPATCH_TABLE_SIZE],
+                        });
+                        dispatch.secondary.len() - 1
+                    }
+                };
+                &mut dispatch.secondary[index].handlers[sub_opcode as usize]
+            }
+        };
+        if slot.replace(id).is_some() {
+            return Err(semantic_error(
+                op,
+                "another handler already has this opcode".to_string(),
+            ));
+        }
+    }
+    dispatch.secondary.sort_by_key(|table| table.prefix);
+    Ok((primary, dispatch))
+}
+
+/// Reject handlers that name interpreter registers their profile does not pin.
+fn check_profile_registers(function: &ssa::Function, profile: Profile) -> Result<(), CompileError> {
+    use types::{InterpreterRegister, RegisterReference};
+    let check = |register: InterpreterRegister| {
+        if profile.has_register(register) {
+            return Ok(());
+        }
+        Err(CompileError::new(
+            CompileStage::Semantic,
+            Some(&function.name),
+            format!(
+                "the {profile:?} profile has no interpreter register '{}'",
+                register.as_str()
+            ),
+        ))
+    };
+    for value in &function.values {
+        if let ssa::ValueDefinition::Constant(ssa::Constant::MachineRegister(RegisterReference::Interpreter(
+            register,
+        ))) = &value.definition
+        {
+            check(*register)?;
+        }
+    }
+    for instruction in &function.instructions {
+        if let ssa::Operation::MachineAssign { destination, .. } = &instruction.operation {
+            check(*destination)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -640,12 +829,18 @@ const EXECUTION_CONTEXT_PROGRAM_COUNTER = 56
 const SIZEOF_EXECUTION_CONTEXT = 120
 const VM_RUNNING_EXECUTION_CONTEXT = 15288
 const VM_BREAKPOINT_CONTROLLER = 16664
+const SLOW_PATH_CONTINUATION_BIT = 32
 const EXECUTABLE_BYTECODE_DATA = 104
+const EXECUTABLE_DISPATCH_TABLE_INDEX = 112
+const VM_DISPATCH_TABLES = 16672
+const DISPATCH_TABLE_INDEX_MASK = 7
 const INT32_TAG = 0x7FFA
 const BOOLEAN_TAG = 0x7FF9
 const INT32_TAG_SHIFTED = 0x7FFA000000000000
 const NAN_BASE_TAG = 0x7FF8
 const CANON_NAN_BITS = 0x7FF8000000000000
+const VM_HEAP_REGION_BASE = 16664
+const HEAP_REGION_OFFSET_MASK = 0x7FFFFFFFF
 "#;
 
     fn compiler(architecture: Architecture) -> Compiler {
@@ -655,7 +850,11 @@ const CANON_NAN_BITS = 0x7FF8000000000000
                 object_format: ObjectFormat::Elf,
             },
             has_jscvt: false,
+            has_lzcnt: false,
+            has_bmi1: false,
             enable_assertions: false,
+            profiling: false,
+            profile: Profile::JavaScript,
         })
     }
 
@@ -677,6 +876,114 @@ handler Nop() { dispatch_next; }
     }
 
     #[test]
+    fn compiles_checked_int64_conversion_and_remainder_for_each_target() {
+        let source = r#"
+handler Mod(dst: out Operand, lhs: in Operand, rhs: in Operand) {
+    let failure = || @cold { dispatch_next; };
+    guard let Value<f64>(lhs_number) = load(lhs) else failure;
+    guard let Value<f64>(rhs_number) = load(rhs) else failure;
+    guard let lhs_integer = double_to_int64(lhs_number) else failure;
+    guard let rhs_integer = double_to_int64(rhs_number) else failure;
+    guard rhs_integer != 0 else failure;
+    let zero: i64 = 0;
+    let negative_one = zero - 1;
+    guard rhs_integer != negative_one else failure;
+    let remainder = mod_i64(lhs_integer, rhs_integer);
+    store(dst, box_f64(i64_to_f64(remainder)));
+    dispatch_next;
+}
+handler Widen(dst: out Operand, src: in Operand) {
+    let failure = || @cold { dispatch_next; };
+    guard let Value<f64>(number) = load(src) else failure;
+    guard let integer = double_to_int64(number) else failure;
+    store(dst, box_f64(i64_to_f64(i64(i32(integer)))));
+    dispatch_next;
+}
+
+"#;
+        for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+            let assembly = compiler(architecture).compile(unit(source)).unwrap();
+            let assembly = assembly.as_str();
+            match architecture {
+                Architecture::X86_64 => {
+                    assert!(assembly.contains("cvttsd2si r"));
+                    assert!(assembly.contains("cvtsi2sd xmm"));
+                    assert!(assembly.contains("ucomisd"));
+                    assert!(assembly.contains("jp "));
+                    assert!(assembly.contains("movsxd"));
+                    assert!(assembly.contains("cqo"));
+                    assert!(assembly.contains("idiv r"));
+                }
+                Architecture::Aarch64 => {
+                    assert!(assembly.contains("fcvtzs x"));
+                    assert!(assembly.contains("scvtf d"));
+                    assert!(assembly.contains("cmn x"));
+                    assert!(assembly.contains("b.vs "));
+                    assert!(assembly.contains("fcmp d"));
+                    assert!(assembly.contains("sxtw x"));
+                    assert!(assembly.contains("sdiv x"));
+                    assert!(assembly.contains("msub x"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decodes_compressed_cell_pointer_fields_with_the_heap_region_base() {
+        const LAYOUT: &str = r#"
+const ENVIRONMENT_OUTER = 16
+field Environment.outer Environment ENVIRONMENT_OUTER nullable compressed
+const ECMASCRIPT_FUNCTION_OBJECT_SHARED_DATA = 76
+field ECMAScriptFunctionObject.shared_data SharedFunctionInstanceData ECMASCRIPT_FUNCTION_OBJECT_SHARED_DATA nonnull compressed
+const EXECUTION_CONTEXT_LEXICAL_ENVIRONMENT = 24
+field ExecutionContext.lexical_environment Environment EXECUTION_CONTEXT_LEXICAL_ENVIRONMENT nullable cell
+const EXECUTION_CONTEXT_VARIABLE_ENVIRONMENT = 32
+field ExecutionContext.variable_environment Environment EXECUTION_CONTEXT_VARIABLE_ENVIRONMENT nullable cell
+"#;
+        let source = r#"
+handler Outer() {
+    let environment = exec_ctx.lexical_environment;
+    let outer = environment.outer;
+    exec_ctx.lexical_environment = outer;
+    let function: ECMAScriptFunctionObject = alias(environment);
+    let shared_data = function.shared_data;
+    let shared_data_environment: Environment = alias(shared_data);
+    exec_ctx.variable_environment = shared_data_environment;
+    dispatch_next;
+}
+"#;
+        let layout = format!("{REQUIRED_LAYOUT}{LAYOUT}");
+        for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+            let assembly = compiler(architecture)
+                .compile(CompilationUnit {
+                    source: SourceInput {
+                        name: "test.flap",
+                        contents: source,
+                    },
+                    constants: Some(SourceInput {
+                        name: "layout.conf",
+                        contents: &layout,
+                    }),
+                })
+                .unwrap();
+            let assembly = assembly.as_str();
+            match architecture {
+                Architecture::X86_64 => {
+                    assert!(assembly.contains("+ 16]"), "{assembly}");
+                    assert!(assembly.contains("lea r11, [r15 + "), "{assembly}");
+                    assert!(assembly.contains("cmovnz r"), "{assembly}");
+                    assert!(assembly.contains("+ 76]"), "{assembly}");
+                }
+                Architecture::Aarch64 => {
+                    assert!(assembly.contains("add x9, x24, w"), "{assembly}");
+                    assert!(assembly.contains("uxtw #3"), "{assembly}");
+                    assert!(assembly.contains(", x9, xzr, ne"), "{assembly}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compiles_from_in_memory_sources_for_each_target() {
         for architecture in [Architecture::X86_64, Architecture::Aarch64] {
             let assembly = compiler(architecture)
@@ -689,20 +996,13 @@ handler Nop() { dispatch_next; }
     }
 
     #[test]
-    fn compiles_declarative_single_and_fused_specializations() {
+    fn compiles_declarative_specializations() {
         let source = r#"
 handler Copy(dst: out Operand, src: in Operand) {
     store(dst, load(src));
     dispatch_next;
 }
-handler Touch(src: in Operand) {
-    let value = load(src);
-    assert_nonzero(value);
-    dispatch_next;
-}
 specialize Copy(src: Int32);
-specialize Copy() + Touch();
-specialize Copy() + Touch() + Touch();
 "#;
 
         for architecture in [Architecture::X86_64, Architecture::Aarch64] {
@@ -720,13 +1020,6 @@ specialize Copy() + Touch() + Touch();
                 })
                 .expect("declarative specializations should prepare");
             assert!(prepared.handlers.iter().any(|handler| handler.name() == "CopySrcInt32"));
-            assert!(prepared.handlers.iter().any(|handler| handler.name() == "CopyTouch"));
-            assert!(
-                prepared
-                    .handlers
-                    .iter()
-                    .any(|handler| { handler.name() == "CopyTouchTouch" })
-            );
 
             compiler
                 .lower(&prepared)
@@ -938,7 +1231,7 @@ specialize Clear(dst: Undefined);
                 },
                 constants: Some(SourceInput {
                     name: "broken-layout.conf",
-                    contents: "field Object.shape Shape MISSING nullable\n",
+                    contents: "field Object.shape Shape MISSING nullable cell\n",
                 }),
             })
             .err()
@@ -982,7 +1275,7 @@ specialize Clear(dst: Undefined);
         assert!(
             emission_error
                 .message
-                .contains("required runtime constant 'INT32_TAG_SHIFTED'")
+                .contains("required runtime constant 'SLOW_PATH_CONTINUATION_BIT'")
         );
     }
 

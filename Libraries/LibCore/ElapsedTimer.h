@@ -27,7 +27,6 @@ public:
 
     bool is_valid() const { return m_valid; }
     void start();
-    void reset();
 
     i64 elapsed_milliseconds() const;
     AK::Duration elapsed_time() const;
@@ -35,7 +34,7 @@ public:
     MonotonicTime const& origin_time() const { return m_origin_time; }
 
 private:
-    MonotonicTime m_origin_time { MonotonicTime::now() };
+    MonotonicTime m_origin_time;
     TimerType m_timer_type { TimerType::Coarse };
     bool m_valid { false };
 };

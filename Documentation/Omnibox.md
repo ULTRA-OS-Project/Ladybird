@@ -1,8 +1,7 @@
 # Omnibox
 
 Ladybird's omnibox combines URL entry, search, history, bookmarks, adaptive learning, and remote
-search suggestions. The implementation is shared by the Qt and AppKit frontends through
-`LibWebView`.
+search suggestions. The implementation is used by the UI frontend through `LibWebView`.
 
 The central rule is that ordering, automatic selection, and inline completion are separate
 decisions. A result may be useful enough to display near the top without being safe to select or
@@ -20,7 +19,7 @@ The implementation is divided into a few focused components:
 - `AutocompleteMuxer` merges duplicate destinations, applies diversity rules, and constructs the
   final result list.
 - `HistoryStore`, `BookmarkStore`, and the omnibox engagement tables provide local evidence.
-- `UI/Qt/Autocomplete` and `UI/AppKit/Interface/Autocomplete` render the shared suggestion model.
+- `UI/Qt/Autocomplete` renders the shared suggestion model.
 
 `OmniboxSuggestionProvider` is the boundary between the editing state machine and suggestion
 generation. The production provider wraps `Autocomplete`; tests use a scripted provider so they can
@@ -53,7 +52,7 @@ generation. Stale results can therefore neither reopen the popup nor become an E
 
 `AutocompleteSuggestion` contains:
 
-- Its source: literal URL, history, bookmark, adaptive engagement, or search.
+- Its source: literal URL, history, bookmark, adaptive engagement, search, or remote URL.
 - Destination text and optional title, subtitle, and favicon.
 - The input used for presentation highlighting.
 - A match class and separate relevance components.
@@ -70,12 +69,33 @@ URL destinations are compared semantically. Scheme differences remain meaningful
 serializations of the same URL are merged. `www.` and bare hosts share a diversity family but are
 not otherwise treated as the same destination.
 
+URLs that differ only by a trailing slash or by tracking query parameters are the same destination.
+Their row goes to the URL without tracking parameters when there is one, unless the user typed the
+other.
+
 Search destinations are identified by Unicode case-folded text with whitespace normalized. This
 allows an exact remote suggestion to merge with the verbatim search action.
 
+A remote suggestion that is an https address on a public site, taken as it would be if the user
+typed it, is a remote URL rather than a search. Rows do not show the scheme, so an http address
+stays a search rather than look like the https site. Addresses with an IP, localhost, a port or no
+public suffix stay searches, so the search engine cannot name the user's own machine or network
+directly. A public host name can still resolve there, as it can for any link on the web. Addresses
+with a user name, such as `https://bank.example@evil.example/`, also stay searches, since they name
+one site and go to another. An address without a scheme, such as `google.com`, may be a
+phrase like `setup.py` instead, so it is a remote URL only when a local candidate is on the same
+host, ignoring `www.`. Until the local candidates arrive, such an address on a site among the
+local candidates for the earlier text, from which remote suggestions carry over, stays a remote URL.
+Any other such address is left out, so a row does not turn from a search into a page. A remote URL
+merges with local candidates for the same URL, and with a local presentation of the same origin,
+whose title and favicon are kept.
+
 When history, bookmark, and adaptive candidates identify the same URL, their score components and
 eligibility flags are combined. Bookmark presentation is preferred so its title and favicon remain
-visible.
+visible. A bookmark without a title or favicon takes those of the other candidate.
+
+When rows for the root of the same origin are folded into one, such as `example.com` and
+`www.example.com`, the row that is kept takes the favicon and title of a folded row if it has none.
 
 ## Matching
 
@@ -163,7 +183,8 @@ constructs a bounded result list while preserving the verbatim action and limiti
 The current limits are soft:
 
 - At most four local navigation rows before deferred local rows.
-- At most three remote search rows before deferred remote rows.
+- At most three remote rows before deferred remote rows.
+- At most three past searches before deferred past searches. They do not count as remote rows.
 - At most two rows per origin for ordinary host queries.
 - At most one row per origin and five total rows for one- and two-character host queries.
 
@@ -192,6 +213,10 @@ for example:
 
 Title-only, folder, substring, previous-search, and remote suggestion matches are not automatic URL
 actions. The verbatim URL-or-search action remains available in every non-empty result list.
+
+When the typed text has no scheme but is taken for a web address, such as `setup.py`, the address
+is the verbatim action, and a search for the text follows it. That search is never selected
+automatically, and it merges with a remote suggestion of the same text.
 
 Automatic defaults use hysteresis during incremental refreshes. A challenger replaces the current
 default only when it exceeds the incumbent by both 10 percent and 100 relevance points. This avoids
@@ -239,8 +264,10 @@ An explicitly selected row remains selected across a refresh of the same generat
 with the same destination still exists. If it disappears, its preview is removed. Automatic
 selection is recalculated separately.
 
-Enter never waits for suggestions. If the displayed rows belong to an older query generation, the
-current input is immediately committed through normal URL-or-search resolution.
+Enter never waits for suggestions. If the displayed rows belong to an older query generation, Enter
+goes to the inline completion on display, since every key press checks that it still extends the
+text as typed. Without one, the current input is immediately committed through normal
+URL-or-search resolution. Either way, Enter goes where the field shows, however soon it is pressed.
 
 ## Persistence and deletion
 
@@ -271,8 +298,8 @@ Both native frontends render the same ordered suggestion list without source hea
 use a search icon. Local navigation rows use a favicon when available and otherwise a globe.
 Bookmarks receive a star badge.
 
-Matched portions of titles and URLs use shared match ranges from `LibWebView`, ensuring Qt and
-AppKit highlight the same text. The match uses both weight and brightness so it remains visible in
+Matched portions of titles and URLs use shared match ranges from `LibWebView`, ensuring the UI
+highlights the same text. The match uses both weight and brightness so it remains visible in
 dark and light themes.
 
 The popup displays at most six rows before scrolling. Rows with a title use two lines; URL-only and
@@ -291,14 +318,16 @@ enabled.
 
 The implementation has three main deterministic test layers:
 
-- `TestAutocompleteRanker` verifies matching, relevance components, eligibility, decay, and short
+- `TestAutocompleteRanker.cpp` verifies matching, relevance components, eligibility, decay, and short
   query behavior.
-- `TestAutocompleteMuxer` verifies destination merging, diversity, source limits, verbatim
+- `TestAutocompleteMuxer.cpp` verifies destination merging, diversity, source limits, verbatim
   preservation, and representative selection.
-- `TestOmnibox` drives the editing state machine with a scripted provider, covering stale delivery,
+- `TestOmnibox.cpp` drives the editing state machine with a scripted provider, covering stale delivery,
   completion acceptance and rejection, selection preservation, activation, and engagement recording.
 
-`TestAutocomplete` exercises the asynchronous integration with the application, service worker,
+These sources and the browser storage tests are part of `TestLibWebView`.
+
+The `TestAutocomplete` suite in `TestLibWebView` exercises the asynchronous integration with the application, service worker,
 bookmark updates, private-profile reads, and remote failure handling. History-store tests cover
 persisted ranking state, migrations, and deletion behavior.
 

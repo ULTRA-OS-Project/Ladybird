@@ -7,35 +7,20 @@
 
 #pragma once
 
+#include <AK/Optional.h>
 #include <AK/Utf16String.h>
 #include <LibGC/CellAllocator.h>
+#include <LibGC/Ptr.h>
 #include <LibJS/Export.h>
+#include <LibJS/Forward.h>
 #include <LibJS/Heap/Cell.h>
+#include <LibJS/Heap/EngineCell.h>
 
 namespace JS {
 
-class JS_API Symbol final : public Cell {
-    GC_CELL(Symbol, Cell);
-    GC_DECLARE_ALLOCATOR(Symbol);
-
+class JS_API Symbol final : public EngineCell {
 public:
-    [[nodiscard]] static GC::Ref<Symbol> create(VM&, Optional<Utf16String> description, bool is_global);
-
-    virtual ~Symbol() = default;
-
-    Optional<Utf16String> const& description() const { return m_description; }
-    bool is_global() const { return m_is_global; }
-
     Utf16String descriptive_string() const;
-    Optional<Utf16String> key() const;
-
-private:
-    virtual size_t external_memory_size() const override;
-
-    Symbol(Optional<Utf16String>, bool);
-
-    Optional<Utf16String> m_description;
-    bool m_is_global;
 };
 
 }

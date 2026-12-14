@@ -33,15 +33,14 @@
 #include <AK/BitCast.h>
 #include <AK/Noncopyable.h>
 #include <AK/ScopeGuard.h>
-#include <AK/Span.h>
 #include <AK/StdLibExtras.h>
 #include <AK/TypeCasts.h>
 #include <AK/Types.h>
+#include <AK/kmalloc.h>
 
 // BlockRuntime methods for Objective-C block closure support.
 extern "C" void* _Block_copy(void const*);
 extern "C" void _Block_release(void const*);
-extern "C" size_t Block_size(void const*);
 
 namespace AK {
 
@@ -63,9 +62,6 @@ inline constexpr bool HaveObjcArc = true;
 inline constexpr bool HaveObjcArc = false;
 #endif
 
-// validated in TestFunction.mm
-inline constexpr size_t block_layout_size = 32;
-
 }
 
 template<typename>
@@ -83,6 +79,8 @@ class Function<Out(In...)> {
     AK_MAKE_NONCOPYABLE(Function);
 
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     using FunctionType = Out(In...);
     using ReturnType = Out;
 
@@ -99,34 +97,25 @@ public:
         clear(false);
     }
 
-    [[nodiscard]] ReadonlyBytes raw_capture_range() const LIFETIME_BOUND
-    {
-        if (!m_size)
-            return {};
-        if (auto* wrapper = callable_wrapper())
-            return ReadonlyBytes { wrapper->raw_callable(), m_size };
-        return {};
-    }
-
     template<typename CallableType>
     Function(CallableType&& callable)
     requires((IsFunctionObject<CallableType> && IsCallableWithArguments<CallableType, Out, In...> && !IsSame<RemoveCVReference<CallableType>, Function>))
     {
-        init_with_callable(forward<CallableType>(callable), CallableKind::FunctionObject);
+        init_with_callable(forward<CallableType>(callable));
     }
 
     template<typename FunctionType>
     Function(FunctionType f)
     requires((IsFunctionPointer<FunctionType> && IsCallableWithArguments<RemovePointer<FunctionType>, Out, In...> && !IsSame<RemoveCVReference<FunctionType>, Function>))
     {
-        init_with_callable(move(f), CallableKind::FunctionPointer);
+        init_with_callable(move(f));
     }
 
     template<typename BlockType>
     Function(BlockType b)
     requires((IsBlockClosure<BlockType> && IsCallableWithArguments<BlockType, Out, In...>))
     {
-        init_with_callable(move(b), CallableKind::Block);
+        init_with_callable(move(b));
     }
 
     Function(Function&& other)
@@ -154,7 +143,7 @@ public:
     requires((IsFunctionObject<CallableType> && IsCallableWithArguments<CallableType, Out, In...>))
     {
         clear();
-        init_with_callable(forward<CallableType>(callable), CallableKind::FunctionObject);
+        init_with_callable(forward<CallableType>(callable));
         return *this;
     }
 
@@ -164,7 +153,7 @@ public:
     {
         clear();
         if (f)
-            init_with_callable(move(f), CallableKind::FunctionPointer);
+            init_with_callable(move(f));
         return *this;
     }
 
@@ -173,7 +162,7 @@ public:
     requires((IsBlockClosure<BlockType> && IsCallableWithArguments<BlockType, Out, In...>))
     {
         clear();
-        init_with_callable(static_cast<RemoveCVReference<BlockType>>(block), CallableKind::Block);
+        init_with_callable(static_cast<RemoveCVReference<BlockType>>(block));
         return *this;
     }
 
@@ -193,19 +182,14 @@ public:
     }
 
 private:
-    enum class CallableKind {
-        FunctionPointer,
-        FunctionObject,
-        Block,
-    };
-
     class CallableWrapperBase {
+        AK_ALLOC_WITH_KMALLOC;
+
     public:
         virtual ~CallableWrapperBase() = default;
         // Note: This is not const to allow storing mutable lambdas.
         virtual Out call(In...) = 0;
         virtual void init_and_swap(u8*, size_t) = 0;
-        virtual void const* raw_callable() const = 0;
     };
 
     template<typename CallableType>
@@ -239,14 +223,6 @@ private:
         {
             VERIFY(size >= sizeof(CallableWrapper));
             new (destination) CallableWrapper { move(m_callable) };
-        }
-
-        void const* raw_callable() const final override
-        {
-            if constexpr (IsBlockClosure<CallableType>)
-                return static_cast<u8 const*>(bridge_cast<void>(m_callable)) + Detail::block_layout_size;
-            else
-                return &m_callable;
         }
 
     private:
@@ -306,7 +282,7 @@ private:
     }
 
     template<typename Callable>
-    void init_with_callable(Callable&& callable, CallableKind callable_kind)
+    void init_with_callable(Callable&& callable)
     {
         if constexpr (alignof(Callable) > ExcessiveAlignmentThreshold && !AccommodateExcessiveAlignmentRequirements) {
             static_assert(
@@ -317,18 +293,13 @@ private:
         }
         VERIFY(m_call_nesting_level == 0);
         using WrapperType = CallableWrapper<Callable>;
-        if (callable_kind == CallableKind::FunctionObject)
-            m_size = sizeof(Callable);
-        else
-            m_size = 0;
-        if constexpr (IsBlockClosure<Callable>) {
-            auto block_size = Block_size(bridge_cast<void>(callable));
-            VERIFY(block_size >= Detail::block_layout_size);
-            m_size = block_size - Detail::block_layout_size;
-        }
-
         if constexpr (alignof(Callable) > inline_alignment || sizeof(WrapperType) > inline_capacity) {
-            *bit_cast<CallableWrapperBase**>(&m_storage) = new WrapperType(forward<Callable>(callable));
+            void* storage;
+            if constexpr (alignof(WrapperType) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+                storage = WrapperType::operator new(sizeof(WrapperType), std::align_val_t { alignof(WrapperType) });
+            else
+                storage = WrapperType::operator new(sizeof(WrapperType));
+            *bit_cast<CallableWrapperBase**>(&m_storage) = new (storage) WrapperType(forward<Callable>(callable));
             m_kind = FunctionKind::Outline;
         } else {
             static_assert(sizeof(WrapperType) <= inline_capacity);
@@ -350,7 +321,6 @@ private:
     {
         VERIFY(m_call_nesting_level == 0 && other.m_call_nesting_level == 0);
         auto* other_wrapper = other.callable_wrapper();
-        m_size = other.m_size;
         switch (other.m_kind) {
         case FunctionKind::NullPointer:
             break;
@@ -370,7 +340,6 @@ private:
         other.m_kind = FunctionKind::NullPointer;
     }
 
-    size_t m_size { 0 };
     FunctionKind m_kind { FunctionKind::NullPointer };
     bool m_deferred_clear { false };
     mutable Atomic<u16> m_call_nesting_level { 0 };

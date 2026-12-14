@@ -30,34 +30,6 @@
 
 namespace Unicode {
 
-DateTimeStyle date_time_style_from_string(Utf16View style)
-{
-    if (style == "full"sv)
-        return DateTimeStyle::Full;
-    if (style == "long"sv)
-        return DateTimeStyle::Long;
-    if (style == "medium"sv)
-        return DateTimeStyle::Medium;
-    if (style == "short"sv)
-        return DateTimeStyle::Short;
-    VERIFY_NOT_REACHED();
-}
-
-Utf16String date_time_style_to_string(DateTimeStyle style)
-{
-    switch (style) {
-    case DateTimeStyle::Full:
-        return "full"_utf16;
-    case DateTimeStyle::Long:
-        return "long"_utf16;
-    case DateTimeStyle::Medium:
-        return "medium"_utf16;
-    case DateTimeStyle::Short:
-        return "short"_utf16;
-    }
-    VERIFY_NOT_REACHED();
-}
-
 static constexpr icu::DateFormat::EStyle icu_date_time_style(DateTimeStyle style)
 {
     switch (style) {
@@ -73,43 +45,19 @@ static constexpr icu::DateFormat::EStyle icu_date_time_style(DateTimeStyle style
     VERIFY_NOT_REACHED();
 }
 
-HourCycle hour_cycle_from_string(Utf16View hour_cycle)
-{
-    if (hour_cycle == "h11"sv)
-        return HourCycle::H11;
-    if (hour_cycle == "h12"sv)
-        return HourCycle::H12;
-    if (hour_cycle == "h23"sv)
-        return HourCycle::H23;
-    if (hour_cycle == "h24"sv)
-        return HourCycle::H24;
-    VERIFY_NOT_REACHED();
-}
-
-Utf16String hour_cycle_to_string(HourCycle hour_cycle)
-{
-    switch (hour_cycle) {
-    case HourCycle::H11:
-        return "h11"_utf16;
-    case HourCycle::H12:
-        return "h12"_utf16;
-    case HourCycle::H23:
-        return "h23"_utf16;
-    case HourCycle::H24:
-        return "h24"_utf16;
-    }
-    VERIFY_NOT_REACHED();
-}
-
 Optional<HourCycle> default_hour_cycle(Utf16View locale)
 {
     UErrorCode status = U_ZERO_ERROR;
 
-    auto locale_data = LocaleData::for_locale(locale.bytes());
+    auto locale_data = LocaleData::for_locale(locale);
     if (!locale_data.has_value())
         return {};
 
-    auto hour_cycle = locale_data->date_time_pattern_generator().getDefaultHourCycle(status);
+    auto pattern_generator = locale_data->date_time_pattern_generator();
+    if (!pattern_generator.has_value())
+        return {};
+
+    auto hour_cycle = pattern_generator->getDefaultHourCycle(status);
     if (icu_failure(status))
         return {};
 
@@ -142,54 +90,6 @@ static constexpr char icu_hour_cycle(Optional<HourCycle> const& hour_cycle, Opti
         return 'H';
     case HourCycle::H24:
         return 'k';
-    }
-    VERIFY_NOT_REACHED();
-}
-
-CalendarPatternStyle calendar_pattern_style_from_string(Utf16View style)
-{
-    if (style == "narrow"sv)
-        return CalendarPatternStyle::Narrow;
-    if (style == "short"sv)
-        return CalendarPatternStyle::Short;
-    if (style == "long"sv)
-        return CalendarPatternStyle::Long;
-    if (style == "numeric"sv)
-        return CalendarPatternStyle::Numeric;
-    if (style == "2-digit"sv)
-        return CalendarPatternStyle::TwoDigit;
-    if (style == "shortOffset"sv)
-        return CalendarPatternStyle::ShortOffset;
-    if (style == "longOffset"sv)
-        return CalendarPatternStyle::LongOffset;
-    if (style == "shortGeneric"sv)
-        return CalendarPatternStyle::ShortGeneric;
-    if (style == "longGeneric"sv)
-        return CalendarPatternStyle::LongGeneric;
-    VERIFY_NOT_REACHED();
-}
-
-Utf16String calendar_pattern_style_to_string(CalendarPatternStyle style)
-{
-    switch (style) {
-    case CalendarPatternStyle::Narrow:
-        return "narrow"_utf16;
-    case CalendarPatternStyle::Short:
-        return "short"_utf16;
-    case CalendarPatternStyle::Long:
-        return "long"_utf16;
-    case CalendarPatternStyle::Numeric:
-        return "numeric"_utf16;
-    case CalendarPatternStyle::TwoDigit:
-        return "2-digit"_utf16;
-    case CalendarPatternStyle::ShortOffset:
-        return "shortOffset"_utf16;
-    case CalendarPatternStyle::LongOffset:
-        return "longOffset"_utf16;
-    case CalendarPatternStyle::ShortGeneric:
-        return "shortGeneric"_utf16;
-    case CalendarPatternStyle::LongGeneric:
-        return "longGeneric"_utf16;
     }
     VERIFY_NOT_REACHED();
 }
@@ -501,39 +401,6 @@ CalendarPattern CalendarPattern::create_from_pattern(String pattern)
     return format;
 }
 
-template<typename T, typename GetRegionalValues>
-static T find_regional_values_for_locale(StringView locale, GetRegionalValues&& get_regional_values)
-{
-    auto has_value = [](auto const& container) {
-        if constexpr (requires { container.has_value(); })
-            return container.has_value();
-        else
-            return !container.is_empty();
-    };
-
-    if (auto regional_values = get_regional_values(locale); has_value(regional_values))
-        return regional_values;
-
-    auto return_default_values = [&]() { return get_regional_values("001"sv); };
-
-    auto language = parse_unicode_language_id(locale);
-    if (!language.has_value())
-        return return_default_values();
-
-    if (!language->region.has_value()) {
-        if (auto maximized = add_likely_subtags(language->to_utf16_string()); maximized.has_value())
-            language = parse_unicode_language_id(maximized->utf16_view());
-    }
-
-    if (!language.has_value() || !language->region.has_value())
-        return return_default_values();
-
-    if (auto regional_values = get_regional_values(*language->region); has_value(regional_values))
-        return regional_values;
-
-    return return_default_values();
-}
-
 // ICU does not contain a field enumeration for "literal" partitions. Define a custom field so that we may provide a
 // type for those partitions.
 static constexpr i32 LITERAL_FIELD = -1;
@@ -672,7 +539,7 @@ static bool is_formatted_range_actually_a_range(icu::FormattedDateInterval const
 
 class DateTimeFormatImpl : public DateTimeFormat {
 public:
-    DateTimeFormatImpl(icu::Locale& locale, icu::UnicodeString const& pattern, Utf16View time_zone_identifier, NonnullOwnPtr<icu::SimpleDateFormat> formatter)
+    DateTimeFormatImpl(icu::Locale const& locale, icu::UnicodeString const& pattern, Utf16View time_zone_identifier, NonnullOwnPtr<icu::SimpleDateFormat> formatter)
         : m_locale(locale)
         , m_pattern(CalendarPattern::create_from_pattern(icu_string_to_string(pattern)))
         , m_formatter(move(formatter))
@@ -875,7 +742,7 @@ private:
         }
     }
 
-    icu::Locale& m_locale;
+    icu::Locale m_locale;
     CalendarPattern m_pattern;
 
     NonnullOwnPtr<icu::SimpleDateFormat> m_formatter;
@@ -892,21 +759,20 @@ NonnullOwnPtr<DateTimeFormat> DateTimeFormat::create_for_date_and_time_style(
 {
     UErrorCode status = U_ZERO_ERROR;
 
-    auto locale_data = LocaleData::for_locale(locale.bytes());
-    VERIFY(locale_data.has_value());
+    auto& locale_data = LocaleData::for_locale_or_default(locale);
 
     auto formatter = adopt_own(*as<icu::SimpleDateFormat>([&]() {
         if (date_style.has_value() && time_style.has_value()) {
             return icu::DateFormat::createDateTimeInstance(
-                icu_date_time_style(*date_style), icu_date_time_style(*time_style), locale_data->locale());
+                icu_date_time_style(*date_style), icu_date_time_style(*time_style), locale_data.locale());
         }
         if (date_style.has_value()) {
             return icu::DateFormat::createDateInstance(
-                icu_date_time_style(*date_style), locale_data->locale());
+                icu_date_time_style(*date_style), locale_data.locale());
         }
         if (time_style.has_value()) {
             return icu::DateFormat::createTimeInstance(
-                icu_date_time_style(*time_style), locale_data->locale());
+                icu_date_time_style(*time_style), locale_data.locale());
         }
         VERIFY_NOT_REACHED();
     }()));
@@ -918,16 +784,16 @@ NonnullOwnPtr<DateTimeFormat> DateTimeFormat::create_for_date_and_time_style(
     verify_icu_success(status);
 
     if (apply_hour_cycle_to_skeleton(skeleton, hour_cycle, hour12)) {
-        pattern = locale_data->date_time_pattern_generator().getBestPattern(skeleton, UDATPG_MATCH_ALL_FIELDS_LENGTH, status);
+        pattern = locale_data.date_time_pattern_generator()->getBestPattern(skeleton, UDATPG_MATCH_ALL_FIELDS_LENGTH, status);
         verify_icu_success(status);
 
         apply_hour_cycle_to_skeleton(pattern, hour_cycle, hour12);
 
-        formatter = adopt_own(*new icu::SimpleDateFormat(pattern, locale_data->locale(), status));
+        formatter = adopt_own(*new icu::SimpleDateFormat(pattern, locale_data.locale(), status));
         verify_icu_success(status);
     }
 
-    return adopt_own(*new DateTimeFormatImpl(locale_data->locale(), pattern, time_zone_identifier, move(formatter)));
+    return adopt_own(*new DateTimeFormatImpl(locale_data.locale(), pattern, time_zone_identifier, move(formatter)));
 }
 
 NonnullOwnPtr<DateTimeFormat> DateTimeFormat::create_for_pattern_options(
@@ -937,8 +803,7 @@ NonnullOwnPtr<DateTimeFormat> DateTimeFormat::create_for_pattern_options(
 {
     UErrorCode status = U_ZERO_ERROR;
 
-    auto locale_data = LocaleData::for_locale(locale.bytes());
-    VERIFY(locale_data.has_value());
+    auto& locale_data = LocaleData::for_locale_or_default(locale);
 
     icu::UnicodeString pattern;
 
@@ -946,16 +811,16 @@ NonnullOwnPtr<DateTimeFormat> DateTimeFormat::create_for_pattern_options(
         pattern = icu_string(*options.pattern);
     } else {
         auto skeleton = icu_string(options.to_pattern());
-        pattern = locale_data->date_time_pattern_generator().getBestPattern(skeleton, UDATPG_MATCH_ALL_FIELDS_LENGTH, status);
+        pattern = locale_data.date_time_pattern_generator()->getBestPattern(skeleton, UDATPG_MATCH_ALL_FIELDS_LENGTH, status);
         verify_icu_success(status);
     }
 
     apply_hour_cycle_to_skeleton(pattern, options.hour_cycle, {});
 
-    auto formatter = adopt_own(*new icu::SimpleDateFormat(pattern, locale_data->locale(), status));
+    auto formatter = adopt_own(*new icu::SimpleDateFormat(pattern, locale_data.locale(), status));
     verify_icu_success(status);
 
-    return adopt_own(*new DateTimeFormatImpl(locale_data->locale(), pattern, time_zone_identifier, move(formatter)));
+    return adopt_own(*new DateTimeFormatImpl(locale_data.locale(), pattern, time_zone_identifier, move(formatter)));
 }
 
 static constexpr Weekday icu_calendar_day_to_weekday(UCalendarDaysOfWeek day)
@@ -983,7 +848,7 @@ WeekInfo week_info_of_locale(Utf16View locale)
 {
     UErrorCode status = U_ZERO_ERROR;
 
-    auto locale_data = LocaleData::for_locale(locale.bytes());
+    auto locale_data = LocaleData::for_locale(locale);
     if (!locale_data.has_value())
         return {};
 

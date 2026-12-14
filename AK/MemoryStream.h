@@ -106,9 +106,6 @@ public:
     AllocatingMemoryStream() = default;
     ~AllocatingMemoryStream();
 
-    void peek_some(Bytes) const;
-    ReadonlyBytes peek_some_contiguous() const;
-
     virtual ErrorOr<Bytes> read_some(Bytes) override;
     virtual ErrorOr<size_t> write_some(ReadonlyBytes) override;
     virtual ErrorOr<void> discard(size_t) override;
@@ -122,6 +119,8 @@ public:
 
 private:
     struct Chunk {
+        AK_ALLOC_WITH_KMALLOC;
+
         // User-provided default ctor so `new Chunk()` does not zero-init the data array.
         Chunk() { }
 

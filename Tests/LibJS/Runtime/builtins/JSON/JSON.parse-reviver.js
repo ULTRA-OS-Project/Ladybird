@@ -29,6 +29,14 @@ test("reviver context preserves non-ASCII source text", () => {
     expect(sources).toEqual(['"é"', '"\\u00e9"', '"😀"']);
 });
 
+test("reviver context preserves source text around lone surrogates", () => {
+    const sources = [];
+    JSON.parse('["é", "\uD800", "日\uDC00本", 2]', function (key, value, context) {
+        if (key !== "") sources.push(context.source);
+    });
+    expect(sources).toEqual(['"é"', '"\uD800"', '"日\uDC00本"', "2"]);
+});
+
 test("reviver context has no source for forward-modified values", () => {
     const result = JSON.parse("[1, 2]", function (key, value, { source }) {
         if (key === "0") this[1] = { injected: true };
@@ -36,4 +44,16 @@ test("reviver context has no source for forward-modified values", () => {
         return this[key];
     });
     expect(result).toEqual([1, { injected: true }]);
+});
+
+test("reviver that inserts a deeply nested value throws instead of exhausting the stack", () => {
+    let replacement = {};
+    for (let i = 0; i < 1000000; ++i) replacement = { child: replacement };
+
+    expect(() => {
+        JSON.parse("[0, 0]", function (key, value) {
+            if (key === "0") this[1] = replacement;
+            return value;
+        });
+    }).toThrowWithMessage(InternalError, "Call stack size limit exceeded");
 });

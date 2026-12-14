@@ -1,91 +1,86 @@
+add_subdirectory("test-web")
+
+if (BUILD_TESTING AND NOT WIN32)
+    ladybird_python_test(test-webdriver-http-error-responses.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-devtools-module-environment.py ARGS $<TARGET_FILE:ladybird>)
+    ladybird_python_test(test-devtools-indexed-db-records.py ARGS $<TARGET_FILE:ladybird>)
+endif()
+
+if (BUILD_BROWSER_TESTS_ONLY)
+    return()
+endif()
+
+ladybird_test_suite(LibWeb)
+
 set(TEST_SOURCES
+    TestBlobBytes.cpp
+    TestCSSDecodeBytes.cpp
     TestCSSIDSpeed.cpp
-    TestAccumulatedVisualContext.cpp
-    TestContentBlocker.cpp
-    TestControlMessageQueue.cpp
-    TestCSSInheritedProperty.cpp
-    TestCSSPixels.cpp
-    TestCSSStyleSheetInvalidation.cpp
-    TestCSSSyntaxParser.cpp
-    TestCSSTokenizer.cpp
-    TestCSSTokenStream.cpp
-    TestDisplayListDamage.cpp
+    TestCSSPropertyList.cpp
+    TestEventLoop.cpp
+    TestFaviconDecoding.cpp
+    TestFetchAlgorithms.cpp
+    TestFetchBodyStream.cpp
+    TestFetchController.cpp
+    TestFetchControllerRegistry.cpp
     TestFetchResponse.cpp
+    TestFetchTaskDestination.cpp
     TestFetchURL.cpp
+    TestHighResolutionTime.cpp
     TestHTMLTokenizer.cpp
     TestImageData.cpp
-    TestMicrosyntax.cpp
+    TestInlineStyle.cpp
+    TestLoaderConfig.cpp
     TestMimeSniff.cpp
     TestNumbers.cpp
-    TestPage.cpp
-    TestRefCountedTreeNode.cpp
     TestSecureContexts.cpp
     TestSessionHistoryEntry.cpp
+    TestSharedCompiledStyleSheet.cpp
     TestSimpleRealm.cpp
-    TestSmoothScrollAnimation.cpp
     TestSourceHighlighter.cpp
-    TestStructuredSerializeCorpus.cpp
-    TestStructuredSerializeDurability.cpp
-    TestStructuredSerializeFormat.cpp
-    TestStructuredSerializeHardening.cpp
-    TestStrings.cpp
-    TestWrapperWorld.cpp
-    TestWorldCallback.cpp
+    TestStyleEngineBridge.cpp
     TestWindowProxyWorld.cpp
+    TestWorldCallback.cpp
+    TestWrapperWorld.cpp
 )
 
 if (NOT WIN32)
     list(APPEND TEST_SOURCES
-        TestStyleValueEquality.cpp
+        # These call Rust FFI symbols directly, which the lagom-web DLL does not export.
+        TestCSSSyntaxParser.cpp
+        TestLengthAbsolutizeParity.cpp
+        TestStylePropertyMetadataParity.cpp
+        TestStructuredSerializeCorpus.cpp
+        TestStructuredSerializeDurability.cpp
+        TestStructuredSerializeFormat.cpp
+        TestStructuredSerializeHardening.cpp
+        TestStructuredSerializeSharedArrayBuffer.cpp
     )
 endif()
 
-foreach(source IN LISTS TEST_SOURCES)
-    set(test_libraries LibWeb)
-    if (source STREQUAL "TestSimpleRealm.cpp")
-        list(APPEND test_libraries LibGC LibJS)
-    endif()
-    ladybird_test("${source}" LibWeb LIBS ${test_libraries})
-endforeach()
-
-ladybird_utility(css-tokenizer SOURCES css-tokenizer.cpp LIBS LibFileSystem LibMain LibWeb)
-
-target_link_libraries(TestContentBlocker PRIVATE LibURL)
-target_link_libraries(TestControlMessageQueue PRIVATE LibSync)
-target_link_libraries(TestDisplayListDamage PRIVATE LibGfx)
-target_link_libraries(TestFetchResponse PRIVATE LibGC LibHTTP LibJS LibRequests LibURL)
-target_link_libraries(TestFetchURL PRIVATE LibURL)
-target_link_libraries(TestAccumulatedVisualContext PRIVATE LibGfx)
-target_link_libraries(TestImageData PRIVATE LibGC LibJS)
-target_link_libraries(TestPage PRIVATE LibGC LibJS)
-target_link_libraries(TestStructuredSerializeCorpus PRIVATE LibGC LibJS LibCrypto LibGfx LibIPC)
-target_link_libraries(TestStructuredSerializeDurability PRIVATE LibGC LibJS LibCrypto LibGfx LibIPC)
-target_link_libraries(TestStructuredSerializeFormat PRIVATE LibGC LibJS LibCrypto LibGfx LibIPC)
-target_link_libraries(TestStructuredSerializeHardening PRIVATE LibGC LibJS LibCrypto LibGfx LibIPC)
-target_link_libraries(TestSecureContexts PRIVATE LibURL)
-target_link_libraries(TestSessionHistoryEntry PRIVATE LibJS LibURL)
-target_link_libraries(TestSourceHighlighter PRIVATE LibURL LibWebView)
-target_link_libraries(TestWrapperWorld PRIVATE LibGC LibJS LibURL)
-target_sources(TestWorldCallback PRIVATE
-    ${ladybird_SOURCE_DIR}/Libraries/LibWeb/DOM/IDLEventListener.cpp
-    ${ladybird_SOURCE_DIR}/Libraries/LibWeb/WebIDL/CallbackType.cpp
+target_sources(TestLibWeb PRIVATE
+    ${TEST_SOURCES}
+    ${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/DOM/IDLEventListener.cpp
+    ${LADYBIRD_SOURCE_DIR}/Libraries/LibWeb/WebIDL/CallbackType.cpp
 )
-target_link_libraries(TestWorldCallback PRIVATE LibGC LibJS LibWeb)
-target_sources(TestWindowProxyWorld PRIVATE
-    ${ladybird_SOURCE_DIR}/Libraries/LibWeb/DOM/IDLEventListener.cpp
-    ${ladybird_SOURCE_DIR}/Libraries/LibWeb/WebIDL/CallbackType.cpp
-)
-target_link_libraries(TestWindowProxyWorld PRIVATE LibGC LibJS LibWeb)
+target_link_libraries(TestLibWeb PRIVATE LibCompositing LibCrypto LibFileSystem LibGC LibGfx LibHTTP LibIPC LibJS LibRequests LibThreading LibURL LibWeb LibWebCommon LibWebView)
 
-if (NOT WIN32)
-    add_custom_target(test-css-tokenizer ALL DEPENDS css-tokenizer "${CMAKE_BINARY_DIR}/bin/test-css-tokenizer")
-    add_custom_command(
-        OUTPUT "${CMAKE_BINARY_DIR}/bin/test-css-tokenizer"
-        COMMAND "${CMAKE_COMMAND}" -E copy "${ladybird_SOURCE_DIR}/Tests/LibWeb/test-css-tokenizer.py" "${CMAKE_BINARY_DIR}/bin/test-css-tokenizer"
-        DEPENDS "${ladybird_SOURCE_DIR}/Tests/LibWeb/test-css-tokenizer.py"
-    )
-    add_test(NAME test-css-tokenizer COMMAND "${CMAKE_BINARY_DIR}/bin/test-css-tokenizer")
-    set_tests_properties(test-css-tokenizer PROPERTIES ENVIRONMENT LADYBIRD_SOURCE_DIR=${LADYBIRD_SOURCE_DIR})
+# NB: This one needs a process of its own: its agents must not share one with the persistent main-thread VM of the suite.
+ladybird_test(TestAgentThreads.cpp LibWeb LIBS LibCore LibGC LibGfx LibIPC LibJS LibThreading LibURL LibWeb LibWebCommon)
+
+# The check reads the symbols of the build's objects with nm, which can't see into an LTO build's bitcode objects and
+# isn't the toolchain's symbol reader on Windows.
+if (BUILD_TESTING AND NOT WIN32 AND NOT CMAKE_INTERPROCEDURAL_OPTIMIZATION)
+    ladybird_python_test("${LADYBIRD_SOURCE_DIR}/Meta/check-dead-rust-exports.py"
+        NAME TestDeadRustExports
+        ARGS
+            --nm ${CMAKE_NM}
+            --compile-commands ${CMAKE_BINARY_DIR}/compile_commands.json
+            --source-root ${LADYBIRD_SOURCE_DIR}
+            $<TARGET_FILE:libweb_bindings_rust>
+            $<TARGET_FILE:libweb_content_blocker_rust>)
 endif()
 
-add_subdirectory("test-web")
+
+add_subdirectory("AccessibilityBridge")
+add_subdirectory("AccessibilityBridgeMac")

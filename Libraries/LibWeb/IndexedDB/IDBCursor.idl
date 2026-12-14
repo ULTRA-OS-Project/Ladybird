@@ -1,6 +1,6 @@
-[Exposed=(Window,Worker)]
+[Exposed=(Window,Worker), ImplementedIn=Rust]
 interface IDBCursor {
-    [ImplementedAs=source_handle] readonly attribute (IDBObjectStore or IDBIndex) source;
+    readonly attribute (IDBObjectStore or IDBIndex) source;
     readonly attribute IDBCursorDirection direction;
     [NeedsCallerRealm] readonly attribute any key;
     [NeedsCallerRealm] readonly attribute any primaryKey;

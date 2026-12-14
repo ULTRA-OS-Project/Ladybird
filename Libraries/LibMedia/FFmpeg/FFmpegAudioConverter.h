@@ -7,10 +7,10 @@
 #pragma once
 
 #include <AK/Vector.h>
+#include <LibAudio/SampleSpecification.h>
 #include <LibMedia/Audio/AudioConverter.h>
-#include <LibMedia/Audio/SampleSpecification.h>
 #include <LibMedia/Export.h>
-#include <LibMedia/FFmpeg/FFmpegForward.h>
+#include <LibMediaCodecs/FFmpeg/FFmpegForward.h>
 
 namespace Media::FFmpeg {
 
@@ -19,6 +19,8 @@ class MEDIA_API FFmpegAudioConverter final : public Audio::AudioConverter {
     AK_MAKE_NONMOVABLE(FFmpegAudioConverter);
 
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     static ErrorOr<NonnullOwnPtr<FFmpegAudioConverter>> try_create();
     virtual ErrorOr<void> set_output_sample_specification(Audio::SampleSpecification) override;
     virtual ErrorOr<void> push_block(AudioBlock const&) override;
@@ -50,6 +52,7 @@ private:
     size_t m_buffered_frame_count { 0 };
     size_t m_buffered_frame_offset { 0 };
     AK::Duration m_converted_media_time_end;
+    AK::Duration m_input_media_time_end;
     bool m_end_of_stream { false };
 };
 

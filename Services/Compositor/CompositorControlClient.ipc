@@ -1,9 +1,9 @@
-#include <LibGfx/Rect.h>
-#include <LibGfx/SharedImage.h>
-#include <LibWeb/Compositor/Types.h>
+#include <LibGfx/DrmRenderNode.h>
+#include <LibGfx/GpuDeviceIdentity.h>
 
 endpoint CompositorControlClient
 {
-    did_allocate_backing_stores(Web::Compositor::CompositorContextId context_id, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage> backing_stores) =|
-    did_present_frame(Web::Compositor::CompositorContextId context_id, Gfx::IntRect content_rect, Gfx::IntRect damage_rect, i32 bitmap_id) =|
+    // Sent once at startup: the GPU that decoders must output to for their frames to be shown without a copy, and the
+    // render node through which other processes reach it, where the system has them.
+    gpu_device_reported(Optional<Gfx::GpuDeviceIdentity> identity, Optional<Gfx::DrmRenderNode> render_node) =|
 }

@@ -6,20 +6,21 @@
 from typing import Optional
 from typing import TextIO
 
-from Generators.libweb_bindings.arguments import write_operation_parameter_conversions
 from Generators.libweb_bindings.context import GenerationContext
 from Generators.libweb_bindings.cpp_types import fully_qualified_name_for_interface
-from Generators.libweb_bindings.cpp_types import idl_identifier_cpp_name
 from Generators.libweb_bindings.cpp_types import idl_implementation_cpp_name
-from Generators.libweb_bindings.cpp_types import implementation_header_for_interface
-from Generators.libweb_bindings.extended_attributes import wrap_with_ce_reactions
 from Generators.libweb_bindings.includes import GeneratedIncludes
-from Generators.libweb_bindings.realms import member_realm_expr
+from Generators.libweb_bindings.rust_types import is_member_implemented_in_rust
+from Generators.libweb_bindings.rust_types import rust_member_definition_entry_point
+from Generators.libweb_bindings.rust_types import without_rust_bindings
 from Generators.libweb_bindings.to_idl_value import to_idl_value
 from Generators.libweb_bindings.to_js_value import to_javascript_value
+from Generators.libweb_bindings.to_js_value import wrap_object_expression
+from Generators.libweb_bindings.wrappers import interface_and_inherited_interfaces
+from Generators.libweb_bindings.wrappers import wrapper_name
+from Utils.utils import title_case_to_snake_case
 from Utils.webidl_parser import IDLType
 from Utils.webidl_parser import Interface
-from Utils.webidl_parser import OperationParameter
 from Utils.webidl_parser import SpecialOperation
 
 SPECIAL_NAMED_PROPERTY_VALUE_INTERFACES = (
@@ -49,23 +50,150 @@ def interface_supports_named_properties(interface: Interface) -> bool:
     return interface.named_property_getter is not None and "Global" in interface.extended_attributes
 
 
-def write_legacy_platform_object_hook_declarations(out: TextIO, interface: Interface) -> None:
+INDEXED_PROPERTY_SETTER_FUNCTIONS = (
+    "set_value_of_new_indexed_property",
+    "set_value_of_existing_indexed_property",
+    "set_value_of_indexed_property",
+)
+
+NAMED_PROPERTY_SETTER_FUNCTIONS = (
+    "set_value_of_new_named_property",
+    "set_value_of_existing_named_property",
+    "set_value_of_named_property",
+)
+
+# The functions of LegacyPlatformObjectInfo (LibWeb/Bindings/PlatformObject.h), in declaration order.
+LEGACY_PLATFORM_OBJECT_INFO_FUNCTIONS = (
+    ("item_value", "named_item_value")
+    + INDEXED_PROPERTY_SETTER_FUNCTIONS
+    + NAMED_PROPERTY_SETTER_FUNCTIONS
+    + ("delete_value",)
+)
+
+
+def legacy_platform_object_function_name(interface: Interface, function: str) -> str:
+    return f"{wrapper_name(interface)}_{function}"
+
+
+def legacy_platform_object_function_signature(interface: Interface, function: str) -> str:
+    """The signature of the function of LegacyPlatformObjectInfo (LibWeb/Bindings/PlatformObject.h), which the internal
+    methods of legacy platform objects in the Rust bindings call."""
+    name = legacy_platform_object_function_name(interface, function)
+    if function == "item_value":
+        return f"bool {name}(JSObject* abi_wrapper, u32 index, JSValue* value)"
+    if function == "named_item_value":
+        return f"bool {name}(JSObject* abi_wrapper, FlatPtr name, JSValue* value)"
+    if function in INDEXED_PROPERTY_SETTER_FUNCTIONS:
+        return f"JSCompletion {name}(JSObject* abi_wrapper, u32 index, JSValue value)"
+    if function in NAMED_PROPERTY_SETTER_FUNCTIONS:
+        return f"JSCompletion {name}(JSObject* abi_wrapper, FlatPtr name, JSValue value)"
+    if function == "delete_value":
+        return f"JSCompletion {name}(JSObject* abi_wrapper, FlatPtr name)"
+    raise RuntimeError(f"Unknown legacy platform object function '{function}'")
+
+
+def legacy_platform_object_steps_signature(interface: Interface, function: str) -> str:
+    """The signature of the steps of a function of LegacyPlatformObjectInfo, which take and return LibJS types."""
+    name = f"{legacy_platform_object_function_name(interface, function)}_steps"
+    if function == "item_value":
+        return f"static Optional<JS::Value> {name}(JS::HostObject const& wrapper, [[maybe_unused]] WrapperWorld& wrapper_world, JS::Realm& realm, size_t index)"
+    if function == "named_item_value":
+        return f"static JS::Value {name}(JS::HostObject const& wrapper, [[maybe_unused]] WrapperWorld& wrapper_world, JS::Realm& realm, Utf16FlyString const& name)"
+    if function in INDEXED_PROPERTY_SETTER_FUNCTIONS:
+        return f"static WebIDL::ExceptionOr<void> {name}(JS::HostObject& wrapper, [[maybe_unused]] JS::Realm& realm, u32 index, JS::Value value)"
+    if function in NAMED_PROPERTY_SETTER_FUNCTIONS:
+        return f"static WebIDL::ExceptionOr<void> {name}(JS::HostObject& wrapper, JS::Realm& realm, Utf16FlyString const& name, JS::Value value)"
+    if function == "delete_value":
+        # NB: The steps return false if they indicated that the deletion failed.
+        return f"static WebIDL::ExceptionOr<bool> {name}(JS::HostObject& wrapper, Utf16FlyString const& name)"
+    raise RuntimeError(f"Unknown legacy platform object function '{function}'")
+
+
+def write_legacy_platform_object_function(
+    out: TextIO, includes: GeneratedIncludes, interface: Interface, function: str
+) -> None:
+    """The function of LegacyPlatformObjectInfo, which runs the steps that the generator wrote before it."""
+    includes.add("LibJS/HostClassBuilder.h")
+    includes.add("LibWeb/Bindings/WrapperWorld.h")
+    steps = f"{legacy_platform_object_function_name(interface, function)}_steps"
+    signature = legacy_platform_object_function_signature(interface, function)
+    if function in ("item_value", "named_item_value"):
+        wrapper = "    auto const& wrapper = static_cast<JS::HostObject const&>(*JS::HostABI::object_from_abi(abi_wrapper));\n"
+    else:
+        wrapper = "    auto& wrapper = static_cast<JS::HostObject&>(*JS::HostABI::object_from_abi(abi_wrapper));\n"
+    wrapper += "    auto& realm = wrapper.shape().realm();\n"
+    if function == "item_value":
+        body = f"""    auto item_value = {steps}(wrapper, host_defined_wrapper_world(realm), realm, index);
+    if (!item_value.has_value())
+        return false;
+    *value = JS::HostABI::value_to_abi(*item_value);
+    return true;
+"""
+    elif function == "named_item_value":
+        body = f"""    LentUtf16FlyString lent_name {{ name }};
+    *value = JS::HostABI::value_to_abi({steps}(wrapper, host_defined_wrapper_world(realm), realm, *lent_name));
+    return true;
+"""
+    elif function in INDEXED_PROPERTY_SETTER_FUNCTIONS:
+        includes.add("LibWeb/WebIDL/ExceptionOrUtils.h")
+        body = f"""    return JS::HostABI::completion_to_abi(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {steps}(wrapper, realm, index, JS::HostABI::value_from_abi(value)); }}));
+"""
+    elif function in NAMED_PROPERTY_SETTER_FUNCTIONS:
+        includes.add("LibWeb/WebIDL/ExceptionOrUtils.h")
+        body = f"""    LentUtf16FlyString lent_name {{ name }};
+    return JS::HostABI::completion_to_abi(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {steps}(wrapper, realm, *lent_name, JS::HostABI::value_from_abi(value)); }}));
+"""
+    else:
+        includes.add("LibWeb/WebIDL/ExceptionOrUtils.h")
+        body = f"""    LentUtf16FlyString lent_name {{ name }};
+    auto deleted = WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {steps}(wrapper, *lent_name); }});
+    if (deleted.is_error())
+        return JS::HostABI::throw_completion_to_abi(deleted.error_value());
+    return JS::HostABI::normal_completion_to_abi(JS::HostABI::value_to_abi(JS::Value(deleted.value())));
+"""
+    out.write(f"{signature}\n{{\n{wrapper}{body}}}\n\n")
+
+
+def interface_declares_named_item_value(interface: Interface) -> bool:
+    return (
+        named_property_getter_call(interface) is not None
+        or interface.name in SPECIAL_NAMED_PROPERTY_VALUE_INTERFACES
+        or interface.name == "Document"
+    )
+
+
+def legacy_platform_object_functions_declared_by(interface: Interface) -> list[str]:
+    functions = []
     if indexed_property_getter_call(interface) is not None:
-        out.write("    virtual Optional<JS::Value> item_value(WrapperWorld&, JS::Realm&, size_t) const override;\n")
-    if named_property_getter_call(interface) is not None or interface.name in SPECIAL_NAMED_PROPERTY_VALUE_INTERFACES:
-        out.write(
-            "    virtual JS::Value named_item_value(WrapperWorld&, JS::Realm&, Utf16FlyString const&) const override;\n"
-        )
-    for hook_name in indexed_property_setter_hook_names(interface):
-        out.write(f"    virtual WebIDL::ExceptionOr<void> {hook_name}(JS::Realm&, u32, JS::Value) override;\n")
-    for hook_name in named_property_setter_hook_names(interface):
-        out.write(
-            f"    virtual WebIDL::ExceptionOr<void> {hook_name}(JS::Realm&, Utf16FlyString const&, JS::Value) override;\n"
-        )
+        functions.append("item_value")
+    if interface_declares_named_item_value(interface):
+        functions.append("named_item_value")
+    functions += indexed_property_setter_hook_names(interface)
+    functions += named_property_setter_hook_names(interface)
     if interface.named_property_deleter is not None:
-        out.write(
-            "    virtual WebIDL::ExceptionOr<NamedPropertyDeletionResult> delete_value(Utf16FlyString const&) override;\n"
-        )
+        functions.append("delete_value")
+    return functions
+
+
+# The functions of a wrapper's LegacyPlatformObjectInfo, mapped to the function of the nearest interface in its
+# inheritance chain that declares them.
+def legacy_platform_object_info_functions(context: GenerationContext, interface: Interface) -> dict[str, str]:
+    functions: dict[str, str] = {}
+    for interface_in_chain in interface_and_inherited_interfaces(context, interface):
+        for function in legacy_platform_object_functions_declared_by(interface_in_chain):
+            functions.setdefault(function, legacy_platform_object_function_name(interface_in_chain, function))
+    return {
+        function: functions[function] for function in LEGACY_PLATFORM_OBJECT_INFO_FUNCTIONS if function in functions
+    }
+
+
+def write_legacy_platform_object_function_declarations(out: TextIO, interface: Interface) -> None:
+    functions = legacy_platform_object_functions_declared_by(interface)
+    for function in functions:
+        declaration = legacy_platform_object_function_signature(interface, function).replace("[[maybe_unused]] ", "")
+        out.write(f"{declaration};\n")
+    if functions:
+        out.write("\n")
 
 
 def indexed_property_index_argument(operation: SpecialOperation) -> str:
@@ -91,9 +219,15 @@ def indexed_property_getter_call(interface: Interface) -> Optional[str]:
         "CSSUnparsedValue": "token_at",
         "CSSKeyframesRule": "item",
     }
+    # NB: HTMLFormElement is a shell, whose indexed properties a free function in HTMLFormElementInlines.h finds.
+    if interface.name == "HTMLFormElement":
+        return f"HTML::form_item(impl, {index_argument})"
+    # NB: libweb_rust finds the indexed properties of a select element, which a free function in HTMLSelectElement.h
+    #     asks it for.
+    if interface.name == "HTMLSelectElement":
+        return f"HTML::select_item(impl, {index_argument})"
     method_name = idl_implementation_cpp_name(operation) or method_name_by_interface.get(interface.name, "item")
-    receiver = "const_cast<HTML::HTMLSelectElement&>(impl())" if interface.name == "HTMLSelectElement" else "impl()"
-    return f"{receiver}.{method_name}({index_argument})"
+    return f"impl.{method_name}({index_argument})"
 
 
 def indexed_property_getter_value_mode(interface: Interface) -> str:
@@ -101,10 +235,6 @@ def indexed_property_getter_value_mode(interface: Interface) -> str:
         return "empty_string"
     if interface.name in ("CSSUnparsedValue", "DOMStringList", "DOMTokenList", "MediaList"):
         return "optional"
-    if interface.name in ("SVGLengthList", "SVGNumberList", "SVGTransformList"):
-        return "svg_list"
-    if interface.name in ("SourceBufferList",):
-        return "value"
     return "pointer"
 
 
@@ -123,19 +253,16 @@ def named_property_getter_call(interface: Interface) -> Optional[str]:
         return None
 
     method_name_by_interface = {
-        "DOMStringMap": "determine_value_of_named_property",
         "Storage": "get_item",
     }
     method_name = method_name_by_interface.get(interface.name, idl_implementation_cpp_name(operation))
     if not method_name:
         return None
 
-    return f"impl().{method_name}(name)"
+    return f"impl.{method_name}(name)"
 
 
 def named_property_getter_value_mode(interface: Interface) -> str:
-    if interface.name in ("DOMStringMap",):
-        return "value"
     if interface.name in ("Storage",):
         return "optional_undefined"
     if interface.name in ("MimeTypeArray", "Plugin", "PluginArray"):
@@ -191,25 +318,19 @@ def write_legacy_platform_object_hook_implementations(
 """,
             "value": """    auto& indexed_property_value = R;
 """,
-            "svg_list": """    if (index >= impl().items().size())
-        return {};
-    auto indexed_property_value = impl().items()[index];
-""",
         }[value_mode]
-        if value_mode == "svg_list":
-            index_range_check = ""
-            call = ""
-        else:
-            call = f"    auto R = {call};\n"
+        call = f"    auto R = {call};\n"
         out.write(
-            f"""Optional<JS::Value> {interface.name}Wrapper::item_value([[maybe_unused]] WrapperWorld& wrapper_world, JS::Realm& realm, size_t index) const
+            f"""{legacy_platform_object_steps_signature(interface, "item_value")}
 {{
     [[maybe_unused]] auto& vm = realm.vm();
+    auto const& impl = wrapped_implementation_of<{fully_qualified_name_for_interface(interface)} const>(wrapper);
 {index_range_check}{call}{value_setup}    return {conversion};
 }}
 
 """
         )
+        write_legacy_platform_object_function(out, includes, interface, "item_value")
 
     write_legacy_platform_object_setter_implementations(out, context, includes, interface)
     write_legacy_platform_object_deleter_implementation(out, context, includes, interface)
@@ -219,43 +340,16 @@ def indexed_property_setter_call(interface: Interface, operation: SpecialOperati
     value_name = "idl_value"
 
     if operation.name:
-        return f"impl().{idl_implementation_cpp_name(operation)}(index, {value_name})"
+        return f"impl.{idl_implementation_cpp_name(operation)}(index, {value_name})"
     if hook_name == "set_value_of_indexed_property":
-        return f"impl().set_value_of_indexed_property(index, {value_name})"
-    if interface.name in ("HTMLOptionsCollection", "HTMLSelectElement"):
-        return f"impl().set_value_of_indexed_property(index, {value_name})"
-    if interface.name in ("SVGLengthList", "SVGNumberList", "SVGTransformList"):
-        return f"impl().replace_item({value_name}, index)"
-    return f"impl().{hook_name}(index, {value_name})"
-
-
-def svg_list_indexed_property_setter_conversion(
-    context: GenerationContext,
-    includes: GeneratedIncludes,
-    value_parameter: OperationParameter,
-) -> Optional[str]:
-    if value_parameter.type.name not in ("SVGLength", "SVGNumber", "SVGTransform"):
-        return None
-
-    value_interface = context.interface(value_parameter.type)
-    if value_interface is None:
-        raise RuntimeError(f"Unknown SVG list item interface '{value_parameter.type.name}'")
-
-    includes.add("LibJS/Runtime/Error.h")
-    includes.add("LibJS/Runtime/Value.h")
-    includes.add("LibJS/Runtime/ValueInlines.h")
-    includes.add("LibWeb/Bindings/Wrappable.h")
-    includes.add(implementation_header_for_interface(value_interface))
-
-    value_type = fully_qualified_name_for_interface(value_interface)
-    return f"""[&]() -> JS::ThrowCompletionOr<GC::Ref<{value_type}>> {{
-        if (!value.is_object())
-            return vm.throw_completion<JS::TypeError>("Value must be an {value_parameter.type.name}"sv);
-
-        if (auto* impl = Web::Bindings::impl_from<{value_type}>(&value.as_object()))
-            return GC::Ref {{ *impl }};
-        return vm.throw_completion<JS::TypeError>("Value must be an {value_parameter.type.name}"sv);
-    }}()"""
+        return f"impl.set_value_of_indexed_property(index, {value_name})"
+    # NB: libweb_rust sets the indexed properties of an options collection and of its select element, which a free
+    #     function in HTMLOptionsCollection.h has it do.
+    if interface.name == "HTMLOptionsCollection":
+        return f"HTML::set_value_of_indexed_property_of_options(impl.select(), index, {value_name})"
+    if interface.name == "HTMLSelectElement":
+        return f"HTML::set_value_of_indexed_property_of_options(impl, index, {value_name})"
+    return f"impl.{hook_name}(index, {value_name})"
 
 
 def write_indexed_property_setter_implementation(
@@ -276,49 +370,44 @@ def write_indexed_property_setter_implementation(
     value_parameter = operation.parameters[1]
     value_name = "idl_value"
     call = indexed_property_setter_call(interface, operation, hook_name)
+    # SVG lists implement the setter with replaceItem(), whose returned item the setter does not need.
+    discard = "(void)" if call.startswith("impl.replace_item(") else ""
 
     if interface.name in ("HTMLOptionsCollection", "HTMLSelectElement"):
         includes.add("LibWeb/DOM/Element.h")
-        conversion = to_idl_value(
-            OperationParameter(
-                "idl_value", IDLType("Element", True), extended_attributes=value_parameter.extended_attributes
-            ),
-            "js_value",
-            includes,
-            context,
-        )
+        includes.add("LibWeb/HTML/HTMLOptionsCollection.h")
+        # The value converts to a nullable Element, which throws only a TypeError.
         conversion_steps = (
-            f"    auto js_value = value;\n    auto maybe_element = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {conversion}; }}));\n"
             f"    Optional<GC::Ref<DOM::Element>> {value_name};\n"
-            f"    if (maybe_element)\n"
-            f"        {value_name} = GC::Ref {{ *maybe_element }};\n"
+            f"    if (!value.is_nullish()) {{\n"
+            f"        auto* element = value.is_object() ? Web::Bindings::impl_from<DOM::Element>(&value.as_object()) : nullptr;\n"
+            f"        if (!element)\n"
+            f'            return WebIDL::SimpleException {{ WebIDL::SimpleExceptionType::TypeError, "Not an object of type Element"_utf16 }};\n'
+            f"        {value_name} = GC::Ref {{ *element }};\n"
+            f"    }}\n"
         )
-    elif interface.name in ("SVGLengthList", "SVGNumberList", "SVGTransformList"):
-        conversion = svg_list_indexed_property_setter_conversion(context, includes, value_parameter)
-        if conversion is None:
-            raise RuntimeError(f"Unsupported SVG list indexed property setter type on '{interface.name}'")
-        conversion_steps = f"    auto {value_name} = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {conversion}; }}));\n"
     else:
         conversion = to_idl_value(value_parameter, "js_value", includes, context)
-        conversion_steps = f"    auto js_value = value;\n    auto {value_name} = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {conversion}; }}));\n"
+        conversion_steps = f"    auto& vm = realm.vm();\n    auto js_value = value;\n    auto {value_name} = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {conversion}; }}));\n"
     out.write(
-        f"""WebIDL::ExceptionOr<void> {interface.name}Wrapper::{hook_name}(JS::Realm& realm, u32 index, JS::Value value)
+        f"""{legacy_platform_object_steps_signature(interface, hook_name)}
 {{
-    auto& vm = realm.vm();
-{conversion_steps}    TRY({call});
+    auto& impl = wrapped_implementation_of<{fully_qualified_name_for_interface(interface)}>(wrapper);
+{conversion_steps}    {discard}TRY({call});
     return {{}};
 }}
 
 """
     )
+    write_legacy_platform_object_function(out, includes, interface, hook_name)
 
 
 def named_property_setter_call(interface: Interface, operation: SpecialOperation, hook_name: str) -> str:
     value_name = "idl_value"
 
     if operation.name:
-        return f"impl().{idl_implementation_cpp_name(operation)}(name, {value_name})"
-    return f"impl().set_value_of_named_property(name, {value_name})"
+        return f"impl.{idl_implementation_cpp_name(operation)}(name, {value_name})"
+    return f"impl.set_value_of_named_property(name, {value_name})"
 
 
 def write_named_property_setter_implementation(
@@ -342,17 +431,19 @@ def write_named_property_setter_implementation(
     call = named_property_setter_call(interface, operation, hook_name)
 
     out.write(
-        f"""WebIDL::ExceptionOr<void> {interface.name}Wrapper::{hook_name}(JS::Realm& realm, Utf16FlyString const& name, JS::Value value)
+        f"""{legacy_platform_object_steps_signature(interface, hook_name)}
 {{
     auto& vm = realm.vm();
+    auto& impl = wrapped_implementation_of<{fully_qualified_name_for_interface(interface)}>(wrapper);
     auto js_value = value;
-    auto {value_name} = TRY(WebIDL::throw_dom_exception_if_needed(vm, realm, [&] {{ return {conversion}; }}));
+    auto {value_name} = TRY(WebIDL::throw_dom_exception_if_needed(realm, [&] {{ return {conversion}; }}));
     TRY({call});
     return {{}};
 }}
 
 """
     )
+    write_legacy_platform_object_function(out, includes, interface, hook_name)
 
 
 def write_legacy_platform_object_setter_implementations(
@@ -380,17 +471,15 @@ def write_legacy_platform_object_deleter_implementation(
     if len(operation.parameters) != 1:
         raise RuntimeError(f"Unsupported named property deleter arity on '{interface.name}'")
 
-    result = "NamedPropertyDeletionResult::NotRelevant"
-    if operation.return_type.name == "boolean":
-        result = "delete_result ? NamedPropertyDeletionResult::DidNotFail : NamedPropertyDeletionResult::DidFail"
-    elif not operation.name:
-        result = "NamedPropertyDeletionResult::DidNotFail"
+    # NB: Only the steps of a deleter that returns a boolean can indicate that the deletion failed.
+    result = "delete_result" if operation.return_type.name == "boolean" else "true"
 
     method_name = idl_implementation_cpp_name(operation) if operation.name else "delete_named_property"
-    call = f"impl().{method_name}(name)"
+    call = f"impl.{method_name}(name)"
     out.write(
-        f"""WebIDL::ExceptionOr<NamedPropertyDeletionResult> {interface.name}Wrapper::delete_value(Utf16FlyString const& name)
+        f"""{legacy_platform_object_steps_signature(interface, "delete_value")}
 {{
+    auto& impl = wrapped_implementation_of<{fully_qualified_name_for_interface(interface)}>(wrapper);
 """
     )
     if operation.return_type.name == "boolean":
@@ -403,6 +492,7 @@ def write_legacy_platform_object_deleter_implementation(
 
 """
     )
+    write_legacy_platform_object_function(out, includes, interface, "delete_value")
 
 
 def write_named_item_value_implementation(
@@ -413,6 +503,21 @@ def write_named_item_value_implementation(
 ) -> None:
     operation = interface.named_property_getter
     call = named_property_getter_call(interface)
+    if interface.name == "Document":
+        out.write(
+            f"""// The named item of the document as a JS value in the realm, see Bindings/Rust/src/html/named_items.rs.
+extern "C" JSValue web_rust_document_named_item_value(void* realm, DOM::Document const* document, FlatPtr name);
+
+{legacy_platform_object_steps_signature(interface, "named_item_value")}
+{{
+    return JS::HostABI::value_from_abi(web_rust_document_named_item_value(&realm, &wrapped_implementation_of<DOM::Document const>(wrapper), name.raw_identity()));
+}}
+
+"""
+        )
+        write_legacy_platform_object_function(out, includes, interface, "named_item_value")
+        return
+
     if interface.name in SPECIAL_NAMED_PROPERTY_VALUE_INTERFACES:
         includes.add("AK/Variant.h")
         includes.add("LibWeb/DOM/Element.h")
@@ -421,20 +526,22 @@ def write_named_item_value_implementation(
         includes.add("LibWeb/HTML/RadioNodeList.h")
         includes.add("LibWeb/Bindings/WrapperWorld.h")
         value_source_by_interface = {
-            "HTMLAllCollection": "impl().named_item(name)",
-            "HTMLFormControlsCollection": "impl().named_item_or_radio_node_list(name)",
-            "HTMLFormElement": "impl().named_item_or_radio_node_list(name)",
+            "HTMLAllCollection": "impl.named_item(name)",
+            "HTMLFormControlsCollection": "impl.named_item_or_radio_node_list(name)",
+            "HTMLFormElement": "HTML::form_named_item_or_radio_node_list(impl, name)",
         }
         out.write(
-            f"""JS::Value {interface.name}Wrapper::named_item_value(WrapperWorld& wrapper_world, JS::Realm& realm, Utf16FlyString const& name) const
+            f"""{legacy_platform_object_steps_signature(interface, "named_item_value")}
 {{
+    auto const& impl = wrapped_implementation_of<{fully_qualified_name_for_interface(interface)} const>(wrapper);
     return {value_source_by_interface[interface.name]}.visit(
         [](Empty) -> JS::Value {{ return JS::js_undefined(); }},
-        [&wrapper_world, &realm](auto const& value) -> JS::Value {{ return wrap(wrapper_world, realm, value); }});
+        [&realm](auto const& value) -> JS::Value {{ return {wrap_object_expression("value", "realm")}; }});
 }}
 
 """
         )
+        write_legacy_platform_object_function(out, includes, interface, "named_item_value")
         return
 
     if operation is None or call is None:
@@ -446,8 +553,6 @@ def write_named_item_value_implementation(
     value_mode = named_property_getter_value_mode(interface)
     conversion_type = operation.return_type.clone_with_nullable(False)
     value_setup = {
-        "value": """    auto named_property_value = {call};
-""",
         "optional_undefined": """    auto named_property_value = {call};
     if (!named_property_value.has_value())
         return JS::js_undefined();
@@ -467,47 +572,38 @@ def write_named_item_value_implementation(
     conversion = to_javascript_value(conversion_type, value_name, includes, context, "realm", "wrapper_world")
 
     out.write(
-        f"""JS::Value {interface.name}Wrapper::named_item_value([[maybe_unused]] WrapperWorld& wrapper_world, JS::Realm& realm, Utf16FlyString const& name) const
+        f"""{legacy_platform_object_steps_signature(interface, "named_item_value")}
 {{
     [[maybe_unused]] auto& vm = realm.vm();
+    auto const& impl = wrapped_implementation_of<{fully_qualified_name_for_interface(interface)} const>(wrapper);
 {value_setup}    return {conversion};
 }}
 
 """
     )
+    write_legacy_platform_object_function(out, includes, interface, "named_item_value")
+
+
+def named_properties_object_name(interface: Interface) -> str:
+    return f"{interface.name}Properties"
+
+
+def named_properties_object_host_class_name(interface: Interface) -> str:
+    return f"{title_case_to_snake_case(named_properties_object_name(interface))}_host_class"
+
+
+def create_named_properties_object_function_name(interface: Interface) -> str:
+    return f"create_{title_case_to_snake_case(named_properties_object_name(interface))}"
 
 
 def write_named_properties_object_declaration(out: TextIO, includes: GeneratedIncludes, interface: Interface) -> None:
-    includes.add("AK/Optional.h")
     includes.add("LibGC/Ptr.h")
-    includes.add("LibJS/Runtime/Object.h")
-    includes.add("LibJS/Runtime/PropertyDescriptor.h")
-    includes.add("LibJS/Runtime/PropertyKey.h")
+    includes.add("LibJS/Forward.h")
+    includes.add("LibJS/HostObjectABI.h")
     out.write(
-        f"""class {interface.name}Properties : public JS::Object {{
-    JS_OBJECT({interface.name}Properties, JS::Object);
-    GC_DECLARE_ALLOCATOR({interface.name}Properties);
-
-public:
-    explicit {interface.name}Properties(JS::Realm&);
-    virtual void initialize(JS::Realm&) override;
-    virtual ~{interface.name}Properties() override;
-
-    JS::Realm& realm() const {{ return m_realm; }}
-
-private:
-    virtual JS::ThrowCompletionOr<Optional<JS::PropertyDescriptor>> internal_get_own_property(JS::PropertyKey const&) const override;
-    virtual JS::ThrowCompletionOr<bool> internal_define_own_property(JS::PropertyKey const&, JS::PropertyDescriptor&, Optional<JS::PropertyDescriptor>* precomputed_get_own_property = nullptr) override;
-    virtual JS::ThrowCompletionOr<bool> internal_delete(JS::PropertyKey const&) override;
-    virtual JS::ThrowCompletionOr<bool> internal_set_prototype_of(JS::Object* prototype) override;
-    virtual JS::ThrowCompletionOr<bool> internal_prevent_extensions() override;
-
-    virtual bool eligible_for_own_property_enumeration_fast_path() const override final {{ return false; }}
-
-    virtual void visit_edges(Visitor&) override;
-
-    GC::Ref<JS::Realm> m_realm;
-}};
+        f"""// https://webidl.spec.whatwg.org/#named-properties-object
+extern JSHostClass const {named_properties_object_host_class_name(interface)};
+GC::Ref<JS::Object> {create_named_properties_object_function_name(interface)}(JS::Realm&);
 
 """
     )
@@ -521,132 +617,114 @@ def write_named_properties_object_implementation(
     if not interface_supports_named_properties(interface):
         return
 
+    # The named properties object finds the values of named properties through the Window that is its realm's global
+    # object, and Window is the only [Global] interface with a named property getter.
+    if interface.name != "Window":
+        raise RuntimeError(f"{interface.name} would need a named properties object, which only Window has")
+
     includes.add("AK/TypeCasts.h")
     includes.add("AK/Utf16FlyString.h")
+    includes.add("LibJS/HostClassBuilder.h")
+    includes.add("LibJS/Runtime/HostObject.h")
     includes.add("LibJS/Runtime/PrimitiveString.h")
     includes.add("LibJS/Runtime/PropertyDescriptor.h")
     includes.add("LibJS/Runtime/PropertyKey.h")
     includes.add("LibWeb/Bindings/Intrinsics.h")
-    includes.add(implementation_header_for_interface(interface))
-    if interface.name == "Window":
-        includes.add("LibWeb/Bindings/PlatformObject.h")
-        includes.add("LibWeb/Bindings/WrapperWorld.h")
-        includes.add("LibWeb/Bindings/Wrappable.h")
-        includes.add("LibWeb/HTML/Window.h")
-    parent_prototype = "realm.intrinsics().object_prototype()"
-    if interface.parent_name:
-        parent_prototype = f'&ensure_web_prototype<{interface.parent_name}Prototype>(realm, "{interface.parent_name}"_utf16_fly_string)'
-    out.write(
-        f"""GC_DEFINE_ALLOCATOR({interface.name}Properties);
+    includes.add("LibWeb/Bindings/PlatformObject.h")
+    includes.add("LibWeb/Bindings/WrapperWorld.h")
+    includes.add("LibWeb/Bindings/Wrappable.h")
+    includes.add("LibWeb/HTML/Window.h")
 
-{interface.name}Properties::{interface.name}Properties(JS::Realm& realm)
-    : JS::Object(realm, nullptr, MayInterfereWithIndexedPropertyAccess::Yes)
-    , m_realm(realm)
-{{
-}}
-
-{interface.name}Properties::~{interface.name}Properties()
-{{
-}}
-
-void {interface.name}Properties::initialize(JS::Realm& realm)
-{{
-    Base::initialize(realm);
-    auto& vm = realm.vm();
-
-    define_direct_property(vm.well_known_symbol_to_string_tag(), JS::PrimitiveString::create(vm, "{interface.name}Properties"_utf16), JS::Attribute::Configurable);
-
-    set_prototype({parent_prototype});
-}}
-
-// https://webidl.spec.whatwg.org/#named-properties-object-getownproperty
-JS::ThrowCompletionOr<Optional<JS::PropertyDescriptor>> {interface.name}Properties::internal_get_own_property(JS::PropertyKey const& property_name) const
-{{
-    auto& realm = this->realm();
-
-"""
+    name = named_properties_object_name(interface)
+    traits = f"{name}Traits"
+    hooks = f"{title_case_to_snake_case(name)}_hooks"
+    host_class = named_properties_object_host_class_name(interface)
+    parent_prototype = (
+        f'&ensure_web_prototype<{interface.parent_name}Prototype>(realm, "{interface.parent_name}"_utf16_fly_string)'
     )
-    if interface.name == "Window":
-        out.write(
-            """    auto* object = as_if<PlatformObject>(&realm.global_object());
-    VERIFY(object);
-    auto* window = Web::Bindings::impl_from<HTML::Window>(&realm.global_object());
-    VERIFY(window);
-"""
-        )
-    else:
-        out.write(
-            f"""    using A = {fully_qualified_name_for_interface(interface)};
-    auto* object = &as<A>(realm.global_object());
-"""
-        )
+    enumerable = "false" if "LegacyUnenumerableNamedProperties" in interface.extended_attributes else "true"
+
     out.write(
-        """
+        f"""// The named item of the window as a JS value in the realm, see Bindings/Rust/src/html/named_items.rs.
+extern "C" JSValue web_rust_window_named_item_value(void* realm, HTML::Window const* window, FlatPtr name);
 
-    if (TRY(object->is_named_property_exposed_on_object(property_name))) {
-        auto property_name_string = Utf16FlyString { property_name.to_utf16_string() };
+namespace {{
 
-"""
-    )
-    if interface.name == "Window":
-        out.write(
-            "        auto value = window_named_item_value(host_defined_wrapper_world(realm), realm, *window, property_name_string);\n"
-        )
-    else:
-        out.write("        auto value = object->named_item_value(realm, property_name_string);\n")
-    out.write(
-        f"""
+struct {traits} {{
+    // https://webidl.spec.whatwg.org/#named-properties-object-getownproperty
+    static JS::ThrowCompletionOr<Optional<JS::PropertyDescriptor>> get_own_property(JS::HostObject const& named_properties_object, JS::PropertyKey const& property_name)
+    {{
+        auto& realm = named_properties_object.shape().realm();
+        auto& window_wrapper = as<JS::HostObject>(realm.global_object());
+        auto* window = Web::Bindings::impl_from<HTML::Window>(&window_wrapper);
+        VERIFY(window);
 
-        JS::PropertyDescriptor descriptor;
+        if (TRY(JS::HostABI::completion_from_abi<bool>(web_bindings_is_named_property_exposed_on_object(JS::HostABI::object_to_abi(&window_wrapper), JS::HostABI::property_key_to_abi(property_name))))) {{
+            auto property_name_string = Utf16FlyString {{ property_name.to_utf16_string() }};
+            auto value = JS::HostABI::value_from_abi(web_rust_window_named_item_value(&realm, window, property_name_string.raw_identity()));
+            return JS::PropertyDescriptor {{ .value = value, .writable = true, .enumerable = {enumerable}, .configurable = true }};
+        }}
 
-        descriptor.value = value;
-
-        descriptor.enumerable = {"false" if "LegacyUnenumerableNamedProperties" in interface.extended_attributes else "true"};
-
-        descriptor.writable = true;
-        descriptor.configurable = true;
-
-        return descriptor;
+        return named_properties_object.ordinary_get_own_property(property_name);
     }}
 
-    return JS::Object::internal_get_own_property(property_name);
+    // https://webidl.spec.whatwg.org/#named-properties-object-defineownproperty
+    static JS::ThrowCompletionOr<bool> define_own_property(JS::HostObject&, JS::PropertyKey const&, JS::PropertyDescriptor&, Optional<JS::PropertyDescriptor>*)
+    {{
+        return false;
+    }}
+
+    // https://webidl.spec.whatwg.org/#named-properties-object-delete
+    static JS::ThrowCompletionOr<bool> delete_property(JS::HostObject&, JS::PropertyKey const&)
+    {{
+        return false;
+    }}
+
+    // https://webidl.spec.whatwg.org/#named-properties-object-preventextensions
+    // NB: Failing keeps the named properties object extensible.
+    static JS::ThrowCompletionOr<bool> prevent_extensions(JS::HostObject&)
+    {{
+        return false;
+    }}
+}};
+
 }}
 
-// https://webidl.spec.whatwg.org/#named-properties-object-defineownproperty
-JS::ThrowCompletionOr<bool> {interface.name}Properties::internal_define_own_property(JS::PropertyKey const&, JS::PropertyDescriptor&, Optional<JS::PropertyDescriptor>*)
-{{
-    return false;
-}}
-
-// https://webidl.spec.whatwg.org/#named-properties-object-delete
-JS::ThrowCompletionOr<bool> {interface.name}Properties::internal_delete(JS::PropertyKey const&)
-{{
-    return false;
-}}
+static constexpr JSHostObjectHooks {hooks} = JS::make_host_object_hooks<{traits}>();
 
 // https://webidl.spec.whatwg.org/#named-properties-object-setprototypeof
-JS::ThrowCompletionOr<bool> {interface.name}Properties::internal_set_prototype_of(JS::Object* prototype)
-{{
-    // NB: This is only ever true for ShadowRealms.
+// NB: Only a ShadowRealm's global prototype chain is mutable, so [[SetPrototypeOf]] is always SetImmutablePrototype, which
+//     the class flag gives the object.
+constexpr JSHostClass {host_class} = JS::make_host_class(JS_HOST_CLASS_OBJECT, "{name}"sv, nullptr, &{hooks}, nullptr,
+    JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS
+        | JS_HOST_CLASS_IMMUTABLE_PROTOTYPE
+        | JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE
+        | JS_HOST_CLASS_NOT_ELIGIBLE_FOR_OWN_PROPERTY_ENUMERATION_FAST_PATH);
 
-    return set_immutable_prototype(prototype);
-}}
+// NB: The named property visibility algorithm in the Rust bindings tells the named properties object apart by its host
+//     class.
+extern "C" JSHostClass const* const web_bindings_window_properties_host_class;
+JSHostClass const* const web_bindings_window_properties_host_class = &{host_class};
 
-// https://webidl.spec.whatwg.org/#named-properties-object-preventextensions
-JS::ThrowCompletionOr<bool> {interface.name}Properties::internal_prevent_extensions()
+GC::Ref<JS::Object> {create_named_properties_object_function_name(interface)}(JS::Realm& realm)
 {{
-    // Note: this keeps named properties object extensible by making [[PreventExtensions]] fail.
-    return false;
-}}
-
-void {interface.name}Properties::visit_edges(Visitor& visitor)
-{{
-    Base::visit_edges(visitor);
-    visitor.visit(m_realm);
+    auto& vm = realm.vm();
+    auto named_properties_object = JS::HostObject::create(realm, {host_class}, {parent_prototype});
+    named_properties_object->define_direct_property(vm.well_known_symbol_to_string_tag(), JS::PrimitiveString::create(vm, "{name}"_utf16), JS::Attribute::Configurable);
+    return named_properties_object;
 }}
 
 """
     )
+
+
+def define_named_special_operation(out: TextIO, interface: Interface, operation: SpecialOperation) -> None:
+    """Defines the regular operation of a special operation with an identifier on the interface prototype object."""
+    if is_member_implemented_in_rust(operation):
+        # NB: The Rust bindings define the native function of an operation that they implement.
+        out.write(f"    {rust_member_definition_entry_point(interface, operation)}(&realm, &object);\n")
+        return
+    raise without_rust_bindings(interface, operation.name)
 
 
 def define_the_indexed_property_getter(
@@ -659,19 +737,11 @@ def define_the_indexed_property_getter(
 
     operation = interface.indexed_property_getter
 
-    includes.add("LibJS/Runtime/ArrayPrototype.h")
     if operation.name:
-        out.write(
-            f"""    object.define_native_function(realm, "{operation.name}"_utf16_fly_string, {idl_identifier_cpp_name(operation)}, {len(operation.parameters)}, default_attributes);
-"""
-        )
+        define_named_special_operation(out, interface, operation)
 
     if interface.named_property_getter is not None and interface.named_property_getter.name:
-        operation = interface.named_property_getter
-        out.write(
-            f"""    object.define_native_function(realm, "{operation.name}"_utf16_fly_string, {idl_identifier_cpp_name(operation)}, {len(operation.parameters)}, default_attributes);
-"""
-        )
+        define_named_special_operation(out, interface, interface.named_property_getter)
 
     out.write(
         """    object.define_direct_property(vm.well_known_symbol_iterator(), realm.intrinsics().array_prototype()->get_without_side_effects(vm.names.values), JS::Attribute::Configurable | JS::Attribute::Writable);
@@ -700,11 +770,8 @@ def define_the_named_property_getter(out: TextIO, context: GenerationContext, in
     if not operation.name:
         return
 
-    out.write(
-        f"""    object.define_native_function(realm, "{operation.name}"_utf16_fly_string, {idl_identifier_cpp_name(operation)}, {len(operation.parameters)}, default_attributes);
-
-"""
-    )
+    define_named_special_operation(out, interface, operation)
+    out.write("\n")
 
 
 def define_the_named_property_setter(out: TextIO, context: GenerationContext, interface: Interface) -> None:
@@ -715,11 +782,8 @@ def define_the_named_property_setter(out: TextIO, context: GenerationContext, in
     if not operation.name:
         return
 
-    out.write(
-        f"""    object.define_native_function(realm, "{operation.name}"_utf16_fly_string, {idl_identifier_cpp_name(operation)}, {len(operation.parameters)}, default_attributes);
-
-"""
-    )
+    define_named_special_operation(out, interface, operation)
+    out.write("\n")
 
 
 def define_the_named_property_deleter(out: TextIO, context: GenerationContext, interface: Interface) -> None:
@@ -730,218 +794,5 @@ def define_the_named_property_deleter(out: TextIO, context: GenerationContext, i
     if not operation.name:
         return
 
-    out.write(
-        f"""    object.define_native_function(realm, "{operation.name}"_utf16_fly_string, {idl_identifier_cpp_name(operation)}, {len(operation.parameters)}, default_attributes);
-
-"""
-    )
-
-
-def write_indexed_property_getter(
-    out: TextIO,
-    context: GenerationContext,
-    includes: GeneratedIncludes,
-    interface: Interface,
-) -> None:
-    if interface.indexed_property_getter is None:
-        return
-
-    operation = interface.indexed_property_getter
-    if not operation.name:
-        return
-
-    if len(operation.parameters) != 1:
-        raise RuntimeError(f"Unsupported indexed property getter arity on '{interface.name}'")
-
-    parameter = operation.parameters[0]
-    parameter_name = idl_identifier_cpp_name(parameter)
-    getter_realm_argument = member_realm_expr(operation, interface=interface)
-
-    out.write(
-        f"""JS_DEFINE_NATIVE_FUNCTION({interface.prototype_class}::{idl_identifier_cpp_name(operation)})
-{{
-    WebIDL::log_trace(vm, "{interface.prototype_class}::{idl_identifier_cpp_name(operation)}");
-    auto& realm = *vm.current_realm();
-    auto this_value = vm.this_value();
-    [[maybe_unused]] auto* idl_object = TRY(impl_from(vm, this_value));
-    auto& this_object_realm = this_value_realm(realm, this_value);
-
-    if (vm.argument_count() < 1)
-        return vm.throw_completion<JS::TypeError>(JS::ErrorType::BadArgCountOne, "{operation.name}");
-
-    JS::VM::TypeErrorRealmScope conversion_type_error_realm {{ vm, {getter_realm_argument} }};
-
-"""
-    )
-    write_operation_parameter_conversions(out, operation.parameters, includes, context, getter_realm_argument)
-    out.write(
-        f"""
-    conversion_type_error_realm.restore();
-
-    auto R = TRY(WebIDL::throw_dom_exception_if_needed(vm, {getter_realm_argument}, [&] {{ return idl_object->{idl_implementation_cpp_name(operation)}({parameter_name}); }}));
-    return {to_javascript_value(operation.return_type, "R", includes, context, getter_realm_argument)};
-}}
-
-"""
-    )
-
-
-def write_named_property_getter(
-    out: TextIO,
-    context: GenerationContext,
-    includes: GeneratedIncludes,
-    interface: Interface,
-) -> None:
-    if interface.named_property_getter is None:
-        return
-
-    operation = interface.named_property_getter
-    if not operation.name:
-        return
-
-    if len(operation.parameters) != 1:
-        raise RuntimeError(f"Unsupported named property getter arity on '{interface.name}'")
-
-    parameter = operation.parameters[0]
-    parameter_name = idl_identifier_cpp_name(parameter)
-    getter_realm_argument = member_realm_expr(operation, interface=interface)
-
-    out.write(
-        f"""JS_DEFINE_NATIVE_FUNCTION({interface.prototype_class}::{idl_identifier_cpp_name(operation)})
-{{
-    WebIDL::log_trace(vm, "{interface.prototype_class}::{idl_identifier_cpp_name(operation)}");
-    auto& realm = *vm.current_realm();
-    auto this_value = vm.this_value();
-    [[maybe_unused]] auto* idl_object = TRY(impl_from(vm, this_value));
-    auto& this_object_realm = this_value_realm(realm, this_value);
-
-    if (vm.argument_count() < 1)
-        return vm.throw_completion<JS::TypeError>(JS::ErrorType::BadArgCountOne, "{operation.name}");
-
-    JS::VM::TypeErrorRealmScope conversion_type_error_realm {{ vm, {getter_realm_argument} }};
-
-"""
-    )
-    write_operation_parameter_conversions(out, operation.parameters, includes, context, getter_realm_argument)
-    out.write(
-        f"""
-    conversion_type_error_realm.restore();
-
-    auto R = TRY(WebIDL::throw_dom_exception_if_needed(vm, {getter_realm_argument}, [&] {{ return idl_object->{idl_implementation_cpp_name(operation)}({parameter_name}); }}));
-    return {to_javascript_value(operation.return_type, "R", includes, context, getter_realm_argument)};
-}}
-
-"""
-    )
-
-
-def write_named_property_setter(
-    out: TextIO,
-    context: GenerationContext,
-    includes: GeneratedIncludes,
-    interface: Interface,
-) -> None:
-    if interface.named_property_setter is None:
-        return
-
-    operation = interface.named_property_setter
-    if not operation.name:
-        return
-
-    write_named_property_operation(out, context, includes, interface, operation)
-
-
-def write_named_property_deleter(
-    out: TextIO,
-    context: GenerationContext,
-    includes: GeneratedIncludes,
-    interface: Interface,
-) -> None:
-    if interface.named_property_deleter is None:
-        return
-
-    operation = interface.named_property_deleter
-    if not operation.name:
-        return
-
-    write_named_property_operation(out, context, includes, interface, operation)
-
-
-def write_named_property_operation(
-    out: TextIO,
-    context: GenerationContext,
-    includes: GeneratedIncludes,
-    interface: Interface,
-    operation: SpecialOperation,
-) -> None:
-    if not operation.parameters:
-        raise RuntimeError(f"Unsupported named property operation arity on '{interface.name}'")
-
-    arguments = ", ".join(idl_identifier_cpp_name(parameter) for parameter in operation.parameters)
-    operation_realm_argument = member_realm_expr(operation, interface=interface)
-
-    out.write(
-        f"""JS_DEFINE_NATIVE_FUNCTION({interface.prototype_class}::{idl_identifier_cpp_name(operation)})
-{{
-    WebIDL::log_trace(vm, "{interface.prototype_class}::{idl_identifier_cpp_name(operation)}");
-    auto& realm = *vm.current_realm();
-    auto this_value = vm.this_value();
-    [[maybe_unused]] auto* idl_object = TRY(impl_from(vm, this_value));
-    [[maybe_unused]] auto& this_object_realm = this_value_realm(realm, this_value);
-"""
-    )
-    if len(operation.parameters) == 1:
-        out.write(
-            f"""    if (vm.argument_count() < 1)
-        return vm.throw_completion<JS::TypeError>(JS::ErrorType::BadArgCountOne, "{operation.name}");
-
-"""
-        )
-    else:
-        out.write(
-            f"""    if (vm.argument_count() < {len(operation.parameters)})
-        return vm.throw_completion<JS::TypeError>(JS::ErrorType::BadArgCountMany, "{operation.name}", "{len(operation.parameters)}");
-
-"""
-        )
-
-    out.write(
-        f"""    JS::VM::TypeErrorRealmScope conversion_type_error_realm {{ vm, {operation_realm_argument} }};
-
-"""
-    )
-    write_operation_parameter_conversions(out, operation.parameters, includes, context, operation_realm_argument)
-    out.write(
-        """    conversion_type_error_realm.restore();
-
-"""
-    )
-
-    operation_returns_undefined = operation.return_type.name == "undefined"
-    if "CEReactions" in operation.extended_attributes:
-        ce_reactions_steps = wrap_with_ce_reactions(includes, "original_steps()", operation_realm_argument)
-        out.write(
-            f"""    auto original_steps = [&] {{
-        return WebIDL::throw_dom_exception_if_needed(vm, {operation_realm_argument}, [&] {{ return idl_object->{idl_implementation_cpp_name(operation)}({arguments}); }});
-    }};
-
-    [[maybe_unused]] auto R = TRY({ce_reactions_steps});
-    return {to_javascript_value(operation.return_type, "R", includes, context, operation_realm_argument)};
-}}
-
-"""
-        )
-        return
-
-    return_statement = "return JS::js_undefined();"
-    if not operation_returns_undefined:
-        return_statement = (
-            f"return {to_javascript_value(operation.return_type, 'R', includes, context, operation_realm_argument)};"
-        )
-    out.write(
-        f"""    [[maybe_unused]] auto R = TRY(WebIDL::throw_dom_exception_if_needed(vm, {operation_realm_argument}, [&] {{ return idl_object->{idl_implementation_cpp_name(operation)}({arguments}); }}));
-    {return_statement}
-}}
-
-"""
-    )
+    define_named_special_operation(out, interface, operation)
+    out.write("\n")

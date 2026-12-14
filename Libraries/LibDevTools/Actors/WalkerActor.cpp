@@ -12,8 +12,8 @@
 #include <LibDevTools/Actors/WalkerActor.h>
 #include <LibDevTools/DevToolsDelegate.h>
 #include <LibDevTools/DevToolsServer.h>
-#include <LibWeb/DOM/NodeType.h>
-#include <LibWebView/Mutation.h>
+#include <LibWebCommon/DOM/NodeType.h>
+#include <LibWebCommon/WebView/Mutation.h>
 
 namespace DevTools {
 
@@ -110,8 +110,10 @@ void WalkerActor::handle_message(Message const& message)
     }
 
     if (message.type == "getLayoutInspector"sv) {
-        if (!m_layout_inspector)
+        if (!m_layout_inspector) {
             m_layout_inspector = devtools().register_actor<LayoutInspectorActor>(m_tab, make_weak_ptr<WalkerActor>());
+            add_child_actor(*m_layout_inspector);
+        }
 
         JsonObject actor;
         actor.set("actor"sv, m_layout_inspector->name());
@@ -126,6 +128,31 @@ void WalkerActor::handle_message(Message const& message)
         send_response(message, move(response));
 
         m_has_new_mutations_since_last_mutations_request = false;
+        return;
+    }
+
+    if (message.type == "getNodeActorFromContentDomReference"sv) {
+        auto content_dom_reference = get_required_parameter<JsonObject>(message, "contentDomReference"sv);
+        if (!content_dom_reference.has_value())
+            return;
+
+        JsonValue node_front;
+
+        auto tab = m_tab.strong_ref();
+        auto browsing_context_id = content_dom_reference->get_integer<u64>("browsingContextId"sv);
+        auto node_id = content_dom_reference->get_integer<Web::UniqueNodeID::Type>("id"sv);
+
+        if (tab && browsing_context_id == tab->description().id && node_id.has_value()) {
+            if (auto actor = node_actor_name_for(Web::UniqueNodeID { *node_id }); actor.has_value()) {
+                if (auto dom_node = this->dom_node(*actor); dom_node.has_value()) {
+                    if (auto element = element_node_for_picker_node(dom_node->node); element.has_value())
+                        node_front = serialize_disconnected_node(*element);
+                }
+            }
+        }
+
+        response.set("nodeFront"sv, move(node_front));
+        send_response(message, move(response));
         return;
     }
 
@@ -151,7 +178,12 @@ void WalkerActor::handle_message(Message const& message)
                     return;
                 }
 
-                auto accessibility_actor = as<AccessibilityNodeActor>(maybe_actor->value.ptr());
+                auto accessibility_actor = as_if<AccessibilityNodeActor>(maybe_actor->value.ptr());
+                if (!accessibility_actor) {
+                    send_unknown_actor_error(message, actor_id.value());
+                    return;
+                }
+
                 if (auto node_actor_name = m_dom_node_id_to_actor_map.get(accessibility_actor->node_identifier().id); node_actor_name.has_value()) {
                     auto dom_node = dom_node_for(this, node_actor_name.value());
                     if (!dom_node.has_value()) {
@@ -569,6 +601,7 @@ JsonValue WalkerActor::serialize_node(JsonObject const& node) const
     auto is_scrollable = node.get_bool("scrollable"sv).value_or(false);
 
     auto is_shadow_root = false;
+    auto is_pseudo_element = false;
     auto is_after_pseudo_element = false;
     auto is_before_pseudo_element = false;
     auto is_marker_pseudo_element = false;
@@ -584,6 +617,7 @@ JsonValue WalkerActor::serialize_node(JsonObject const& node) const
     if (type == "shadow-root"sv) {
         is_shadow_root = true;
     } else if (type == "pseudo-element"sv) {
+        is_pseudo_element = true;
         auto pseudo_element = node.get_integer<UnderlyingType<Web::CSS::PseudoElement>>("pseudo-element"sv).map([](auto value) {
             VERIFY(value < to_underlying(Web::CSS::PseudoElement::KnownPseudoElementCount));
             return static_cast<Web::CSS::PseudoElement>(value);
@@ -638,6 +672,7 @@ JsonValue WalkerActor::serialize_node(JsonObject const& node) const
     serialized.set("isInHTMLDocument"sv, true);
     serialized.set("isMarkerPseudoElement"sv, is_marker_pseudo_element);
     serialized.set("isNativeAnonymous"sv, false);
+    serialized.set("isPseudoElement"sv, is_pseudo_element);
     serialized.set("isScrollable"sv, is_scrollable);
     serialized.set("isShadowHost"sv, false);
     serialized.set("isShadowRoot"sv, is_shadow_root);
@@ -1060,6 +1095,10 @@ void WalkerActor::clear_dom_tree_state()
     m_dom_node_mutations.clear();
     m_has_new_mutations_since_last_mutations_request = false;
     clear_dom_tree_cache();
+    for (auto const& actor : m_node_actors) {
+        if (auto node_actor = actor.value.strong_ref())
+            unregister_child_actor(*node_actor);
+    }
     m_node_actors.clear();
 }
 
@@ -1104,6 +1143,7 @@ NodeActor const& WalkerActor::actor_for_node(JsonObject const& node)
     }
 
     auto& node_actor = devtools().register_actor<NodeActor>(identifier, *this);
+    add_child_actor(node_actor);
     m_node_actors.set(identifier, node_actor);
 
     return node_actor;

@@ -31,34 +31,6 @@ public:
 
     virtual ~ColorFunctionStyleValue() override = default;
 
-    StyleValue const& channel(size_t index) const
-    {
-        return *m_channels.at(index);
-    }
-    Array<ValueComparingNonnullRefPtr<StyleValue const>, 3> channels() const
-    {
-        return m_channels;
-    }
-    ValueComparingRefPtr<StyleValue const> alpha() const { return m_alpha; }
-    Optional<Utf16FlyString> name() const { return m_name; }
-    ValueComparingRefPtr<StyleValue const> origin_color() const { return m_origin_color; }
-
-    ColorFunctionDescriptor const& descriptor() const { return color_function_descriptor_for(*color_type()); }
-
-    Optional<Color> to_color(ColorResolutionContext) const;
-    ValueComparingNonnullRefPtr<StyleValue const> absolutized(ComputationContext const&) const;
-    void serialize(StringBuilder&, SerializationMode) const;
-    bool equals(StyleValue const&) const;
-
-    ValueComparingRefPtr<StyleValue const> resolve_relative_form(ColorResolutionContext const&) const;
-
-    ValueComparingNonnullRefPtr<StyleValue const> computed_value_form() const;
-
-    bool serializes_as_color_function() const
-    {
-        return descriptor().serialization_behavior == SerializationBehavior::ColorFunction;
-    }
-
 private:
     friend class StyleValue;
 
@@ -72,10 +44,6 @@ private:
         Optional<Utf16FlyString> name,
         ValueComparingRefPtr<StyleValue const> origin_color)
         : ColorStyleValue(make_color_function_data(color_type, color_syntax, c1, c2, c3, alpha, name, origin_color))
-        , m_channels { move(c1), move(c2), move(c3) }
-        , m_alpha(move(alpha))
-        , m_name(move(name))
-        , m_origin_color(move(origin_color))
     {
     }
 
@@ -93,11 +61,6 @@ private:
             alpha_data, name.has_value(), name.has_value() ? name->to_raw_leaked() : 0,
             origin_color_data);
     }
-
-    Array<ValueComparingNonnullRefPtr<StyleValue const>, 3> m_channels;
-    ValueComparingRefPtr<StyleValue const> m_alpha;
-    Optional<Utf16FlyString> m_name;
-    ValueComparingRefPtr<StyleValue const> m_origin_color;
 };
 
 }

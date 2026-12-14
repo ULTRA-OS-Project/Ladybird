@@ -22,7 +22,7 @@ dictionary CSSNumericType {
 };
 
 // https://drafts.css-houdini.org/css-typed-om-1/#cssnumericvalue
-[Exposed=(Window, Worker, PaintWorklet, LayoutWorklet)]
+[Exposed=(Window, Worker, PaintWorklet, LayoutWorklet), ImplementedIn=Rust]
 interface CSSNumericValue : CSSStyleValue {
     CSSNumericValue add(CSSNumberish... values);
     CSSNumericValue sub(CSSNumberish... values);
@@ -33,11 +33,11 @@ interface CSSNumericValue : CSSStyleValue {
 
     [ImplementedAs=equals_for_bindings] boolean equals(CSSNumberish... value);
 
-    CSSUnitValue to(Utf16USVString unit);
-    // FIXME: CSSMathSum toSum(USVString... units);
+    CSSUnitValue to(USVString unit);
+    [FIXME] CSSMathSum toSum(USVString... units);
     [ImplementedAs=type_for_bindings] CSSNumericType type();
 
-    [Exposed=Window] static CSSNumericValue parse(Utf16USVString cssText);
+    [Exposed=Window] static CSSNumericValue parse(USVString cssText);
 };
 
 // https://drafts.css-houdini.org/css-typed-om-1/#typedefdef-cssnumberish

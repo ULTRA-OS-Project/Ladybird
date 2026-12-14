@@ -17,10 +17,21 @@ class WeakBlock;
 
 class WeakImpl {
 public:
+    enum class State {
+        Allocated,
+        Freelist,
+        // The state of the null impl, which all threads share, so it does not count references.
+        Null,
+    };
+
     // NOTE: Null GC::Weaks point at this WeakImpl. This allows Weak to always chase the impl pointer without null-checking it.
     static GC_API WeakImpl the_null_weak_impl;
 
     WeakImpl() = default;
+    explicit constexpr WeakImpl(State state)
+        : m_state(state)
+    {
+    }
     WeakImpl(void* ptr)
         : m_ptr(ptr)
     {
@@ -32,19 +43,21 @@ public:
     bool operator==(WeakImpl const& other) const { return m_ptr == other.m_ptr; }
     bool operator!=(WeakImpl const& other) const { return m_ptr != other.m_ptr; }
 
-    void ref() const { ++m_ref_count; }
+    void ref() const
+    {
+        if (m_state != State::Null)
+            ++m_ref_count;
+    }
     void unref() const
     {
+        if (m_state == State::Null)
+            return;
         VERIFY(m_ref_count);
         --m_ref_count;
     }
 
     size_t ref_count() const { return m_ref_count; }
-
-    enum class State {
-        Allocated,
-        Freelist,
-    };
+    static constexpr size_t value_offset() { return offsetof(WeakImpl, m_ptr); }
 
     void set_state(State state) { m_state = state; }
     State state() const { return m_state; }
@@ -89,6 +102,12 @@ public:
     Weak(Ref<U> const& other)
     requires(IsConvertible<U*, T*>);
 
+    Weak(Ptr<T> const& other);
+
+    template<typename U>
+    Weak(Ptr<U> const& other)
+    requires(IsConvertible<U*, T*>);
+
     Weak& operator=(Weak const& other) = default;
 
     template<typename U>
@@ -100,6 +119,12 @@ public:
     }
 
     Weak& operator=(Ref<T> const& other);
+
+    Weak& operator=(Ptr<T> const& other);
+
+    template<typename U>
+    Weak& operator=(Ptr<U> const& other)
+    requires(IsConvertible<U*, T*>);
 
     template<typename U>
     Weak& operator=(Ref<U> const& other)
@@ -120,7 +145,7 @@ public:
     T* operator->() const
     {
         ASSERT(ptr());
-        return ptr();
+        return ptr().ptr();
     }
 
     [[nodiscard]] T& operator*() const
@@ -134,7 +159,7 @@ public:
     explicit operator bool() const { return !!ptr(); }
     bool operator!() const { return !ptr(); }
 
-    operator T*() const { return ptr(); }
+    operator T*() const { return ptr().ptr(); }
 
     Ref<T> as_nonnull() const
     {
@@ -162,13 +187,13 @@ auto weak_callback(T& obj, Callback&& callback)
 template<typename T, typename U>
 inline bool operator==(Weak<T> const& a, Ptr<U> const& b)
 {
-    return a.ptr() == b.ptr();
+    return a.ptr() == b;
 }
 
 template<typename T, typename U>
 inline bool operator==(Weak<T> const& a, Ref<U> const& b)
 {
-    return a.ptr() == b.ptr();
+    return a.ptr() == b;
 }
 
 }
@@ -179,7 +204,7 @@ template<typename T>
 struct Formatter<GC::Weak<T>> : Formatter<T const*> {
     ErrorOr<void> format(FormatBuilder& builder, GC::Weak<T> const& value)
     {
-        return Formatter<T const*>::format(builder, value.ptr());
+        return Formatter<T const*>::format(builder, value.ptr().ptr());
     }
 };
 

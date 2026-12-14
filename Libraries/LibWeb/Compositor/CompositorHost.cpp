@@ -4,14 +4,20 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGfx/PaintingSurface.h>
+#include <AK/NonnullOwnPtr.h>
+#include <AK/Optional.h>
+#include <LibMediaCodecs/VideoFrame.h>
+#include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Compositor/CompositorHost.h>
-#include <LibWeb/Painting/Canvas2DCommandStream.h>
-#include <LibWeb/Painting/DisplayList.h>
+#include <LibWeb/Compositor/RenderClock.h>
+#include <LibWeb/Layout/LayoutRustFFI.h>
+
+// The Paint stage keeps what the compositor keeps of the display lists sent for each context.
+extern "C" void paint_stage_forget_destroyed_compositor_context(u64 context_id);
 
 namespace Web::Compositor {
 
-CompositorContextHandle::CompositorContextHandle(CompositorHost& host, CompositorContextId context_id)
+CompositorContextHandle::CompositorContextHandle(CompositorHost& host, Web::CompositorContextId context_id)
     : m_host(host)
     , m_context_id(context_id)
 {
@@ -22,7 +28,7 @@ CompositorContextHandle::~CompositorContextHandle()
     m_host.destroy_context(m_context_id);
 }
 
-void CompositorContextHandle::set_parent_context(Optional<CompositorContextId> parent_context_id)
+void CompositorContextHandle::set_parent_context(Optional<Web::CompositorContextId> parent_context_id)
 {
     m_host.set_parent_context(m_context_id, parent_context_id);
 }
@@ -32,37 +38,20 @@ void CompositorContextHandle::stop_presenting_to_client()
     m_host.stop_presenting_to_client(m_context_id);
 }
 
-void CompositorContextHandle::update_display_list(NonnullRefPtr<Painting::DisplayList> display_list, Painting::AccumulatedVisualContextTree visual_context_tree, Painting::DisplayListResourceTransaction&& resource_transaction, Painting::ScrollStateSnapshot&& scroll_state_snapshot)
+bool CompositorContextHandle::has_compositor_connection() const
 {
-    // Pending canvas commands (and present markers) must reach the Compositor
-    // before a display list that samples the presented canvas surfaces.
+    return m_host.compositor_connection();
+}
+
+bool CompositorContextHandle::ready_for_frame()
+{
     m_host.flush_canvas_2d_stream();
-    m_host.update_display_list(m_context_id, move(display_list), move(visual_context_tree), move(resource_transaction), move(scroll_state_snapshot));
+    return m_host.compositor_connection();
 }
 
-void CompositorContextHandle::update_visual_context_tree(Painting::AccumulatedVisualContextTree visual_context_tree)
+void CompositorContextHandle::invalidate_keyboard_scroll_state(u64 generation)
 {
-    m_host.update_visual_context_tree(m_context_id, move(visual_context_tree));
-}
-
-void CompositorContextHandle::add_video_sink(Media::VideoSinkHandle video_sink_handle)
-{
-    m_host.add_video_sink(video_sink_handle);
-}
-
-void CompositorContextHandle::remove_video_sink(Media::VideoSinkHandle video_sink_handle)
-{
-    m_host.remove_video_sink(video_sink_handle);
-}
-
-void CompositorContextHandle::set_video_update_flags(Media::VideoSinkHandle video_sink_handle, VideoUpdateFlags flags)
-{
-    m_host.set_video_update_flags(video_sink_handle, flags);
-}
-
-void CompositorContextHandle::update_scroll_state(Painting::ScrollStateSnapshot&& scroll_state_snapshot)
-{
-    m_host.update_scroll_state(m_context_id, move(scroll_state_snapshot));
+    m_host.invalidate_keyboard_scroll_state(m_context_id, generation);
 }
 
 void CompositorContextHandle::invalidate_wheel_event_listener_state(u64 generation)
@@ -70,66 +59,391 @@ void CompositorContextHandle::invalidate_wheel_event_listener_state(u64 generati
     m_host.invalidate_wheel_event_listener_state(m_context_id, generation);
 }
 
-AsyncScrollEnqueueResult CompositorContextHandle::async_scroll_by(UniqueNodeID expected_document_id, Gfx::FloatPoint position,
-    Gfx::FloatPoint delta_in_device_pixels, Gfx::IntRect viewport_rect, AsyncScrollOperationTracking operation_tracking)
+Compositing::WheelEventAnswer CompositorContextHandle::take_wheel_event_from_main_thread(Web::MouseEvent const& event, Compositing::AsyncScrollOperationTracking operation_tracking, Compositing::WheelEventRouting routing)
 {
-    return m_host.async_scroll_by(m_context_id, expected_document_id, position, delta_in_device_pixels, viewport_rect, operation_tracking);
+    return m_host.take_wheel_event_from_main_thread(m_context_id, event, operation_tracking, routing);
 }
 
-AsyncScrollEnqueueResult CompositorContextHandle::smooth_scroll_to(AsyncScrollNodeStableID stable_node_id, Gfx::FloatPoint offset_in_device_pixels, Gfx::IntRect viewport_rect, double device_pixels_per_css_pixel)
+Compositing::WheelEventAnswer CompositorContextHandle::wheel_event_let_through(Compositing::WheelStepLetThrough const& step, Compositing::AsyncScrollOperationTracking operation_tracking)
 {
-    return m_host.smooth_scroll_to(m_context_id, stable_node_id, offset_in_device_pixels, viewport_rect, device_pixels_per_css_pixel);
+    return m_host.wheel_event_let_through(m_context_id, step, operation_tracking);
 }
 
-void CompositorContextHandle::cancel_smooth_scroll(AsyncScrollNodeStableID stable_node_id)
+void CompositorContextHandle::wheel_event_canceled(u64 wheel_gesture_id)
 {
-    m_host.cancel_smooth_scroll(m_context_id, stable_node_id);
+    m_host.wheel_event_canceled(m_context_id, wheel_gesture_id);
 }
 
-PendingAsyncScrollUpdates CompositorContextHandle::take_pending_async_scroll_updates()
+String CompositorContextHandle::scroll_state_for_testing(Web::AsyncScrollNodeStableID stretched_scroller)
 {
-    return m_host.take_pending_async_scroll_updates(m_context_id);
+    return m_host.scroll_state_for_testing(m_context_id, stretched_scroller);
 }
 
-void CompositorContextHandle::viewport_size_updated(Gfx::IntSize viewport_size, WindowResizingInProgress window_resize_in_progress)
+void CompositorContextHandle::synchronize_for_testing()
 {
-    m_host.viewport_size_updated(m_context_id, viewport_size, window_resize_in_progress);
+    m_host.synchronize_for_testing();
 }
 
-void CompositorContextHandle::present_frame(Gfx::IntRect viewport_rect, Gfx::IntRect damage_rect)
+Optional<Compositing::FirstWheelStepRouteForTesting> CompositorContextHandle::route_first_wheel_step_for_testing(Gfx::FloatPoint position, Gfx::FloatPoint delta_in_css_pixels)
+{
+    return m_host.route_first_wheel_step_for_testing(m_context_id, position, delta_in_css_pixels);
+}
+
+void CompositorContextHandle::begin_input_trace_for_testing()
+{
+    m_host.begin_input_trace_for_testing(m_context_id);
+}
+
+void CompositorContextHandle::clear_per_test_input_state_for_testing()
+{
+    m_host.clear_per_test_input_state_for_testing(m_context_id);
+}
+
+Vector<Web::InputTraceRecord> CompositorContextHandle::take_input_trace_for_testing()
+{
+    return m_host.take_input_trace_for_testing(m_context_id);
+}
+
+Compositing::PendingAsyncScrollUpdates CompositorContextHandle::take_pending_async_scroll_updates(Compositing::AsyncScrollUpdateFreshness freshness)
+{
+    return m_host.take_pending_async_scroll_updates(m_context_id, freshness);
+}
+
+void CompositorContextHandle::viewport_size_updated(Gfx::IntSize viewport_size, double device_pixel_ratio, Compositing::WindowResizingInProgress window_resize_in_progress)
+{
+    m_host.viewport_size_updated(m_context_id, viewport_size, device_pixel_ratio, window_resize_in_progress);
+}
+
+bool CompositorContextHandle::request_rendering_opportunity(double maximum_frames_per_second)
+{
+    return m_host.request_rendering_opportunity(m_context_id, maximum_frames_per_second);
+}
+
+void CompositorContextHandle::hurry_rendering_opportunity()
+{
+    m_host.hurry_rendering_opportunity(m_context_id);
+}
+
+void CompositorContextHandle::request_screenshot(NonnullRefPtr<Gfx::Bitmap> target_bitmap, Gfx::IntPoint origin, Function<void(ScreenshotResult)>&& callback)
 {
     m_host.flush_canvas_2d_stream();
-    m_host.present_frame(m_context_id, viewport_rect, damage_rect);
+    m_host.request_screenshot(m_context_id, move(target_bitmap), origin, move(callback));
 }
 
-void CompositorContextHandle::request_screenshot(NonnullRefPtr<Gfx::PaintingSurface> target_surface, Function<void()>&& callback)
+void CompositorContextHandle::prepare_remote_descendants_for_screenshot(Function<void()>&& callback)
 {
-    m_host.flush_canvas_2d_stream();
-    m_host.request_screenshot(m_context_id, move(target_surface), move(callback));
+    m_host.prepare_remote_descendants_for_screenshot(m_context_id, move(callback));
+}
+
+extern "C" {
+
+void* web_canvas_2d_stream_create();
+void web_canvas_2d_stream_destroy(void* stream);
+void web_canvas_2d_stream_flush(void* stream, CompositorConnection* connection);
+void web_canvas_2d_stream_discard(void* stream);
 }
 
 CompositorHost::CompositorHost()
-    : m_canvas_2d_stream(adopt_ref(*new Painting::Canvas2DCommandStream()))
+    : m_canvas_2d_stream(web_canvas_2d_stream_create())
 {
 }
 
-CompositorHost::~CompositorHost() = default;
+CompositorHost::~CompositorHost()
+{
+    web_canvas_2d_stream_destroy(m_canvas_2d_stream);
+}
 
-OwnPtr<CompositorContextHandle> CompositorHost::create_context(CompositorContextId context_id)
+OwnPtr<CompositorContextHandle> CompositorHost::create_context(Web::CompositorContextId context_id)
 {
     return adopt_own(*new CompositorContextHandle(*this, context_id));
 }
 
+Optional<CompositorHost::Canvas2DTransport> CompositorHost::create_canvas_2d_transport()
+{
+    auto* connection = compositor_connection();
+    if (!connection)
+        return {};
+    connection->ref();
+    return Canvas2DTransport { .stream = m_canvas_2d_stream, .connection = connection };
+}
+
 void CompositorHost::flush_canvas_2d_stream()
 {
-    if (m_canvas_2d_stream->is_empty())
-        return;
-    send_canvas_2d_stream(*m_canvas_2d_stream);
+    if (auto* connection = compositor_connection())
+        web_canvas_2d_stream_flush(m_canvas_2d_stream, connection);
 }
 
 void CompositorHost::discard_canvas_2d_stream()
 {
-    (void)m_canvas_2d_stream->take_segments();
+    web_canvas_2d_stream_discard(m_canvas_2d_stream);
+}
+
+Optional<Web::Compositor::PlaceholderCanvasLink> CompositorHost::allocate_placeholder_canvas()
+{
+    if (auto* connection = compositor_connection())
+        return connection->allocate_placeholder_canvas();
+    return {};
+}
+
+void CompositorHost::release_placeholder_canvas(Compositing::CanvasId canvas_id)
+{
+    if (auto* connection = compositor_connection())
+        connection->release_placeholder_canvas(canvas_id);
+}
+
+void CompositorHost::commit_placeholder_canvas(Web::Compositor::PlaceholderCanvasLink link, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize size, bool origin_clean)
+{
+    if (auto* connection = compositor_connection())
+        connection->commit_placeholder_canvas(link, source_canvas_id, size, origin_clean);
+}
+
+Web::Compositor::PlaceholderCanvasPixels CompositorHost::read_placeholder_canvas_pixels(Compositing::CanvasId canvas_id, Gfx::IntRect rect)
+{
+    if (auto* connection = compositor_connection())
+        return connection->get_placeholder_canvas_pixels(canvas_id, rect);
+    return {};
+}
+
+bool CompositorHost::rasterize_image(Layout::RustFFI::FfiImageRasterization const& image, NonnullRefPtr<Gfx::Bitmap> target) const
+{
+    auto* connection = compositor_connection();
+    if (!connection)
+        return false;
+    return connection->rasterize_image(image, move(target));
+}
+
+bool CompositorHost::rasterize_last_recording(Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, NonnullRefPtr<Gfx::Bitmap> target) const
+{
+    auto* connection = compositor_connection();
+    if (!connection)
+        return false;
+    return connection->rasterize_last_recording(document_host, read, move(target));
+}
+
+bool CompositorHost::rasterize_element(Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const& inputs, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const& publish, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, Layout::RustFFI::FfiElementRasterTarget const& target, CSSPixelSize& size, CSSPixelPoint& point_in_raster) const
+{
+    auto* connection = compositor_connection();
+    if (!connection)
+        return false;
+    return connection->rasterize_element(document_host, read, viewport, inputs, element, publish, maximum_size, point_in_viewport, target, size, point_in_raster);
+}
+
+void CompositorHost::destroy_context(Web::CompositorContextId context_id)
+{
+    paint_stage_forget_destroyed_compositor_context(context_id.value());
+    if (auto* connection = compositor_connection()) {
+        connection->destroy_context(context_id);
+        // A connection attached the render clock, whose lanes of the context hear of it no more.
+        RenderClock::the().forget_context(context_id);
+    }
+    context_was_destroyed(context_id);
+}
+
+void CompositorHost::set_parent_context(Web::CompositorContextId context_id, Optional<Web::CompositorContextId> parent_context_id)
+{
+    if (auto* connection = compositor_connection())
+        connection->set_parent_context(context_id, parent_context_id);
+}
+
+void CompositorHost::stop_presenting_to_client(Web::CompositorContextId context_id)
+{
+    if (auto* connection = compositor_connection())
+        connection->stop_presenting_to_client(context_id);
+}
+
+void CompositorHost::add_animated_image(u64 frame_id, AnimatedImageRegistration image)
+{
+    if (auto* connection = compositor_connection())
+        connection->add_animated_image(frame_id, image);
+    m_animated_images.set(frame_id, move(image));
+}
+
+void CompositorHost::remove_animated_image(u64 frame_id)
+{
+    m_animated_images.remove(frame_id);
+    if (auto* connection = compositor_connection())
+        connection->remove_animated_image(frame_id);
+}
+
+void CompositorHost::start_animated_image(u64 frame_id)
+{
+    m_animated_images.get(frame_id)->is_started = true;
+    if (auto* connection = compositor_connection())
+        connection->start_animated_image(frame_id);
+}
+
+void CompositorHost::stop_animated_image(u64 frame_id)
+{
+    m_animated_images.get(frame_id)->is_started = false;
+    if (auto* connection = compositor_connection())
+        connection->stop_animated_image(frame_id);
+}
+
+AnimatedImageState CompositorHost::animated_image_state_for_testing(u64 frame_id) const
+{
+    if (auto* connection = compositor_connection())
+        return connection->animated_image_state_for_testing(frame_id);
+    return {};
+}
+
+void CompositorHost::register_animated_images_with_new_compositor()
+{
+    auto* connection = compositor_connection();
+    if (!connection)
+        return;
+    for (auto const& [frame_id, image] : m_animated_images) {
+        connection->add_animated_image(frame_id, image);
+        if (image.is_started)
+            connection->start_animated_image(frame_id);
+    }
+}
+
+bool CompositorHost::add_video_sink(Media::VideoSinkHandle video_sink_handle, NonnullRefPtr<Compositing::VideoFramePresentationPage> presentation_page)
+{
+    auto* connection = compositor_connection();
+    if (!connection)
+        return false;
+    connection->add_video_sink(video_sink_handle, move(presentation_page));
+    return true;
+}
+
+void CompositorHost::remove_video_sink(Media::VideoSinkHandle video_sink_handle)
+{
+    if (auto* connection = compositor_connection())
+        connection->remove_video_sink(video_sink_handle);
+}
+
+void CompositorHost::bring_video_sink_up_to_date(Media::VideoSinkHandle video_sink_handle, Optional<MonotonicTime> deadline)
+{
+    if (auto* connection = compositor_connection())
+        connection->bring_video_sink_up_to_date(video_sink_handle, deadline);
+}
+
+Compositing::VideoFrameHold::ReleaseThroughCompositor CompositorHost::video_frame_hold_releaser_for_current_connection() const
+{
+    auto* connection = compositor_connection();
+    if (!connection)
+        return {};
+    return [weak_connection = connection->make_weak_ptr<CompositorConnection>()](Media::VideoSinkHandle video_sink_handle, u64 generation) {
+        if (auto connection = weak_connection.strong_ref())
+            connection->release_video_frame_hold(video_sink_handle, generation);
+    };
+}
+
+void CompositorHost::invalidate_keyboard_scroll_state(Web::CompositorContextId context_id, u64 generation)
+{
+    if (auto* connection = compositor_connection())
+        connection->invalidate_keyboard_scroll_state(context_id, generation);
+}
+
+void CompositorHost::invalidate_wheel_event_listener_state(Web::CompositorContextId context_id, u64 generation)
+{
+    if (auto* connection = compositor_connection())
+        connection->invalidate_wheel_event_listener_state(context_id, generation);
+}
+
+Compositing::WheelEventAnswer CompositorHost::take_wheel_event_from_main_thread(Web::CompositorContextId context_id, Web::MouseEvent const& event, Compositing::AsyncScrollOperationTracking operation_tracking, Compositing::WheelEventRouting routing)
+{
+    if (auto* connection = compositor_connection())
+        return connection->take_wheel_event_from_main_thread(context_id, event, operation_tracking, routing);
+    return {};
+}
+
+Compositing::WheelEventAnswer CompositorHost::wheel_event_let_through(Web::CompositorContextId context_id, Compositing::WheelStepLetThrough const& step, Compositing::AsyncScrollOperationTracking operation_tracking)
+{
+    if (auto* connection = compositor_connection())
+        return connection->wheel_event_let_through(context_id, step, operation_tracking);
+    return {};
+}
+
+void CompositorHost::wheel_event_canceled(Web::CompositorContextId context_id, u64 wheel_gesture_id)
+{
+    if (auto* connection = compositor_connection())
+        connection->wheel_event_canceled(context_id, wheel_gesture_id);
+}
+
+String CompositorHost::scroll_state_for_testing(Web::CompositorContextId context_id, Web::AsyncScrollNodeStableID stretched_scroller)
+{
+    if (auto* connection = compositor_connection())
+        return connection->scroll_state_for_testing(context_id, stretched_scroller);
+    return {};
+}
+
+void CompositorHost::synchronize_for_testing()
+{
+    if (auto* connection = compositor_connection())
+        connection->synchronize_for_testing();
+}
+
+Optional<Compositing::FirstWheelStepRouteForTesting> CompositorHost::route_first_wheel_step_for_testing(Web::CompositorContextId context_id, Gfx::FloatPoint position, Gfx::FloatPoint delta_in_css_pixels)
+{
+    if (auto* connection = compositor_connection())
+        return connection->route_first_wheel_step_for_testing(context_id, position, delta_in_css_pixels);
+    return {};
+}
+
+void CompositorHost::begin_input_trace_for_testing(Web::CompositorContextId context_id)
+{
+    if (auto* connection = compositor_connection())
+        connection->begin_input_trace_for_testing(context_id);
+}
+
+void CompositorHost::clear_per_test_input_state_for_testing(Web::CompositorContextId context_id)
+{
+    if (auto* connection = compositor_connection())
+        connection->clear_per_test_input_state_for_testing(context_id);
+}
+
+Vector<Web::InputTraceRecord> CompositorHost::take_input_trace_for_testing(Web::CompositorContextId context_id)
+{
+    if (auto* connection = compositor_connection())
+        return connection->take_input_trace_for_testing(context_id);
+    return {};
+}
+
+Compositing::PendingAsyncScrollUpdates CompositorHost::take_pending_async_scroll_updates(Web::CompositorContextId context_id, Compositing::AsyncScrollUpdateFreshness freshness)
+{
+    if (auto* connection = compositor_connection())
+        return connection->take_pending_async_scroll_updates(context_id, freshness);
+    return {};
+}
+
+void CompositorHost::viewport_size_updated(Web::CompositorContextId context_id, Gfx::IntSize viewport_size, double device_pixel_ratio, Compositing::WindowResizingInProgress window_resize_in_progress)
+{
+    if (auto* connection = compositor_connection())
+        connection->viewport_size_updated(context_id, viewport_size, device_pixel_ratio, window_resize_in_progress);
+}
+
+bool CompositorHost::request_rendering_opportunity(Web::CompositorContextId context_id, double maximum_frames_per_second)
+{
+    if (auto* connection = compositor_connection())
+        return connection->request_rendering_opportunity(context_id, maximum_frames_per_second);
+    return false;
+}
+
+void CompositorHost::hurry_rendering_opportunity(Web::CompositorContextId context_id)
+{
+    if (auto* connection = compositor_connection())
+        connection->hurry_rendering_opportunity(context_id);
+}
+
+void CompositorHost::prepare_remote_descendants_for_screenshot(Web::CompositorContextId context_id, Function<void()>&& callback)
+{
+    if (auto* connection = compositor_connection()) {
+        connection->prepare_remote_descendants_for_screenshot(context_id, move(callback));
+        return;
+    }
+    callback();
+}
+
+void CompositorHost::request_screenshot(Web::CompositorContextId context_id, NonnullRefPtr<Gfx::Bitmap> target_bitmap, Gfx::IntPoint origin, Function<void(ScreenshotResult)>&& callback)
+{
+    if (auto* connection = compositor_connection()) {
+        connection->request_screenshot(context_id, move(target_bitmap), origin, move(callback));
+        return;
+    }
+    if (callback)
+        callback(ScreenshotResult::Failed);
 }
 
 }

@@ -6,13 +6,20 @@
 
 #pragma once
 
+#include <AK/Array.h>
 #include <AK/Badge.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/kmalloc.h>
 #include <LibCore/EventLoopImplementation.h>
+#include <LibCore/Handle.h>
 
+class QAbstractEventDispatcher;
 class QEvent;
 class QEventLoop;
 class QSocketNotifier;
+#if defined(AK_OS_WINDOWS)
+class QWinEventNotifier;
+#endif
 
 namespace Ladybird {
 
@@ -21,11 +28,13 @@ class EventLoopImplementationQtEventTarget;
 
 class EventLoopManagerQt final : public Core::EventLoopManager {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     EventLoopManagerQt();
     virtual ~EventLoopManagerQt() override;
     virtual NonnullOwnPtr<Core::EventLoopImplementation> make_implementation() override;
 
-    virtual intptr_t register_timer(Core::EventReceiver&, int milliseconds, bool should_reload) override;
+    virtual intptr_t register_timer(Core::EventReceiver&, AK::Duration interval, bool should_reload) override;
     virtual void unregister_timer(intptr_t timer_id) override;
 
     virtual void register_notifier(Core::Notifier&) override;
@@ -38,7 +47,7 @@ public:
     virtual void unregister_signal(int) override;
 
 #if defined(AK_OS_WINDOWS)
-    virtual void register_process(pid_t, ESCAPING Function<void(pid_t)> exit_handler) override;
+    virtual ErrorOr<void> register_process(Core::Process const&, ESCAPING Function<void(pid_t, Optional<int> exit_code)> exit_handler) override;
     virtual void unregister_process(pid_t pid) override;
 #endif
 
@@ -48,8 +57,13 @@ private:
     static void handle_signal(int);
 
     NonnullOwnPtr<EventLoopImplementationQtEventTarget> m_main_thread_event_target;
+#if defined(AK_OS_WINDOWS)
+    QWinEventNotifier* m_signal_event_notifier { nullptr };
+    Core::Handle m_signal_event;
+#else
     QSocketNotifier* m_signal_socket_notifier { nullptr };
-    int m_signal_socket_fds[2] = { -1, -1 };
+    Array<Core::SocketHandle, 2> m_signal_sockets;
+#endif
 };
 
 class EventLoopImplementationQt final : public Core::EventLoopImplementation {
@@ -73,6 +87,7 @@ private:
     bool is_main_loop() const { return m_main_loop; }
 
     NonnullOwnPtr<QEventLoop> m_event_loop;
+    QAbstractEventDispatcher* m_event_dispatcher { nullptr };
     bool m_main_loop { false };
 };
 

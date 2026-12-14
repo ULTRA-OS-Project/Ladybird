@@ -10,6 +10,7 @@
 #include <AK/Optional.h>
 #include <AK/Traits.h>
 #include <AK/Utf16String.h>
+#include <AK/kmalloc.h>
 
 namespace AK {
 
@@ -18,12 +19,13 @@ class [[nodiscard]] Utf16FlyString {
     AK_MAKE_DEFAULT_COPYABLE(Utf16FlyString);
 
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     constexpr Utf16FlyString() = default;
+    ALWAYS_INLINE ~Utf16FlyString() = default;
 
     static Utf16FlyString from_utf8(StringView);
     static Utf16FlyString from_utf8(String const& string) { return from_utf8_without_validation(string); }
-    static Utf16FlyString from_utf8(FlyString const& string) { return from_utf8_without_validation(string); }
-    static Utf16FlyString from_fly_string(FlyString const& string) { return from_utf8_without_validation(string); }
     static Utf16FlyString from_ascii_without_validation(StringView);
     static Utf16FlyString from_utf8_without_validation(StringView);
     static Utf16FlyString from_utf8_but_should_be_ported_to_utf16(StringView string) { return from_utf8_without_validation(string); }
@@ -41,9 +43,19 @@ public:
         return m_data.raw({});
     }
 
+    // Transfer this string's existing ownership reference to an FFI caller. The caller must
+    // eventually pass the raw value to adopt_raw() or unref_raw().
+    [[nodiscard]] FlatPtr into_raw() &&
+    {
+        return m_data.leak_raw(Badge<Utf16FlyString> {});
+    }
+
+    [[nodiscard]] FlatPtr raw_identity() const { return m_data.raw({}); }
+    [[nodiscard]] bool has_short_ascii_storage() const { return m_data.has_short_ascii_storage(); }
+
     [[nodiscard]] static Utf16FlyString from_raw(FlatPtr raw)
     {
-        auto base = Detail::Utf16StringBase::adopt_raw({}, raw);
+        auto base = Detail::Utf16StringBase::adopt_raw(Badge<Utf16FlyString> {}, raw);
         if (base.has_long_storage())
             base.data({})->ref();
 
@@ -52,10 +64,24 @@ public:
         return string;
     }
 
+    // Adopt a raw value produced by into_raw() without changing its reference count.
+    [[nodiscard]] static Utf16FlyString adopt_raw(FlatPtr raw)
+    {
+        return Utf16FlyString { Detail::Utf16StringBase::adopt_raw(Badge<Utf16FlyString> {}, raw) };
+    }
+
+    static void ref_raw(FlatPtr raw)
+    {
+        auto string = adopt_raw(raw);
+        if (string.m_data.has_long_storage())
+            string.m_data.data({})->ref();
+        (void)move(string).into_raw();
+    }
+
     static void unref_raw(FlatPtr raw)
     {
         // Adopt the bridge's reference and let it drop.
-        auto base = Detail::Utf16StringBase::adopt_raw({}, raw);
+        auto string = adopt_raw(raw);
     }
 
     template<typename T>
@@ -81,8 +107,8 @@ public:
     {
         auto view = m_data.utf16_view();
 
-        if (view.has_ascii_storage()) {
-            if (!any_of(view.ascii_span(), is_ascii_upper_alpha))
+        if (view.has_latin1_storage()) {
+            if (!any_of(view.latin1_span(), is_ascii_upper_alpha))
                 return *this;
         } else {
             if (!any_of(view.utf16_span(), is_ascii_upper_alpha))
@@ -96,8 +122,8 @@ public:
     {
         auto view = m_data.utf16_view();
 
-        if (view.has_ascii_storage()) {
-            if (!any_of(view.ascii_span(), is_ascii_lower_alpha))
+        if (view.has_latin1_storage()) {
+            if (!any_of(view.latin1_span(), is_ascii_lower_alpha))
                 return *this;
         } else {
             if (!any_of(view.utf16_span(), is_ascii_lower_alpha))
@@ -219,14 +245,23 @@ struct SentinelOptionalTraits<Utf16FlyString> {
 
 template<>
 class Optional<Utf16FlyString> : public SentinelOptional<Utf16FlyString> {
+    AK_MAKE_DEFAULT_MOVABLE(Optional);
+    AK_MAKE_DEFAULT_COPYABLE(Optional);
+
 public:
     using SentinelOptional::SentinelOptional;
+    ALWAYS_INLINE ~Optional() = default;
 };
 
 template<>
 struct Traits<Utf16FlyString> : public DefaultTraits<Utf16FlyString> {
     static unsigned hash(Utf16FlyString const& string) { return string.hash(); }
     static constexpr bool may_have_slow_equality_check() { return false; }
+};
+
+struct ASCIICaseInsensitiveUtf16FlyStringTraits : public Traits<Utf16FlyString> {
+    static unsigned hash(Utf16FlyString const& string) { return string.ascii_case_insensitive_hash(); }
+    static bool equals(Utf16FlyString const& a, Utf16FlyString const& b) { return a.equals_ignoring_ascii_case(b); }
 };
 
 template<>

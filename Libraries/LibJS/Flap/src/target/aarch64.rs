@@ -14,7 +14,7 @@ use super::description::{
 };
 use super::emitter::{
     SimpleInstruction, SimpleOperand, emit_file_header, emit_handlers, emit_label, emit_program,
-    emit_simple_instruction, integer, native, pair, simple, single, w, word,
+    emit_simple_instruction, integer, native, pair, quad, simple, single, vector, w, word,
 };
 use super::ir::{
     MachineCondition as Condition, MachineFunction as Handler, MachineInstruction, MachineMemoryAddress,
@@ -23,10 +23,12 @@ use super::ir::{
 use super::machine_verify::{define_machine_opcodes, operands_match};
 use super::registers::{PhysicalRegister, aarch64 as registers};
 use crate::frontend::layout::KnownLayoutConstant;
+use crate::runtime_interface::{BREAKPOINT_CHECK, FALLBACK_HANDLER};
 use crate::{Architecture, CompileOptions, ObjectFormat};
 use std::fmt::Write;
 
 pub(crate) mod finalize;
+mod wasm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum AddSubtractOperation {
@@ -101,7 +103,7 @@ impl AddressIndexShift {
         match (width, scale) {
             (MemoryWidth::HalfWord, 2) => Some(Self::One),
             (MemoryWidth::Word | MemoryWidth::Float, 4) => Some(Self::Two),
-            (MemoryWidth::DoubleWord, 8) => Some(Self::Three),
+            (MemoryWidth::DoubleWord | MemoryWidth::Double, 8) => Some(Self::Three),
             _ => None,
         }
     }
@@ -114,6 +116,40 @@ pub(crate) enum MemoryAddressing {
     UnscaledImmediate,
     Register,
     ShiftedRegister(AddressIndexShift),
+}
+
+/// One operand of a generic instruction, which the WebAssembly profile's numeric, vector, and atomic operations
+/// expand into. Registers and immediates take the instruction's operands in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Slot {
+    /// A register's number between a prefix and a suffix, like `w` and `` for w0, or `v` and `.4s` for v0.4s.
+    Register(&'static str, &'static str),
+    Immediate,
+    HexImmediate,
+    Literal(&'static str),
+}
+
+fn generic_instruction(mnemonic: &'static str, slots: [Option<Slot>; 4]) -> SimpleInstruction {
+    let mut operands = [None; 4];
+    let mut index = 0;
+    for (operand, slot) in operands.iter_mut().zip(slots) {
+        *operand = slot.map(|slot| match slot {
+            Slot::Register(prefix, suffix) => {
+                index += 1;
+                SimpleOperand::Register(index - 1, super::emitter::SimpleRegister::Numbered(prefix, suffix))
+            }
+            Slot::Immediate => {
+                index += 1;
+                SimpleOperand::HashImmediate(index - 1, false)
+            }
+            Slot::HexImmediate => {
+                index += 1;
+                SimpleOperand::HashImmediate(index - 1, true)
+            }
+            Slot::Literal(text) => SimpleOperand::Literal(text),
+        });
+    }
+    (mnemonic, operands)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -136,13 +172,18 @@ pub(crate) enum FloatConversion {
     FloatToDouble,
     DoubleToFloat,
     DoubleToSigned32Truncate,
+    DoubleToSigned64Truncate,
     JavaScriptToSigned32,
 }
 
 fn load_instruction(width: MemoryWidth, signed: bool, addressing: MemoryAddressing) -> SimpleInstruction {
     let mnemonic = match (width, signed, addressing) {
         (
-            MemoryWidth::DoubleWord | MemoryWidth::Float | MemoryWidth::Word,
+            MemoryWidth::DoubleWord
+            | MemoryWidth::Float
+            | MemoryWidth::Double
+            | MemoryWidth::Vector
+            | MemoryWidth::Word,
             false,
             MemoryAddressing::UnscaledImmediate,
         ) => "ldur",
@@ -151,19 +192,29 @@ fn load_instruction(width: MemoryWidth, signed: bool, addressing: MemoryAddressi
         (MemoryWidth::HalfWord, true, MemoryAddressing::UnscaledImmediate) => "ldursh",
         (MemoryWidth::Byte, false, MemoryAddressing::UnscaledImmediate) => "ldurb",
         (MemoryWidth::Byte, true, MemoryAddressing::UnscaledImmediate) => "ldursb",
-        (MemoryWidth::DoubleWord | MemoryWidth::Float | MemoryWidth::Word, false, _) => "ldr",
+        (
+            MemoryWidth::DoubleWord
+            | MemoryWidth::Float
+            | MemoryWidth::Double
+            | MemoryWidth::Vector
+            | MemoryWidth::Word,
+            false,
+            _,
+        ) => "ldr",
         (MemoryWidth::Word, true, _) => "ldrsw",
         (MemoryWidth::HalfWord, false, _) => "ldrh",
         (MemoryWidth::HalfWord, true, _) => "ldrsh",
         (MemoryWidth::Byte, false, _) => "ldrb",
         (MemoryWidth::Byte, true, _) => "ldrsb",
-        (MemoryWidth::DoubleWord | MemoryWidth::Float, true, _) => {
+        (MemoryWidth::DoubleWord | MemoryWidth::Float | MemoryWidth::Double | MemoryWidth::Vector, true, _) => {
             unreachable!("unsupported finalized AArch64 signed load")
         }
     };
     let destination = match width {
         MemoryWidth::DoubleWord => native(0),
         MemoryWidth::Float => single(0),
+        MemoryWidth::Double => native(0),
+        MemoryWidth::Vector => quad(0),
         MemoryWidth::Word if signed => native(0),
         MemoryWidth::Word | MemoryWidth::HalfWord | MemoryWidth::Byte => word(0),
     };
@@ -172,18 +223,32 @@ fn load_instruction(width: MemoryWidth, signed: bool, addressing: MemoryAddressi
 
 fn store_instruction(width: MemoryWidth, addressing: MemoryAddressing) -> SimpleInstruction {
     let mnemonic = match (width, addressing) {
-        (MemoryWidth::DoubleWord | MemoryWidth::Float | MemoryWidth::Word, MemoryAddressing::UnscaledImmediate) => {
-            "stur"
-        }
+        (
+            MemoryWidth::DoubleWord
+            | MemoryWidth::Float
+            | MemoryWidth::Double
+            | MemoryWidth::Vector
+            | MemoryWidth::Word,
+            MemoryAddressing::UnscaledImmediate,
+        ) => "stur",
         (MemoryWidth::HalfWord, MemoryAddressing::UnscaledImmediate) => "sturh",
         (MemoryWidth::Byte, MemoryAddressing::UnscaledImmediate) => "sturb",
-        (MemoryWidth::DoubleWord | MemoryWidth::Float | MemoryWidth::Word, _) => "str",
+        (
+            MemoryWidth::DoubleWord
+            | MemoryWidth::Float
+            | MemoryWidth::Double
+            | MemoryWidth::Vector
+            | MemoryWidth::Word,
+            _,
+        ) => "str",
         (MemoryWidth::HalfWord, _) => "strh",
         (MemoryWidth::Byte, _) => "strb",
     };
     let source = match width {
         MemoryWidth::DoubleWord => native(1),
         MemoryWidth::Float => single(1),
+        MemoryWidth::Double => native(1),
+        MemoryWidth::Vector => quad(1),
         MemoryWidth::Word | MemoryWidth::HalfWord | MemoryWidth::Byte => word(1),
     };
     simple!(mnemonic; source, SimpleOperand::Resolved(0, ""))
@@ -240,19 +305,19 @@ define_machine_opcodes! {
     [AdvanceInstructionPointer] => Self::AdvanceInstructionPointer => [[R]] printing simple!("add"; SimpleOperand::Literal("x21"), SimpleOperand::Literal("x21"), word(0), SimpleOperand::Literal("uxtw"));
     [Load { width: MemoryWidth, signed: bool, addressing: MemoryAddressing }] => opcode @ Self::Load { width, signed, addressing } => {
         match opcode {
-            Self::Load { width: MemoryWidth::Float, .. } => operands_match(operands, &[FR, A]),
+            Self::Load { width: MemoryWidth::Float | MemoryWidth::Double | MemoryWidth::Vector, .. } => operands_match(operands, &[FR, A]),
             _ => operands_match(operands, &[R, A]),
         }
     } encoding {
         let Self::Load { width, signed, addressing } = opcode else { unreachable!() };
-        (!signed || !matches!(width, MemoryWidth::DoubleWord | MemoryWidth::Float))
+        (!signed || !matches!(width, MemoryWidth::DoubleWord | MemoryWidth::Float | MemoryWidth::Double | MemoryWidth::Vector))
             && address(1).is_some_and(|address| {
                 memory_address_is_encodable(width, addressing, address)
             })
     } printing load_instruction(width, signed, addressing);
     [Store { width: MemoryWidth, addressing: MemoryAddressing }] => opcode @ Self::Store { width, addressing } => {
         match opcode {
-            Self::Store { width: MemoryWidth::Float, .. } => operands_match(operands, &[A, FR]),
+            Self::Store { width: MemoryWidth::Float | MemoryWidth::Double | MemoryWidth::Vector, .. } => operands_match(operands, &[A, FR]),
             _ => operands_match(operands, &[A, R]),
         }
     } encoding {
@@ -282,6 +347,8 @@ define_machine_opcodes! {
             .is_some_and(|value| (0..=4095).contains(&value))
     } printing simple!(add_subtract_mnemonic(operation, FlagUpdate::Set); word(0), word(0), SimpleOperand::HashImmediate(1, false));
     [AddSubtract32RegisterWithFlags(AddSubtractOperation)] => Self::AddSubtract32RegisterWithFlags(operation) => [[R, R]] printing simple!(add_subtract_mnemonic(operation, FlagUpdate::Set); word(0), word(0), word(1));
+    [DecompressCellPointer] => Self::DecompressCellPointer => [[R, R]] printing simple!("add"; native(0), SimpleOperand::Literal("x24"), word(1), SimpleOperand::Literal("uxtw #3"));
+    [SelectNotEqualElseZero] => Self::SelectNotEqualElseZero => [[R, R]] printing simple!("csel"; native(0), native(1), SimpleOperand::Literal("xzr"), SimpleOperand::Literal("ne"));
     [AddShiftedRegister { shift: AddressIndexShift }] => Self::AddShiftedRegister { shift } => [[R, R, R]] printing simple!("add"; native(0), native(1), native(2), SimpleOperand::ShiftValue(shift.amount()));
     [MultiplyAdd64] => Self::MultiplyAdd64 => [[R, R, R, R]] printing simple!("madd"; native(0), native(1), native(2), native(3));
     [LogicalImmediate { operation: LogicalOperation, width: IntegerWidth }] => Self::LogicalImmediate { operation, width } => [[R, R, I]] encoding {
@@ -315,6 +382,7 @@ define_machine_opcodes! {
     [BranchCondition(Condition)] => Self::BranchCondition(condition) => [[L]] printing simple!(condition.aarch64_mnemonic(); SimpleOperand::Label(0));
     [Break] => Self::Break => [[]] printing simple!("brk"; SimpleOperand::Literal("#0"));
     [MoveFloatBits64] => Self::MoveFloatBits64 => [[AR, AR]] printing simple!("fmov"; native(0), native(1));
+    [MoveVector] => Self::MoveVector => [[FR, FR]] printing simple!("mov"; vector(0, "16b"), vector(1, "16b"));
     [CompareDouble] => Self::CompareDouble => [[FR, FR]] printing simple!("fcmp"; native(0), native(1));
     [FloatArithmetic(FloatBinaryOperation)] => Self::FloatArithmetic(operation) => [[FR, FR, FR]] printing simple!(match operation {
         FloatBinaryOperation::Add => "fadd",
@@ -331,13 +399,14 @@ define_machine_opcodes! {
         match conversion {
             FloatConversion::Signed64ToDouble | FloatConversion::Signed32ToDouble => operands_match(operands, &[FR, R]),
             FloatConversion::FloatToDouble | FloatConversion::DoubleToFloat => operands_match(operands, &[FR, FR]),
-            FloatConversion::DoubleToSigned32Truncate | FloatConversion::JavaScriptToSigned32 => operands_match(operands, &[R, FR]),
+            FloatConversion::DoubleToSigned32Truncate | FloatConversion::DoubleToSigned64Truncate | FloatConversion::JavaScriptToSigned32 => operands_match(operands, &[R, FR]),
         }
     } printing match conversion {
         FloatConversion::Signed64ToDouble => simple!("scvtf"; native(0), native(1)),
         FloatConversion::Signed32ToDouble => simple!("scvtf"; native(0), word(1)),
         FloatConversion::FloatToDouble => simple!("fcvt"; native(0), single(1)),
         FloatConversion::DoubleToFloat => simple!("fcvt"; single(0), native(1)),
+        FloatConversion::DoubleToSigned64Truncate => simple!("fcvtzs"; native(0), native(1)),
         FloatConversion::DoubleToSigned32Truncate => simple!("fcvtzs"; word(0), native(1)),
         FloatConversion::JavaScriptToSigned32 => simple!("fjcvtzs"; word(0), native(1)),
     };
@@ -397,8 +466,11 @@ define_machine_opcodes! {
     [BitClear64Immediate] => Self::BitClear64Immediate => [[R, I]] encoding {
         immediate(1).is_some_and(|value| is_logical_immediate(IntegerWidth::U64, value as u64))
     } printing simple!("bic"; native(0), native(0), SimpleOperand::HashImmediate(1, true));
+    [SignedDivide64] => Self::SignedDivide64 => [[R, R, R]] printing simple!("sdiv"; native(0), native(1), native(2));
+    [MultiplySubtract64] => Self::MultiplySubtract64 => [[R, R, R, R]] printing simple!("msub"; native(0), native(1), native(2), native(3));
     [SignedDivide32] => Self::SignedDivide32 => [[R, R, R]] printing simple!("sdiv"; word(0), word(1), word(2));
     [MultiplySubtract32] => Self::MultiplySubtract32 => [[R, R, R, R]] printing simple!("msub"; word(0), word(1), word(2), word(3));
+    [Generic(&'static str, [Option<Slot>; 4])] => Self::Generic(mnemonic, slots) => any printing generic_instruction(mnemonic, slots);
 }
 
 pub(crate) struct ImmediateMove {
@@ -509,7 +581,8 @@ pub(crate) fn unsigned_memory_offset_fits(width: MemoryWidth, offset: i64) -> bo
         MemoryWidth::Byte => (0..=4095).contains(&offset),
         MemoryWidth::HalfWord => (0..=8190).contains(&offset) && offset % 2 == 0,
         MemoryWidth::Word | MemoryWidth::Float => (0..=16380).contains(&offset) && offset % 4 == 0,
-        MemoryWidth::DoubleWord => (0..=32760).contains(&offset) && offset % 8 == 0,
+        MemoryWidth::DoubleWord | MemoryWidth::Double => (0..=32760).contains(&offset) && offset % 8 == 0,
+        MemoryWidth::Vector => (0..=65520).contains(&offset) && offset % 16 == 0,
     }
 }
 
@@ -619,7 +692,13 @@ impl Opcode {
                     }
                     _ => false,
                 };
-                if operands.iter().any(is_floating_point) {
+                let is_vector = |operand: &super::ir::Operand| {
+                    matches!(operand, super::ir::Operand::VirtualRegister(register)
+                        if register.class() == crate::types::RegisterClass::Vector)
+                };
+                if operands.iter().any(is_vector) {
+                    Self::MoveVector
+                } else if operands.iter().any(is_floating_point) {
                     Self::MoveFloatBits64
                 } else {
                     Self::MoveRegister(IntegerWidth::U64)
@@ -631,9 +710,9 @@ impl Opcode {
                 FloatingPointOperation::Convert(IntrinsicFloatConversion::Int32ToFloat64) => {
                     Self::FloatConversion(FloatConversion::Signed32ToDouble)
                 }
-                FloatingPointOperation::Convert(IntrinsicFloatConversion::Uint32ToFloat64) => {
-                    Self::FloatConversion(FloatConversion::Signed64ToDouble)
-                }
+                FloatingPointOperation::Convert(
+                    IntrinsicFloatConversion::Uint32ToFloat64 | IntrinsicFloatConversion::Int64ToFloat64,
+                ) => Self::FloatConversion(FloatConversion::Signed64ToDouble),
                 FloatingPointOperation::Convert(IntrinsicFloatConversion::Float32ToFloat64) => {
                     Self::FloatConversion(FloatConversion::FloatToDouble)
                 }
@@ -641,7 +720,9 @@ impl Opcode {
                     Self::FloatConversion(FloatConversion::DoubleToFloat)
                 }
                 FloatingPointOperation::Convert(
-                    IntrinsicFloatConversion::Float64ToInt32 | IntrinsicFloatConversion::JavaScriptToInt32,
+                    IntrinsicFloatConversion::Float64ToInt32
+                    | IntrinsicFloatConversion::Float64ToInt64
+                    | IntrinsicFloatConversion::JavaScriptToInt32,
                 )
                 | FloatingPointOperation::CanonicalizeNan => Self::Pseudo,
             },
@@ -651,6 +732,8 @@ impl Opcode {
 
     pub(crate) fn select(operation: super::description::Operation) -> Self {
         match operation {
+            Operation::AssertBranch(branch) => Self::select(Operation::Branch(branch)),
+            Operation::AssertFailure => Self::select(Operation::Control(crate::intrinsic::ControlOperation::JumpLabel)),
             Operation::Label => Self::Label,
             Operation::Control(crate::intrinsic::ControlOperation::JumpLabel) => Self::Branch,
             Operation::Control(crate::intrinsic::ControlOperation::Exit) => Self::BranchToExit,
@@ -760,6 +843,29 @@ pub(crate) fn generate(program: &Program, options: &CompileOptions) -> String {
 
     emit_file_header(&mut out, "//", false);
 
+    if program.profile == crate::Profile::WebAssembly {
+        // The atomic operations use the large system extensions, which the runtime checks for.
+        w!(out, ".arch_extension lse");
+        return emit_program(
+            out,
+            program,
+            "    ",
+            |out| generate_wasm_entry_point(out, program, object_format),
+            |_| {},
+            |out| {
+                emit_handlers(
+                    out,
+                    program,
+                    "//",
+                    |out, _| emit_handler_alignment(out, object_format),
+                    emit_instruction,
+                    |_| {},
+                )
+            },
+            |out| generate_wasm_exit_point(out, object_format),
+        );
+    }
+
     emit_program(
         out,
         program,
@@ -773,10 +879,7 @@ pub(crate) fn generate(program: &Program, options: &CompileOptions) -> String {
                 "//",
                 |out, _| emit_handler_alignment(out, object_format),
                 emit_instruction,
-                |out| {
-                    w!(out, ".Lexit_veneer:");
-                    w!(out, "    b .Lexit");
-                },
+                |_| {},
             )
         },
         |out| generate_exit_point(out, object_format),
@@ -813,6 +916,83 @@ fn generate_exit_point(out: &mut String, fmt: ObjectFormat) {
     w!(out);
 }
 
+/// The entry point of the WebAssembly interpreter:
+/// `void wasm_interpreter(u8 const* ip, u64 argument)`.
+///
+/// It saves the callee-saved registers in a frame whose base becomes `fp` (x29), loads `ip` (x21) and the dispatch
+/// table (x19), hands `argument` to the first handler in `vsp` (x27), and dispatches. Handlers build the frames of
+/// WebAssembly functions below it and must restore `fp` to this frame before they `exit`. If the runtime has a spill
+/// area, the frame keeps it free above the stack pointer, for the first handler to spill to before it moves the
+/// stack pointer.
+fn generate_wasm_entry_point(out: &mut String, program: &Program, fmt: ObjectFormat) {
+    let frame_size = frame_size_for_format(fmt);
+    w!(out, "    stp x29, x30, [sp, #-{frame_size}]!");
+    if matches!(fmt, ObjectFormat::Coff) {
+        w!(out, "    .seh_save_fplr_x {frame_size}");
+    } else {
+        w!(out, "    .cfi_def_cfa_offset {frame_size}");
+        w!(out, "    .cfi_offset x29, {}", cfi_offset(fmt, 0));
+        w!(out, "    .cfi_offset x30, {}", cfi_offset(fmt, 8));
+    }
+    w!(out, "    mov x29, sp");
+    if matches!(fmt, ObjectFormat::Coff) {
+        w!(out, "    .seh_set_fp");
+    } else {
+        w!(out, "    .cfi_def_cfa_register x29");
+    }
+    emit_saved_register_pairs(out, fmt, FrameAction::Save);
+    w!(out, "    str d8, [sp, #96]");
+    if matches!(fmt, ObjectFormat::Coff) {
+        w!(out, "    .seh_save_freg d8, 96");
+        w!(out, "    .seh_endprologue");
+    } else {
+        w!(out, "    .cfi_offset d8, {}", cfi_offset(fmt, 96));
+    }
+    let spill_area = match (
+        runtime(program).get(KnownLayoutConstant::SpillAreaOffset),
+        runtime(program).get(KnownLayoutConstant::SpillAreaSlots),
+    ) {
+        (Some(offset), Some(slots)) => (offset + slots * 8 + 15) & !15,
+        _ => 0,
+    };
+    if spill_area != 0 {
+        emit_add_imm(out, "sp", "sp", -spill_area);
+    }
+    w!(out, "    mov x21, x0              // ip");
+    w!(out, "    mov x27, x1              // vsp = argument");
+    emit_symbol_addr(out, "x19", "asm_dispatch_table", fmt);
+    w!(out, "    ldrb w9, [x21]");
+    emit_dispatch_tail(out);
+    w!(out);
+}
+
+fn generate_wasm_exit_point(out: &mut String, fmt: ObjectFormat) {
+    let frame_size = frame_size_for_format(fmt);
+    w!(out, ".Lexit:");
+    if matches!(fmt, ObjectFormat::Coff) {
+        w!(out, "    .seh_startepilogue");
+    }
+    w!(out, "    mov sp, x29");
+    emit_saved_register_pairs(out, fmt, FrameAction::Restore);
+    w!(out, "    ldr d8, [sp, #96]");
+    if matches!(fmt, ObjectFormat::Elf) {
+        w!(out, "    .cfi_restore d8");
+    } else if matches!(fmt, ObjectFormat::Coff) {
+        w!(out, "    .seh_save_freg d8, 96");
+    }
+    w!(out, "    ldp x29, x30, [sp], #{frame_size}");
+    if matches!(fmt, ObjectFormat::Elf) {
+        w!(out, "    .cfi_restore x29");
+        w!(out, "    .cfi_restore x30");
+        w!(out, "    .cfi_def_cfa sp, 0");
+    } else if matches!(fmt, ObjectFormat::Coff) {
+        w!(out, "    .seh_save_fplr_x {frame_size}");
+        w!(out, "    .seh_endepilogue");
+    }
+    w!(out, "    ret");
+    w!(out);
+}
+
 fn generate_entry_point(out: &mut String, program: &Program, fmt: ObjectFormat) {
     // void js_interpreter(u8 const* bytecode, u32 entry_point, Value* values, VM* vm)
     // AAPCS64: x0=bytecode, w1=entry_point, x2=values, x3=vm
@@ -821,7 +1001,7 @@ fn generate_entry_point(out: &mut String, program: &Program, fmt: ObjectFormat) 
     // Pinned: x19(dispatch), x20(vm), x21(ip), x26(pb), x27(values), x28(exec_ctx)
     // x21 = ip (instruction pointer = pb + pc), the primary dispatch register.
     // x25 is only used when DSL code writes to pc directly (rare).
-    // x22 = INT32_TAG, x23 = BOOLEAN_TAG, x24 = NAN_BASE_TAG (pinned constants).
+    // x22 = INT32_TAG, x23 = BOOLEAN_TAG, x24 = heap region base.
     // d8 is pinned to hold CANON_NAN_BITS (callee-saved FP register).
     let frame_size = frame_size_for_format(fmt);
     w!(out, "    stp x29, x30, [sp, #-{frame_size}]!");
@@ -852,20 +1032,30 @@ fn generate_entry_point(out: &mut String, program: &Program, fmt: ObjectFormat) 
     let runtime = runtime(program);
     let interp_ctx = runtime[KnownLayoutConstant::VmRunningExecutionContext];
     let canon_nan = runtime[KnownLayoutConstant::CanonicalNanBits];
+    let heap_region_base = runtime[KnownLayoutConstant::VmHeapRegionBase];
     w!(out, "    mov x26, x0              // pb = bytecode base");
     w!(out, "    mov x27, x2              // values = values array");
     // Store VM* in x20 (callee-saved) for C++ calls, pin exec_ctx in x28
     w!(out, "    mov x20, x3              // vm = VM*");
+    emit_ldr64(out, "x24", "x3", heap_region_base);
     emit_ldr64(out, "x28", "x3", interp_ctx);
     w!(out, "    // x28 = exec_ctx");
-    let vm_breakpoint_controller = runtime[KnownLayoutConstant::VmBreakpointController];
-    emit_ldr64(out, "x9", "x3", vm_breakpoint_controller);
-    w!(out, "    cbz x9, .Lnormal_dispatch_table");
-    emit_symbol_addr(out, "x19", "asm_debug_dispatch_table", fmt);
-    w!(out, "    b .Ldispatch_table_ready");
-    w!(out, ".Lnormal_dispatch_table:");
-    emit_symbol_addr(out, "x19", "asm_dispatch_table", fmt);
-    w!(out, ".Ldispatch_table_ready:");
+    // Every executable names the dispatch table its frames run with, so the
+    // handlers reload it whenever they switch to another frame.
+    let exec_executable = runtime[KnownLayoutConstant::ExecutionContextExecutable];
+    let dispatch_table_index = runtime[KnownLayoutConstant::ExecutableDispatchTableIndex];
+    let vm_dispatch_tables = runtime[KnownLayoutConstant::VmDispatchTables];
+    let dispatch_table_index_mask = runtime[KnownLayoutConstant::DispatchTableIndexMask];
+    emit_ldr64(out, "x10", "x28", exec_executable);
+    if (0..=4095).contains(&dispatch_table_index) {
+        w!(out, "    ldrb w10, [x10, #{dispatch_table_index}]");
+    } else {
+        emit_add_imm(out, "x10", "x10", dispatch_table_index);
+        w!(out, "    ldrb w10, [x10]");
+    }
+    w!(out, "    and w10, w10, #{dispatch_table_index_mask}");
+    emit_add_imm(out, "x11", "x3", vm_dispatch_tables);
+    w!(out, "    ldr x19, [x11, x10, lsl #3]");
     w!(out, "    // x19 = dispatch table");
     // Pin canonical NaN bits in d8 (callee-saved FP register).
     // Used by canonicalize_nan to avoid materializing the constant each time.
@@ -874,13 +1064,11 @@ fn generate_entry_point(out: &mut String, program: &Program, fmt: ObjectFormat) 
     // Pin frequently-compared tag constants in callee-saved registers.
     let int32_tag = runtime[KnownLayoutConstant::Int32Tag];
     let boolean_tag = runtime[KnownLayoutConstant::BooleanTag];
-    let nan_base_tag = runtime[KnownLayoutConstant::NanBaseTag];
     emit_mov_imm(out, registers::X22, int32_tag);
     w!(out, "    // x22 = INT32_TAG");
     emit_mov_imm(out, registers::X23, boolean_tag);
     w!(out, "    // x23 = BOOLEAN_TAG");
-    emit_mov_imm(out, registers::X24, nan_base_tag);
-    w!(out, "    // x24 = NAN_BASE_TAG");
+    w!(out, "    // x24 = heap region base");
 
     // Dispatch to first instruction (x21 = pb + entry_point)
     w!(out, "    add x21, x26, w1, uxtw   // x21 = pb + entry_point");
@@ -896,7 +1084,7 @@ fn generate_fallback_handler(out: &mut String, program: &Program, object_format:
     w!(out, "    mov x0, x20");
     w!(out, "    sub w1, w21, w26");
     emit_sync_pc_to_execution_context(out, program);
-    w!(out, "    bl CSYM(asm_debugger_check_breakpoint)");
+    w!(out, "    bl CSYM({BREAKPOINT_CHECK})");
     emit_state_reload(out, program);
     // The reload may have picked up a different bytecode base, which would leave the absolute
     // instruction pointer in x21 stale, so recompute it from the synced program counter.
@@ -916,7 +1104,7 @@ fn generate_fallback_handler(out: &mut String, program: &Program, object_format:
     w!(out, "    sub w1, w21, w26");
     emit_sync_pc_to_execution_context(out, program);
     w!(out, "    mov x2, x21");
-    w!(out, "    bl CSYM(asm_fallback_handler)");
+    w!(out, "    bl CSYM({FALLBACK_HANDLER})");
     // Check for exit (return < 0)
     emit_branch_bit_set_to_exit(out, registers::X0, 63);
     // Reload exec_ctx, pb, and values
@@ -1157,6 +1345,46 @@ fn shift_mnemonic(operation: ShiftOperation) -> &'static str {
 fn emit_instruction(out: &mut String, insn: &MachineInstruction, handler: &Handler) {
     let opcode = insn.opcode.aarch64();
     debug_assert!(!opcode.is_pseudo());
+    // Cold blocks follow all hot handlers and may exceed the test-bit branch's
+    // +/-32 KiB reach. Use a local inverted test followed by a full-range branch.
+    let bit_branch = match opcode {
+        Opcode::TestBitAndBranch { width, condition } => Some((width, condition, insn.immediate(1), 2)),
+        Opcode::BranchOnBit31(condition) => Some((
+            IntegerWidth::U32,
+            condition.select(TestCondition::Set, TestCondition::Clear),
+            31,
+            1,
+        )),
+        _ => None,
+    };
+    if let Some((width, condition, bit, target_index)) = bit_branch {
+        let target = &insn.operands[target_index];
+        if handler.assertion_traps.iter().any(|instruction| {
+            instruction.opcode.aarch64() == Opcode::Label && instruction.operands.first() == Some(target)
+        }) {
+            // NB: A flags-based branch reaches the trap region while keeping successful
+            //     assertions on the fallthrough path.
+            let register = insn.physical_register(0).integer_name(width);
+            w!(out, "    tst {register}, #0x{:x}", 1u64 << bit);
+            w!(
+                out,
+                "    {} {}",
+                condition.select("b.ne", "b.eq"),
+                super::emitter::resolve_label(target, handler)
+            );
+            return;
+        }
+        if handler.cold_instructions.iter().any(|instruction| {
+            instruction.opcode.aarch64() == Opcode::Label && instruction.operands.first() == Some(target)
+        }) {
+            let register = insn.physical_register(0).integer_name(width);
+            let inverse = condition.select("tbz", "tbnz");
+            w!(out, "    {inverse} {register}, #{bit}, 1f");
+            w!(out, "    b {}", super::emitter::resolve_label(target, handler));
+            w!(out, "1:");
+            return;
+        }
+    }
     if emit_simple_instruction(out, insn, opcode.simple_instruction(), |operand| match operand {
         Operand::Label(_) => super::emitter::resolve_label(operand, handler),
         Operand::Address(address) => match opcode {
@@ -1180,10 +1408,9 @@ fn emit_instruction(out: &mut String, insn: &MachineInstruction, handler: &Handl
 }
 
 fn emit_branch_bit_set_to_exit(out: &mut String, register: PhysicalRegister, bit: u8) {
-    // A test-bit branch only has a +/-32 KiB range, while the shared exit point
-    // follows all interpreter handlers. Branch to the veneer between the hot
-    // and cold regions, which can reach the exit using a wider-range branch.
-    w!(out, "    tbnz {register}, #{bit}, .Lexit_veneer");
+    w!(out, "    tbz {register}, #{bit}, 1f");
+    w!(out, "    b .Lexit");
+    w!(out, "1:");
 }
 
 #[cfg(test)]
@@ -1205,7 +1432,11 @@ mod tests {
                 object_format: ObjectFormat::Coff,
             },
             has_jscvt: false,
+            has_lzcnt: false,
+            has_bmi1: false,
             enable_assertions: false,
+            profiling: false,
+            profile: crate::Profile::JavaScript,
         }
     }
 
@@ -1227,6 +1458,8 @@ mod tests {
                 &crate::frontend::layout::LayoutConstants::from_values([
                     ("VM_RUNNING_EXECUTION_CONTEXT".into(), 8),
                     ("VM_BREAKPOINT_CONTROLLER".into(), 16),
+                    ("SLOW_PATH_CONTINUATION_BIT".into(), 32),
+                    ("VM_HEAP_REGION_BASE".into(), 24),
                     ("CANON_NAN_BITS".into(), 0x7ff8_0000_0000_0000u64 as i64),
                     ("INT32_TAG".into(), 0xfffau64 as i64),
                     ("BOOLEAN_TAG".into(), 0xfffbu64 as i64),
@@ -1234,6 +1467,9 @@ mod tests {
                     ("EXECUTION_CONTEXT_EXECUTABLE".into(), 16),
                     ("EXECUTION_CONTEXT_PROGRAM_COUNTER".into(), 20),
                     ("EXECUTABLE_BYTECODE_DATA".into(), 24),
+                    ("EXECUTABLE_DISPATCH_TABLE_INDEX".into(), 32),
+                    ("VM_DISPATCH_TABLES".into(), 40),
+                    ("DISPATCH_TABLE_INDEX_MASK".into(), 7),
                     ("SIZEOF_EXECUTION_CONTEXT".into(), 32),
                 ]),
             ),
@@ -1245,6 +1481,7 @@ mod tests {
                 instructions,
             }],
             dispatch_handlers: vec![Some(crate::identity::HandlerId::new(0))],
+            dispatch: Default::default(),
         }
     }
 
@@ -1271,8 +1508,13 @@ mod tests {
         assert!(output.contains("    .seh_startepilogue"));
         assert!(output.contains("    .seh_endepilogue"));
         assert!(output.contains("    .seh_endproc"));
-        assert!(output.contains("    adrp x19, asm_dispatch_table"));
-        assert!(output.contains("    add x19, x19, :lo12:asm_dispatch_table"));
+        assert!(output.contains("    adrp x10, asm_dispatch_table"));
+        assert!(output.contains("    add x10, x10, :lo12:asm_dispatch_table"));
+        // The entry runs the frame with the VM's dispatch table its
+        // executable names.
+        assert!(output.contains(
+            "    ldrb w10, [x10, #32]\n    and w10, w10, #7\n    add x11, x3, #40\n    ldr x19, [x11, x10, lsl #3]"
+        ));
         assert!(!output.contains(".p2align 4\nasm_handler_fallback:"));
         assert!(!output.contains(".p2align 4\nasm_handler_Call:"));
         assert!(!output.contains(".cfi_"));
@@ -1297,7 +1539,7 @@ mod tests {
     }
 
     #[test]
-    fn bit_test_exit_branch_uses_the_shared_veneer() {
+    fn bit_test_exit_branch_uses_a_full_range_branch() {
         let program = machine_coff_program(Vec::new());
         let handler = &program.functions[0];
         let instruction = MachineInstruction {
@@ -1308,17 +1550,14 @@ mod tests {
 
         emit_instruction(&mut out, &instruction, handler);
 
-        assert_eq!(out, "    tbnz x0, #63, .Lexit_veneer\n");
+        assert_eq!(out, "    tbz x0, #63, 1f\n    b .Lexit\n1:\n");
     }
 
     #[test]
-    fn emits_one_exit_veneer_between_hot_and_cold_handlers() {
+    fn exit_branches_do_not_depend_on_a_shared_veneer() {
         let output = generate(&coff_program(Vec::new()));
 
-        assert_eq!(output.matches(".Lexit_veneer:").count(), 1);
-        assert!(output.contains("    tbnz x0, #63, .Lexit_veneer"));
-        assert!(output.contains(".Lexit_veneer:\n    b .Lexit\n"));
-        assert!(output.find(".Lexit_veneer:") < output.find("// Cold handler paths"));
+        assert!(output.contains("    tbz x0, #63, 1f\n    b .Lexit\n1:\n"));
     }
 
     #[test]

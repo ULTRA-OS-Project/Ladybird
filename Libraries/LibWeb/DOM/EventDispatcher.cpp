@@ -5,10 +5,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Assertions.h>
+#include <AK/NeverDestroyed.h>
 #include <AK/Optional.h>
 #include <AK/TypeCasts.h>
-#include <LibWeb/DOM/AbortSignal.h>
 #include <LibWeb/DOM/BindingsGlue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -16,17 +15,26 @@
 #include <LibWeb/DOM/EventDispatcher.h>
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/DOM/IDLEventListener.h>
-#include <LibWeb/DOM/Node.h>
-#include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/DOM/Slottable.h>
-#include <LibWeb/DOM/Text.h>
-#include <LibWeb/DOM/Utils.h>
+#include <LibWeb/EventTiming/EventTiming.h>
+#include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventNames.h>
-#include <LibWeb/HTML/HTMLSlotElement.h>
+#include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/HighResolutionTime/TimeOrigin.h>
+#include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
+#include <LibWeb/UIEvents/Touch.h>
 
 namespace Web::DOM {
+
+// NB: Step 13 of inner invoke, which the Rust bindings implement in
+//     Libraries/LibWeb/Bindings/Rust/src/dom/event_listener_invocation.rs.
+extern "C" bool web_dom_invoke_event_listener(WebIDL::CallbackType&, Event&);
+
+// NB: targetGlobal of inner invoke for an event whose currentTarget is not a node, if it is a Window: the
+//     currentTarget's relevant global object. The Rust bindings find it in
+//     Libraries/LibWeb/Bindings/Rust/src/dom/event_listener_invocation.rs.
+extern "C" EventTarget* web_dom_current_target_global(WebIDL::CallbackType&, Event&);
 
 // https://dom.spec.whatwg.org/#concept-event-listener-invoke
 static Optional<Utf16FlyString> legacy_event_type_for_event_type(Utf16FlyString const& event_type)
@@ -39,145 +47,153 @@ static Optional<Utf16FlyString> legacy_event_type_for_event_type(Utf16FlyString 
         return HTML::EventNames::webkitAnimationStart;
     if (event_type == HTML::EventNames::transitionend)
         return HTML::EventNames::webkitTransitionEnd;
+    // INTEROP: Other browsers use mousewheel as the legacy event type for trusted wheel events.
+    if (event_type == UIEvents::EventNames::wheel) {
+        static NeverDestroyed<Utf16FlyString> mousewheel_event_type { "mousewheel"_utf16_fly_string };
+        return *mousewheel_event_type;
+    }
     return {};
 }
 
-// https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
-bool EventDispatcher::inner_invoke(Event& event, Vector<GC::Root<DOM::DOMEventListener>>& listeners, Event::Phase phase, bool invocation_target_in_shadow_tree, bool& legacy_output_did_listeners_throw)
+// Steps 6 to 15 of https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke, which inner invoke in libweb_rust
+// runs for each listener it gets to, after steps 1 to 5.
+static void run_listener(Event& event, DOMEventListener& listener, bool invocation_target_in_shadow_tree, bool& legacy_output_did_listeners_throw)
 {
-    // 1. Let found be false.
-    bool found = false;
+    auto& callback = listener.callback->callback();
 
-    // 2. For each listener of listeners, whose removed is false:
-    for (auto& listener : listeners) {
-        if (listener->removed)
-            continue;
+    // 6. Let targetGlobal be event's currentTarget's node document's relevant global object if event's currentTarget
+    //    is a node; otherwise event's currentTarget's relevant global object.
+    auto* current_target_node = as_if<Node>(event.current_target().ptr());
+    auto* target_global = current_target_node
+        ? current_target_node->document().relevant_global_event_target().ptr()
+        : web_dom_current_target_global(callback, event);
 
-        // 1. If event’s type attribute value is not listener’s type, then continue.
-        if (event.type() != listener->type)
-            continue;
+    // 7. Let listenerGlobal be listener callback's associated realm's global object.
+    auto* listener_window = Bindings::window_from_callback(callback);
 
-        // 2. Set found to true.
-        found = true;
-
-        // 3. If phase is "capturing" and listener’s capture is false, then continue.
-        if (phase == Event::Phase::CapturingPhase && !listener->capture)
-            continue;
-
-        // 4. If phase is "bubbling" and listener’s capture is true, then continue.
-        if (phase == Event::Phase::BubblingPhase && listener->capture)
-            continue;
-
-        // 5. If listener’s once is true, then remove an event listener given event’s currentTarget attribute value and listener.
-        if (listener->once)
-            event.current_target()->remove_an_event_listener(*listener);
-
-        // 6. Let global be listener callback’s associated Realm’s global object.
-        auto& callback = listener->callback->callback();
-
-        // 7. Let currentEvent be undefined.
-        Event* current_event = nullptr;
-
-        // 8. If global is a Window object, then:
-        auto* window = Bindings::window_from_callback(callback);
-        if (window) {
-            // 1. Set currentEvent to global’s current event.
-            current_event = window->current_event();
-
-            // 2. If invocationTargetInShadowTree is false, then set global’s current event to event.
-            if (!invocation_target_in_shadow_tree)
-                window->set_current_event(&event);
-        }
-
-        // 9. If listener’s passive is true, then set event’s in passive listener flag.
-        if (listener->passive == true)
-            event.set_in_passive_listener(true);
-
-        // FIXME: 10. If global is a Window object, then record timing info for event listener given event and listener.
-
-        // 11. Call a user object’s operation with listener’s callback, "handleEvent", « event », and event’s currentTarget attribute value.
-        auto result = Bindings::invoke_event_listener(callback, event);
-
-        // If this throws an exception, then:
-        if (result.is_error()) {
-            // 1. Report exception for listener’s callback’s corresponding JavaScript object’s associated realm’s global object.
-            Bindings::report_exception_for_callback(callback, result.release_error().value());
-
-            // 2. Set legacyOutputDidListenersThrowFlag if given. (Only used by IndexedDB currently)
-            legacy_output_did_listeners_throw = true;
-        }
-
-        // 12. Unset event’s in passive listener flag.
-        event.set_in_passive_listener(false);
-
-        // 13. If global is a Window object, then set global’s current event to currentEvent.
-        if (window)
-            window->set_current_event(current_event);
-
-        // 14. If event’s stop immediate propagation flag is set, then break.
-        if (event.should_stop_immediate_propagation())
-            break;
-    }
-
-    // 3. Return found.
-    return found;
-}
-
-// https://dom.spec.whatwg.org/#concept-event-listener-invoke
-void EventDispatcher::invoke(Event::PathEntry& struct_, Event& event, Event::Phase phase, bool& legacy_output_did_listeners_throw)
-{
-    auto last_valid_shadow_adjusted_target = event.path().last_matching([&struct_](auto& entry) {
-        return entry.index <= struct_.index && entry.shadow_adjusted_target;
-    });
-
-    VERIFY(last_valid_shadow_adjusted_target.has_value());
-
-    // 1. Set event’s target to the shadow-adjusted target of the last struct in event’s path,
-    // that is either struct or preceding struct, whose shadow-adjusted target is non-null.
-    event.set_target(last_valid_shadow_adjusted_target.value().shadow_adjusted_target.ptr());
-
-    // 2. Set event’s relatedTarget to struct’s relatedTarget.
-    event.set_related_target(struct_.related_target.ptr());
-
-    // 3. Set event’s touch target list to struct’s touch target list.
-    event.set_touch_target_list(struct_.touch_target_list);
-
-    // 4. If event’s stop propagation flag is set, then return.
-    if (event.should_stop_propagation())
+    // 8. If targetGlobal or listenerGlobal is a Window object whose associated Document is not fully active, then
+    //    continue.
+    if (listener_window && !listener_window->associated_document().is_fully_active())
         return;
-
-    // 5. Initialize event’s currentTarget attribute to struct’s invocation target.
-    event.set_current_target(struct_.invocation_target.ptr());
-
-    // 6. Let listeners be a clone of event’s currentTarget attribute value’s event listener list.
-    // NOTE: This avoids event listeners added after this point from being run. Note that removal still has an effect due to the removed field.
-    auto listeners = event.current_target()->event_listener_list();
-
-    // 7. Let invocationTargetInShadowTree be struct’s invocation-target-in-shadow-tree.
-    bool invocation_target_in_shadow_tree = struct_.invocation_target_in_shadow_tree;
-
-    // 8. Let found be the result of running inner invoke with event, listeners, phase, invocationTargetInShadowTree, and legacyOutputDidListenersThrowFlag if given.
-    bool found = inner_invoke(event, listeners, phase, invocation_target_in_shadow_tree, legacy_output_did_listeners_throw);
-
-    // 9. If found is false and event’s isTrusted attribute is true, then:
-    if (!found && event.is_trusted()) {
-        // 1. Let originalEventType be event’s type attribute value.
-        auto original_event_type = event.type();
-
-        // 2. If event’s type attribute value is a match for any of the strings in the first column in the following table,
-        //    set event’s type attribute value to the string in the second column on the same row as the matching string, and return otherwise.
-        auto legacy_event_type = legacy_event_type_for_event_type(event.type());
-        if (!legacy_event_type.has_value())
+    // NB: Mostly, targetGlobal is listenerGlobal, which was just checked.
+    if (target_global != listener_window) {
+        if (auto* target_window = as_if<HTML::Window>(target_global); target_window && !target_window->associated_document().is_fully_active())
             return;
-        event.set_type(legacy_event_type.release_value());
-
-        // 3. Inner invoke with event, listeners, phase, invocationTargetInShadowTree, and legacyOutputDidListenersThrowFlag if given.
-        inner_invoke(event, listeners, phase, invocation_target_in_shadow_tree, legacy_output_did_listeners_throw);
-
-        // 4. Set event’s type attribute value to originalEventType.
-        event.set_type(original_event_type);
     }
+
+    // 9. Let currentEvent be undefined.
+    Event* current_event = nullptr;
+
+    // 10. If listenerGlobal is a Window object:
+    if (listener_window) {
+        // 1. Set currentEvent to listenerGlobal's current event.
+        current_event = listener_window->current_event();
+
+        // 2. If invocationTargetInShadowTree is false, then set listenerGlobal's current event to event.
+        if (!invocation_target_in_shadow_tree)
+            listener_window->set_current_event(&event);
+    }
+
+    // 11. If listener’s passive is true, then set event’s in passive listener flag.
+    if (listener.passive() == true)
+        event.set_in_passive_listener(true);
+
+    // FIXME: 12. If listenerGlobal is a Window object, then record timing info for event listener given event and listener.
+
+    // 13. Call a user object’s operation with listener’s callback, "handleEvent", « event », and event’s currentTarget attribute value.
+    // If this throws an exception, then:
+    //     1. Report exception for listener’s callback’s corresponding JavaScript object’s associated realm’s global object.
+    // NB: The Rust bindings do these steps, and answer whether the callback threw.
+    if (web_dom_invoke_event_listener(callback, event)) {
+        // 2. Set legacyOutputDidListenersThrowFlag if given. (Only used by IndexedDB currently)
+        legacy_output_did_listeners_throw = true;
+    }
+
+    // 14. Unset event’s in passive listener flag.
+    event.set_in_passive_listener(false);
+
+    // 15. If listenerGlobal is a Window object, then set listenerGlobal's current event to currentEvent.
+    if (listener_window)
+        listener_window->set_current_event(current_event);
 }
+
+// The callbacks of the dispatch in libweb_rust, see Rust/src/dom/dispatch.rs.
+struct RustEventHooks {
+    static void run_listener(Event* event, DOMEventListener* listener, bool invocation_target_in_shadow_tree, bool* legacy_output_did_listeners_throw)
+    {
+        DOM::run_listener(*event, *listener, invocation_target_in_shadow_tree, *legacy_output_did_listeners_throw);
+    }
+
+    static void event_listener_list_changed(EventTarget* target, DOMEventListener* listener, bool added)
+    {
+        target->run_event_listener_list_changed_steps(*listener, added);
+    }
+
+    static void set_event_type(Event* event, size_t type)
+    {
+        event->set_type(Utf16FlyString::from_raw(type));
+    }
+
+    static EventTarget* get_the_parent(EventTarget* target, Event* event)
+    {
+        return target->get_parent(*event);
+    }
+
+    static bool has_activation_behavior(EventTarget* target)
+    {
+        return target->has_activation_behavior();
+    }
+
+    static bool is_disabled_form_control(EventTarget* target)
+    {
+        return as<Element>(*target).is_disabled_form_control();
+    }
+
+    static void set_touch_target_list(Event* event, ReadonlySpan<GC::Member<EventTarget>> touch_targets)
+    {
+        event->set_touch_target_list(touch_targets);
+        UIEvents::retarget_touch_lists(*event);
+    }
+
+    static void set_target_of_coalesced_events(Event* event)
+    {
+        UIEvents::set_target_of_coalesced_events(*event);
+    }
+
+    static void run_legacy_pre_activation_behavior(EventTarget* activation_target)
+    {
+        activation_target->legacy_pre_activation_behavior();
+    }
+
+    static void run_activation_behavior(Event* event, EventTarget* activation_target)
+    {
+        activation_target->activation_behavior(*event);
+        activation_target->legacy_cancelled_activation_behavior_was_not_called();
+    }
+
+    static void run_legacy_canceled_activation_behavior(EventTarget* activation_target)
+    {
+        activation_target->legacy_cancelled_activation_behavior();
+    }
+};
+
+static constexpr RustFFI::EventHooks s_rust_event_hooks {
+    .run_listener = RustEventHooks::run_listener,
+    .event_listener_list_changed = RustEventHooks::event_listener_list_changed,
+    .set_event_type = RustEventHooks::set_event_type,
+    .get_the_parent = RustEventHooks::get_the_parent,
+    .has_activation_behavior = RustEventHooks::has_activation_behavior,
+    .is_disabled_form_control = RustEventHooks::is_disabled_form_control,
+    .set_touch_target_list = RustEventHooks::set_touch_target_list,
+    .set_target_of_coalesced_events = RustEventHooks::set_target_of_coalesced_events,
+    .run_legacy_pre_activation_behavior = RustEventHooks::run_legacy_pre_activation_behavior,
+    .run_activation_behavior = RustEventHooks::run_activation_behavior,
+    .run_legacy_canceled_activation_behavior = RustEventHooks::run_legacy_canceled_activation_behavior,
+};
+
+static struct RustEventHooksRegistration {
+    RustEventHooksRegistration() { RustFFI::rust_dom_register_event_hooks(&s_rust_event_hooks); }
+} s_rust_event_hooks_registration;
 
 // https://dom.spec.whatwg.org/#concept-event-dispatch
 bool EventDispatcher::dispatch(GC::Ref<EventTarget> target, Event& event, bool legacy_target_override)
@@ -189,255 +205,80 @@ bool EventDispatcher::dispatch(GC::Ref<EventTarget> target, Event& event, bool l
 // https://dom.spec.whatwg.org/#concept-event-dispatch
 bool EventDispatcher::dispatch(GC::Ref<EventTarget> target, Event& event, bool legacy_target_override, bool& legacy_output_did_listeners_throw)
 {
-    // 1. Set event’s dispatch flag.
-    event.set_dispatched(true);
+    // https://w3c.github.io/largest-contentful-paint/#sec-modifications-DOM
+    // If target's relevant global object is a Window object, event's type is scroll and its isTrusted is true, set
+    // target's relevant global object's has dispatched scroll event to true.
+    if (event.is_trusted() && event.type() == HTML::EventNames::scroll) {
+        if (auto* window = EventTiming::relevant_window_of_event_target(*target))
+            window->set_has_dispatched_scroll_event();
+    }
 
-    // 2. Let targetOverride be target, if legacy target override flag is not given, and target’s associated Document otherwise. [HTML]
+    // https://w3c.github.io/event-timing/#sec-modifications-DOM
+    // OPTIMIZATION: Only trusted events of some types are timed, so nothing else needs to look up the window.
+    GC::Ptr<EventTiming::PerformanceEventTiming> timing_entry;
+    GC::Ptr<HTML::Window> timing_window;
+    if (EventTiming::is_considered_for_event_timing(event)) {
+        timing_window = EventTiming::relevant_window_of_event_target(*target);
+        if (timing_window) {
+            // 1. Let interactionId be the result of computing interactionId given event.
+            auto interaction_id = EventTiming::compute_interaction_id(event, *timing_window);
+
+            // 2. Let timingEntry be the result of initializing event timing given event, the current high resolution
+            //    time, and interactionId.
+            timing_entry = EventTiming::initialize_event_timing(event, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*timing_window)), interaction_id);
+        }
+    }
+
+    // 2. Let targetOverride be target, if legacy target override flag is not given, and target's associated Document
+    //    otherwise. [HTML]
     // NOTE: legacy target override flag is only used by HTML and only when target is a Window object.
-    GC::Ptr<EventTarget> target_override;
-    if (!legacy_target_override) {
-        target_override = target;
-    } else {
-        target_override = &as<HTML::Window>(*target).associated_document();
+    GC::Ref<EventTarget> target_override = legacy_target_override ? GC::Ref<EventTarget> { as<HTML::Window>(*target).associated_document() } : target;
+
+    // NB: The dispatch in libweb_rust tells which targets may have listeners for the event by the bit of its type in
+    //     their listener type summaries, and by that of its legacy type, as a trusted event's listeners of that type
+    //     run where none of its own type do. While those run, it names the event by its legacy type, and by the raw
+    //     identity of its type again after, which stays valid as every type with a legacy type is one of the
+    //     EventNames, which live as long as the process.
+    u16 type_bits = event_type_summary_bit(event.type());
+    Optional<Utf16FlyString> legacy_event_type;
+    if (event.is_trusted()) {
+        legacy_event_type = legacy_event_type_for_event_type(event.type());
+        if (legacy_event_type.has_value())
+            type_bits |= event_type_summary_bit(*legacy_event_type);
     }
 
-    // 3. Let activationTarget be null.
-    GC::Ptr<EventTarget> activation_target;
+    u8 flags = 0;
+    // 4. Let isActivationEvent be true, if event is a MouseEvent object and event's type attribute is "click";
+    //    otherwise false.
+    bool is_mouse_event = event.is_mouse_event();
+    if (is_mouse_event && event.type() == HTML::EventNames::click)
+        flags |= RustFFI::DISPATCH_IS_ACTIVATION_EVENT;
+    if (event.type() == HTML::EventNames::load)
+        flags |= RustFFI::DISPATCH_TYPE_IS_LOAD;
+    if (event.is_trusted() && is_mouse_event
+        && (event.type() == UIEvents::EventNames::mousedown || event.type() == UIEvents::EventNames::mouseup
+            || event.type() == UIEvents::EventNames::click || event.type() == UIEvents::EventNames::dblclick))
+        flags |= RustFFI::DISPATCH_PATH_ENDS_BELOW_DISABLED_FORM_CONTROL;
+    if (event.is_trusted() && event.is_pointer_event())
+        flags |= RustFFI::DISPATCH_IS_TRUSTED_POINTER_EVENT;
 
-    // 4. Let relatedTarget be the result of retargeting event’s relatedTarget against target.
-    GC::Ptr<EventTarget> related_target = retarget(event.related_target(), target);
+    auto const* last_target = RustFFI::rust_dom_dispatch(&event, target.ptr(), target_override.ptr(), event.touch_target_list().span(), type_bits, event.type().raw_identity(), legacy_event_type.has_value() ? legacy_event_type->raw_identity() : 0, flags, &legacy_output_did_listeners_throw);
 
-    // 5. Let clearTargets be false.
-    bool clear_targets = false;
+    // https://w3c.github.io/event-timing/#sec-modifications-DOM
+    // 1. Finalize event timing passing timingEntry, event, target, and the current high resolution time as inputs.
+    if (timing_entry)
+        EventTiming::finalize_event_timing(timing_entry, event, const_cast<EventTarget&>(*last_target), HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*timing_window)));
 
-    // OPTIMIZATION: Only dispatch events if there is at least one listener on the node or its ancestors. Activation
-    //               events are always dispatched. This saves us from going through the path building and dispatch
-    //               phases for events that will be dropped on the floor anyway.
-    bool is_activation_event = is<UIEvents::MouseEvent>(event) && event.type() == HTML::EventNames::click;
-    bool should_dispatch = is_activation_event;
-    if (!should_dispatch) {
-        auto const* node = as_if<Node>(*target);
-        should_dispatch = !node || node->has_inclusive_ancestor_with_event_listener(event.type());
-        if (!should_dispatch && event.is_trusted()) {
-            if (auto legacy_event_type = legacy_event_type_for_event_type(event.type()); legacy_event_type.has_value())
-                should_dispatch = node->has_inclusive_ancestor_with_event_listener(*legacy_event_type);
-        }
-    }
-
-    // 6. If target is not relatedTarget or target is event’s relatedTarget, then:
-    if (should_dispatch && (related_target != target || event.related_target() == target)) {
-        // 1. Let touchTargets be a new list.
-        Event::TouchTargetList touch_targets;
-
-        // 2. For each touchTarget of event’s touch target list, append the result of retargeting touchTarget against target to touchTargets.
-        for (auto& touch_target : event.touch_target_list()) {
-            touch_targets.append(retarget(touch_target, target));
-        }
-
-        // 3. Append to an event path with event, target, targetOverride, relatedTarget, touchTargets, and false.
-        event.append_to_path(*target, target_override, related_target, touch_targets, false);
-
-        // 4. Let isActivationEvent be true, if event is a MouseEvent object and event’s type attribute is "click";
-        //    otherwise false.
-        // NB: Step 4 is executed above as part of an optimization.
-
-        // 5. If isActivationEvent is true and target has activation behavior, then set activationTarget to target.
-        if (is_activation_event && target->has_activation_behavior())
-            activation_target = target;
-
-        // 6. Let slottable be target, if target is a slottable and is assigned, and null otherwise.
-        GC::Ptr<EventTarget> slottable;
-
-        if (is<Node>(*target) && is_an_assigned_slottable(static_cast<Node&>(*target)))
-            slottable = target;
-
-        // 7. Let slot-in-closed-tree be false
-        bool slot_in_closed_tree = false;
-
-        // 8. Let parent be the result of invoking target’s get the parent with event.
-        auto* parent = target->get_parent(event);
-
-        // 9. While parent is non-null:
-        while (parent) {
-            // 1. If slottable is non-null:
-            if (slottable != nullptr) {
-                // 1. Assert: parent is a slot.
-                VERIFY(is<HTML::HTMLSlotElement>(parent));
-
-                // 2. Set slottable to null.
-                slottable = nullptr;
-
-                // 3. If parent’s root is a shadow root whose mode is "closed", then set slot-in-closed-tree to true.
-                auto& parent_root = static_cast<Node&>(*parent).root();
-
-                if (parent_root.is_shadow_root() && static_cast<ShadowRoot&>(parent_root).mode() == Web::DOM::ShadowRootMode::Closed)
-                    slot_in_closed_tree = true;
-            }
-
-            // 2. If parent is a slottable and is assigned, then set slottable to parent.
-            if (is<Node>(*parent) && is_an_assigned_slottable(static_cast<Node&>(*parent)))
-                slottable = parent;
-
-            // 3. Let relatedTarget be the result of retargeting event’s relatedTarget against parent.
-            related_target = retarget(event.related_target(), parent);
-
-            // 4. Let touchTargets be a new list.
-            touch_targets.clear();
-
-            // 5. For each touchTarget of event’s touch target list, append the result of retargeting touchTarget against parent to touchTargets.
-            for (auto& touch_target : event.touch_target_list()) {
-                touch_targets.append(retarget(touch_target, parent));
-            }
-
-            // 6. If parent is a Window object, or parent is a node and target’s root is a shadow-including inclusive ancestor of parent, then:
-            if (is<HTML::Window>(parent)
-                || (is<Node>(parent) && as<Node>(*target).root().is_shadow_including_inclusive_ancestor_of(as<Node>(*parent)))) {
-                // 1. If isActivationEvent is true, event’s bubbles attribute is true, activationTarget is null, and parent has activation behavior, then set activationTarget to parent.
-                if (is_activation_event && event.bubbles() && !activation_target && parent->has_activation_behavior())
-                    activation_target = parent;
-
-                // 2. Append to an event path with event, parent, null, relatedTarget, touchTargets, and slot-in-closed-tree.
-                event.append_to_path(*parent, nullptr, related_target, touch_targets, slot_in_closed_tree);
-
-            }
-            // 7. Otherwise, if parent is relatedTarget, then set parent to null.
-            else if (related_target.ptr() == parent) {
-                parent = nullptr;
-            }
-            // 8. Otherwise, set target to parent and then:
-            else {
-                target = *parent;
-
-                // 1. If isActivationEvent is true, activationTarget is null, and target has activation behavior, then set activationTarget to target.
-                if (is_activation_event && !activation_target && target->has_activation_behavior())
-                    activation_target = target;
-
-                // 2. Append to an event path with event, parent, target, relatedTarget, touchTargets, and slot-in-closed-tree.
-                event.append_to_path(*parent, target, related_target, touch_targets, slot_in_closed_tree);
-            }
-
-            // 9. If parent is non-null, then set parent to the result of invoking parent’s get the parent with event.
-            if (parent) {
-                parent = parent->get_parent(event);
-            }
-
-            // 10. Set slot-in-closed-tree to false.
-            slot_in_closed_tree = false;
-        }
-
-        // 10. Let clearTargetsStruct be the last struct in event’s path whose shadow-adjusted target is non-null.
-        auto clear_targets_struct = event.path().last_matching([](auto& entry) {
-            return entry.shadow_adjusted_target;
-        });
-
-        VERIFY(clear_targets_struct.has_value());
-
-        // 11. If clearTargetsStruct’s shadow-adjusted target, clearTargetsStruct’s relatedTarget, or an EventTarget
-        //     object in clearTargetsStruct’s touch target list is a node whose root is a shadow root:
-        //     set clearTargets to true.
-        if (is<Node>(clear_targets_struct.value().shadow_adjusted_target.ptr())) {
-            auto& shadow_adjusted_target_node = as<Node>(*clear_targets_struct.value().shadow_adjusted_target);
-            if (is<ShadowRoot>(shadow_adjusted_target_node.root()))
-                clear_targets = true;
-        }
-
-        if (!clear_targets && is<Node>(clear_targets_struct.value().related_target.ptr())) {
-            auto& related_target_node = as<Node>(*clear_targets_struct.value().related_target);
-            if (is<ShadowRoot>(related_target_node.root()))
-                clear_targets = true;
-        }
-
-        if (!clear_targets) {
-            for (auto touch_target : clear_targets_struct.value().touch_target_list) {
-                if (is<Node>(*touch_target.ptr())) {
-                    auto& touch_target_node = as<Node>(*touch_target.ptr());
-                    if (is<ShadowRoot>(touch_target_node.root())) {
-                        clear_targets = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 12. If activationTarget is non-null and activationTarget has legacy-pre-activation behavior, then run activationTarget’s legacy-pre-activation behavior.
-        if (activation_target)
-            activation_target->legacy_pre_activation_behavior();
-
-        // 13. For each struct of event’s path, in reverse order:
-        for (auto& entry : event.path().in_reverse()) {
-            // 1. If struct’s shadow-adjusted target is non-null, then set event’s eventPhase attribute to AT_TARGET.
-            if (entry.shadow_adjusted_target)
-                event.set_phase(Event::Phase::AtTarget);
-            // 2. Otherwise, set event’s eventPhase attribute to CAPTURING_PHASE.
-            else
-                event.set_phase(Event::Phase::CapturingPhase);
-
-            // 3. Invoke with struct, event, "capturing", and legacyOutputDidListenersThrowFlag if given.
-            invoke(entry, event, Event::Phase::CapturingPhase, legacy_output_did_listeners_throw);
-        }
-
-        // 14. For each struct of event’s path:
-        for (auto& entry : event.path()) {
-            // 1. If struct’s shadow-adjusted target is non-null, then set event’s eventPhase attribute to AT_TARGET.
-            if (entry.shadow_adjusted_target) {
-                event.set_phase(Event::Phase::AtTarget);
-            }
-            // 2. Otherwise:
-            else {
-                // 1. If event’s bubbles attribute is false, then continue.
-                if (!event.bubbles())
-                    continue;
-
-                // 2. Set event’s eventPhase attribute to BUBBLING_PHASE.
-                event.set_phase(Event::Phase::BubblingPhase);
-            }
-
-            // 3. Invoke with struct, event, "bubbling", and legacyOutputDidListenersThrowFlag if given.
-            invoke(entry, event, Event::Phase::BubblingPhase, legacy_output_did_listeners_throw);
-        }
-    }
-
-    // 7. Set event’s eventPhase attribute to NONE.
-    event.set_phase(Event::Phase::None);
-
-    // 8. Set event’s currentTarget attribute to null.
-    event.set_current_target(nullptr);
-
-    // 9. Set event’s path to the empty list.
-    event.clear_path();
-
-    // 10. Unset event’s dispatch flag, stop propagation flag, and stop immediate propagation flag.
-    event.set_dispatched(false);
-    event.set_stop_propagation(false);
-    event.set_stop_immediate_propagation(false);
-
-    // 11. If clearTargets, then:
-    if (clear_targets) {
-        // 1. Set event’s target to null.
-        event.set_target(nullptr);
-
-        // 2. Set event’s relatedTarget to null.
-        event.set_related_target(nullptr);
-
-        // 3. Set event’s touch target list to the empty list.
-        event.clear_touch_target_list();
-    }
-
-    // 12. If activationTarget is non-null, then:
-    if (activation_target) {
-        // 1. If event’s canceled flag is unset, then run activationTarget’s activation behavior with event.
-        if (!event.cancelled()) {
-            activation_target->activation_behavior(event);
-            activation_target->legacy_cancelled_activation_behavior_was_not_called();
-        }
-        // 2. Otherwise, if activationTarget has legacy-canceled-activation behavior, then run activationTarget’s legacy-canceled-activation behavior.
-        else {
-            activation_target->legacy_cancelled_activation_behavior();
-        }
-    }
-
-    // 13. Return false if event’s canceled flag is set; otherwise true.
+    // 13. Return false if event's canceled flag is set; otherwise true.
     return !event.cancelled();
+}
+
+// The "get the parent" of target given event, which is not being dispatched, as it would be if origin were the
+// invocation target of the first item of event's path.
+// https://dom.spec.whatwg.org/#get-the-parent
+EventTarget* get_the_parent(EventTarget& target, Event const& event, EventTarget& origin)
+{
+    return const_cast<EventTarget*>(RustFFI::rust_dom_get_the_parent(&event, &target, &origin, event.type() == HTML::EventNames::load));
 }
 
 }

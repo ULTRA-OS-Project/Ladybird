@@ -86,6 +86,8 @@ macro_rules! define_named_types {
 pub(crate) enum RegisterClass {
     GeneralPurpose,
     FloatingPoint,
+    /// 128-bit vectors, which live in the floating-point registers.
+    Vector,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -141,9 +143,13 @@ define_interpreter_registers! {
     Values => "values", Type::Sequence(Box::new(Type::Value)), true;
     ExecutionContext => "exec_ctx", Type::ExecutionContext, true;
     DispatchTable => "dispatch", Type::U64, true;
-    Int32TagShifted => "int32_tag_shifted", Type::U64, false;
+    HeapRegionBase => "heap_region_base", Type::U64, false;
     StackPointer => "sp", Type::U64, true;
     FramePointer => "fp", Type::U64, true;
+    InstructionPointer => "ip", Type::U64, true;
+    SideTablePointer => "stp", Type::U64, true;
+    ValueStackPointer => "vsp", Type::U64, true;
+    MemoryBase => "memory_base", Type::U64, true;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -208,27 +214,38 @@ define_named_types! {
         EnvironmentShape => "EnvironmentShape", Some(8), true;
         DeclarativeEnvironmentRareData => "DeclarativeEnvironmentRareData", Some(8), true;
         GlobalVariableCache => "GlobalVariableCache", Some(8), true;
+        CallCache => "CallCache", Some(8), true;
         PropertyLookupCache => "PropertyLookupCache", Some(8), true;
-        PropertyNameIterator => "PropertyNameIterator", Some(8), true;
+        KeyedPropertyLookupCacheEntry => "KeyedPropertyLookupCacheEntry", Some(8), true;
+        ExecutableFeedback => "ExecutableFeedback", Some(8), true;
+        CallFeedback => "CallFeedback", Some(8), true;
+        KeyedFeedback => "KeyedFeedback", Some(8), true;
         ObjectPropertyIteratorCacheData => "ObjectPropertyIteratorCacheData", Some(8), true;
         ObjectPropertyIteratorCache => "ObjectPropertyIteratorCache", Some(8), true;
-        PrototypeChainValidity => "PrototypeChainValidity", Some(8), true;
+        WatchpointSet => "WatchpointSet", Some(8), true;
+        Accessor => "Accessor", Some(8), true;
         FunctionObject => "FunctionObject", Some(8), true;
         ECMAScriptFunctionObject => "ECMAScriptFunctionObject", Some(8), true;
         RawNativeFunction => "RawNativeFunction", Some(8), true;
+        DirectGetterFunction => "DirectGetterFunction", Some(8), true;
         SharedFunctionInstanceData => "SharedFunctionInstanceData", Some(8), true;
-        ScriptOrModule => "ScriptOrModule", Some(8), true;
         PropertyStorage => "PropertyStorage", Some(8), true;
     }
     source {
         F64 => "f64", Some(8), false;
         F32 => "f32", Some(4), false;
+        V128 => "v128", Some(16), false;
         InlineInt32 => "Int32", Some(4), false;
         SlotIndex => "SlotIndex", Some(4), false;
         BytecodeOffset => "BytecodeOffset", Some(4), false;
-        EnvironmentCoordinateCacheIndex => "EnvironmentCoordinateCacheIndex", Some(4), false;
-        GlobalVariableCacheIndex => "GlobalVariableCacheIndex", Some(4), false;
-        PropertyLookupCacheIndex => "PropertyLookupCacheIndex", Some(4), false;
+        EnvironmentCoordinateCacheIndex => "EnvironmentCoordinateCacheIndex", Some(2), false;
+        GlobalVariableCacheIndex => "GlobalVariableCacheIndex", Some(2), false;
+        PropertyLookupCacheIndex => "PropertyLookupCacheIndex", Some(2), false;
+        ProfiledPropertyLookupCacheIndex => "ProfiledPropertyLookupCacheIndex", Some(2), false;
+        ArithFeedbackIndex => "ArithFeedbackIndex", Some(2), false;
+        ValueFeedbackIndex => "ValueFeedbackIndex", Some(2), false;
+        CallFeedbackIndex => "CallFeedbackIndex", Some(2), false;
+        KeyedFeedbackIndex => "KeyedFeedbackIndex", Some(2), false;
         Operand => "Operand", Some(8), false;
         Memory => "Memory", None, false;
         IntegerCondition => "IntegerCondition", None, false;
@@ -239,6 +256,8 @@ define_named_types! {
     layout {
         Value => "Value", Some(8), false;
         EnvironmentCoordinateEntry => "EnvironmentCoordinateEntry", Some(4), false;
+        BytecodeEnvironmentCoordinate => "BytecodeEnvironmentCoordinate", Some(1), false;
+        NativeFunctionTableEntry => "NativeFunctionTableEntry", Some(8), false;
     }
     internal {
         AnyGpr => "general-purpose value", None, false;
@@ -272,6 +291,7 @@ impl Type {
     pub(crate) fn register_class(&self) -> Option<RegisterClass> {
         match self {
             Type::F32 | Type::F64 => Some(RegisterClass::FloatingPoint),
+            Type::V128 => Some(RegisterClass::Vector),
             _ if self.width().is_some() => Some(RegisterClass::GeneralPurpose),
             _ => None,
         }
@@ -318,7 +338,7 @@ impl Type {
                 width: MemoryWidth::Float,
                 signed: false,
             },
-            Type::F64 => return None,
+            Type::F64 | Type::V128 => return None,
             _ if self.width() == Some(8) => MemoryOperation::Load {
                 width: MemoryWidth::DoubleWord,
                 signed: false,
@@ -410,7 +430,7 @@ mod tests {
         );
         assert_eq!(InterpreterRegister::from_name("pc").unwrap().value_type(), Type::U32);
         assert_eq!(InterpreterRegister::ProgramBase.as_str(), "pb");
-        assert_eq!(InterpreterRegister::Int32TagShifted.source_value_type(), None);
+        assert_eq!(InterpreterRegister::HeapRegionBase.source_value_type(), None);
         assert_eq!(InterpreterRegister::from_name("temporary"), None);
         assert_eq!(
             RegisterReference::new("pb"),

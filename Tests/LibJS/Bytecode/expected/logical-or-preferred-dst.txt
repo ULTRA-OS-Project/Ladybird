@@ -1,4 +1,4 @@
-$ba9d77cf logical-or-preferred-dst.js:11:1
+$cbc04819 logical-or-preferred-dst.js:11:1
   Registers: 7
   Blocks:    1
   Constants:
@@ -6,33 +6,40 @@ $ba9d77cf logical-or-preferred-dst.js:11:1
     [1] = Bool(false)
 
 block0:
-  [   0] GetGlobal dst:reg6, `blocked`
-  [  10] Call dst:reg5, callee:reg6, this_value:Undefined, blocked, arguments:[Bool(false)]
-  [  38] End value:reg5
+  [   0] Enter
+  [   1] Mov dst:reg5, src:Undefined
+  [   4] GetGlobal value_feedback:0, dst:reg6, `blocked`
+  [   c] Call call_feedback:0, dst:reg5, callee:reg6, this_value:Undefined, arguments:[Bool(false)]
+  [  14] End value:reg5
 
 
-blocked$0b29b642 logical-or-preferred-dst.js:6:9
-  Registers: 6
-  Blocks:    6
+blocked$913118e4 logical-or-preferred-dst.js:5:14
+  Registers: 7
+  Blocks:    8
   Constants:
-    [0] = Int32(0)
-    [1] = Undefined
+    [0] = Undefined
 
 block0:
-  [   0] Mov dst:reg5, src:arg0
-  [  10] JumpIf condition:arg0, true_target:block3, false_target:block2
+  [   0] Enter
 
 block1:
-  [  20] End value:Undefined
+  [   1] Mov dst:reg5, src:arg0
+  [   4] JumpTrue condition:reg5, target:block3
 
 block2:
-  [  28] GreaterThanRhsInt32 dst:reg5, lhs:arg0, rhs:0
+  [   a] GreaterThanRhsInt32 arith_feedback:0, dst:reg5, lhs:arg0, rhs:0
 
 block3:
-  [  38] JumpFalse condition:reg5, target:block5
+  [  13] JumpFalse condition:reg5, target:block5
 
 block4:
-  [  48] Jump target:block0
+  [  19] Jump target:block6
 
 block5:
-  [  50] Jump target:block1
+  [  1e] Jump target:block7
+
+block6:
+  [  23] JumpLoop target:block1
+
+block7:
+  [  28] End value:Undefined

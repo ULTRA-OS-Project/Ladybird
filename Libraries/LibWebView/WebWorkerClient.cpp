@@ -5,85 +5,316 @@
  */
 
 #include <LibWebView/Application.h>
+#include <LibWebView/AudioServerControlClient.h>
+#include <LibWebView/BlobURLStore.h>
+#include <LibWebView/BrowsingSession.h>
+#include <LibWebView/CanonicalEnvironmentSettingsObject.h>
 #include <LibWebView/CookieJar.h>
+#include <LibWebView/FileSystemStore.h>
 #include <LibWebView/HSTSStore.h>
+#include <LibWebView/HelperProcess.h>
+#include <LibWebView/ImageDecoderManager.h>
+#include <LibWebView/PermissionManager.h>
+#include <LibWebView/Utilities.h>
+#include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebWorkerClient.h>
-#include <LibWebView/WorkerProcessManager.h>
+#include <LibWebView/WorkerAgentManager.h>
 
 namespace WebView {
 
-WebWorkerClient::WebWorkerClient(NonnullOwnPtr<IPC::Transport> transport, IsPrivate is_private, Web::HTML::WorkerAgentId agent_id)
+WebWorkerClient::WebWorkerClient(NonnullOwnPtr<IPC::Transport> transport, BrowsingSession& session, Web::HTML::WorkerAgentId agent_id)
     : IPC::ConnectionToServer<WebWorkerClientEndpoint, WebWorkerServerEndpoint>(*this, move(transport))
-    , m_is_private(is_private)
+    , m_is_private(session.is_private())
+    , m_session(session.make_weak_ptr())
+    , m_request_server_site_bindings([this](RequestServerClientConnection& connection, Optional<Utf16String> const& top_level_site) {
+        async_connect_to_request_server(move(connection.handle), connection.client_id, top_level_site);
+    })
     , m_agent_id(agent_id)
+    , m_audio_tab_id(allocate_audio_tab_id())
 {
 }
 
-WebWorkerClient::~WebWorkerClient() = default;
+WebWorkerClient::~WebWorkerClient()
+{
+    remove_blob_url_entries();
+    release_file_system_handles();
+    IndexedDBRegistry::the().remove_owner(*this);
+}
+
+void WebWorkerClient::set_host(WebContentClient& host)
+{
+    m_host = host;
+    m_host_child_id = host.child_id();
+}
+
+void WebWorkerClient::did_misbehave(StringView message_name, StringView reason)
+{
+    // NB: A worker on a thread is one trust domain with its process, so all of that goes.
+    if (auto host = m_host.strong_ref()) {
+        host->did_misbehave(message_name, reason);
+        shutdown();
+        return;
+    }
+    shutdown();
+}
 
 void WebWorkerClient::die()
 {
-    WorkerProcessManager::the().worker_did_die(m_agent_id);
+    remove_blob_url_entries();
+    release_file_system_handles();
+    IndexedDBRegistry::the().remove_owner(*this);
+    WorkerAgentManager::the().worker_did_die(m_agent_id);
 
-    // Otherwise nested workers we own would outlive us, in violation of the HTML spec.
-    WorkerProcessManager::the().remove_web_worker_owner(*this);
+    // NB: The process of a worker on a thread goes on, and so may its use of the decoder.
+    if (m_image_decoder_client_generation.has_value())
+        ImageDecoderManager::the().process_did_release_decoder(child_id(), *m_image_decoder_client_generation);
+
+    WorkerAgentManager::the().worker_thread_did_exit(*this);
 }
 
 void WebWorkerClient::did_close_worker()
 {
-    WorkerProcessManager::the().worker_did_close(m_agent_id);
+    forget_inside_settings_of_closing_worker();
+    WorkerAgentManager::the().worker_did_close(m_agent_id);
+}
+
+void WebWorkerClient::did_close_shared_worker()
+{
+    WorkerAgentManager::the().shared_worker_did_close(m_agent_id);
 }
 
 void WebWorkerClient::did_finish_loading_worker_script(bool worker_is_secure_context)
 {
-    WorkerProcessManager::the().worker_did_finish_loading_script(m_agent_id, worker_is_secure_context);
+    m_script_blob_url = {};
+    WorkerAgentManager::the().worker_did_finish_loading_script(m_agent_id, worker_is_secure_context);
 }
 
 void WebWorkerClient::did_fail_loading_worker_script()
 {
-    WorkerProcessManager::the().worker_did_fail_loading_script(m_agent_id);
+    WorkerAgentManager::the().worker_did_fail_loading_script(m_agent_id);
 }
 
-void WebWorkerClient::did_report_worker_exception(Utf16String message, Utf16String filename, u32 lineno, u32 colno)
+void WebWorkerClient::did_report_outside_settings_content_security_policy_violation(u64 policy_index, String effective_directive, URL::URL resource)
 {
-    WorkerProcessManager::the().worker_did_report_exception(m_agent_id, move(message), move(filename), lineno, colno);
+    WorkerAgentManager::the().worker_did_report_outside_settings_content_security_policy_violation(m_agent_id, policy_index, move(effective_directive), move(resource));
+}
+
+void WebWorkerClient::remove_blob_url_entries()
+{
+    if (auto session = m_session.strong_ref())
+        session->blob_url_store->remove_entries_added_by(WeakPtr<WebWorkerClient> { *this });
+}
+
+void WebWorkerClient::release_file_system_handles()
+{
+    auto session = m_session.strong_ref();
+    if (session && session->file_system_store)
+        session->file_system_store->release_handles_owned_by(bit_cast<FlatPtr>(this));
+}
+
+void WebWorkerClient::set_inside_settings(NonnullOwnPtr<CanonicalWorkerEnvironmentSettingsObject> inside_settings, bool may_read_local_files)
+{
+    m_top_level_origin = inside_settings->top_level_origin();
+    m_inside_settings = move(inside_settings);
+    m_may_read_local_files = may_read_local_files;
+}
+
+void WebWorkerClient::forget_inside_settings_of_closing_worker()
+{
+    m_inside_settings = nullptr;
+    m_script_blob_url = {};
+}
+
+// The environment a worker names is its own.
+Optional<CanonicalEnvironmentSettingsObject const&> WebWorkerClient::hosted_environment(Web::HTML::EnvironmentId const& environment_id) const
+{
+    if (!m_inside_settings || m_inside_settings->id() != environment_id)
+        return {};
+    return *m_inside_settings;
+}
+
+// A worker may learn the permissions only of its own top-level site; asking about any other gets just the defaults.
+Messages::WebWorkerClient::DidRequestPermissionSnapshotResponse WebWorkerClient::did_request_permission_snapshot(URL::Origin top_level_origin)
+{
+    auto session = m_session.strong_ref();
+    if (!session)
+        return Web::Permissions::PermissionSnapshot {};
+
+    auto worker_top_level_origin = m_inside_settings ? m_inside_settings->top_level_origin() : Optional<URL::Origin> {};
+    if (worker_top_level_origin.has_value() && worker_top_level_origin->is_same_origin(top_level_origin) && !top_level_origin.is_opaque() && !m_permission_origins.contains_slow(top_level_origin))
+        m_permission_origins.append(top_level_origin);
+    return session->permission_manager->snapshot_for(m_permission_origins);
 }
 
 Messages::WebWorkerClient::DidRequestCookieResponse WebWorkerClient::did_request_cookie(URL::URL url, HTTP::Cookie::Source source)
 {
+    // RequestServer handles the cookies of HTTP requests itself, so a worker has no use for HttpOnly cookies.
+    if (source == HTTP::Cookie::Source::Http) {
+        did_misbehave("did_request_cookie"sv, "HTTP cookie source"sv);
+        return HTTP::Cookie::VersionedCookie {};
+    }
+
+    if (!m_inside_settings || !m_inside_settings->may_use_cookies_of(url))
+        return HTTP::Cookie::VersionedCookie {};
+
+    auto top_level_site = network_isolation_top_level_site(*m_inside_settings);
+    if (!top_level_site.has_value())
+        return HTTP::Cookie::VersionedCookie {};
+
+    HTTP::Cookie::PartitionContext partition_context { top_level_site.release_value(), m_inside_settings->has_cross_site_ancestor() };
     HTTP::Cookie::VersionedCookie cookie;
-    cookie.cookie = Application::cookie_jar(m_is_private).get_cookie(url, source);
+    if (auto session = m_session.strong_ref())
+        cookie.cookie = session->cookie_jar->get_cookie(url, source, partition_context, HTTP::Cookie::non_http_same_site_context(partition_context));
     return cookie;
+}
+
+Messages::WebWorkerClient::DidRequestFileSystemOperationResponse WebWorkerClient::did_request_file_system_operation(Web::HTML::EnvironmentId environment_id, Web::FileSystem::Request request)
+{
+    auto session = m_session.strong_ref();
+    auto environment = hosted_environment(environment_id);
+    if (!session || !session->file_system_store || !environment.has_value())
+        return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
+
+    // NB: The storage key is the one of the environment as this process knows it, not one that the worker names.
+    auto storage_key = obtain_a_storage_key(*environment);
+    if (!storage_key.has_value())
+        return Web::FileSystem::Response::failure(Web::FileSystem::Error::Failed);
+    return session->file_system_store->handle_request(storage_key->to_string(), bit_cast<FlatPtr>(this), environment_id, request);
+}
+
+Messages::WebWorkerClient::DidAddBlobUrlEntryResponse WebWorkerClient::did_add_blob_url_entry(Web::HTML::EnvironmentId environment_id, Utf16String url, Web::FileAPI::SerializedBlobURLEntry entry)
+{
+    auto session = m_session.strong_ref();
+    auto environment = hosted_environment(environment_id);
+    if (!session || !environment.has_value())
+        return 0;
+    entry.origin = environment->origin();
+
+    auto added_by_local_file_content = m_may_read_local_files ? AddedByLocalFileContent::Yes : AddedByLocalFileContent::No;
+    return session->blob_url_store->add_entry(move(url), move(entry), WeakPtr<WebWorkerClient> { *this }, added_by_local_file_content);
+}
+
+void WebWorkerClient::did_remove_blob_url_entries(Web::HTML::EnvironmentId environment_id, Vector<Utf16String> urls)
+{
+    auto environment = hosted_environment(environment_id);
+    if (!environment.has_value())
+        return;
+    if (auto session = m_session.strong_ref())
+        session->blob_url_store->remove_entries(urls, environment->origin(), WeakPtr<WebWorkerClient> { *this });
+}
+
+Messages::WebWorkerClient::DidRequestBlobUrlEntryResponse WebWorkerClient::did_request_blob_url_entry(Utf16String url, Optional<URL::BlobURLEntry::Token> token)
+{
+    auto session = m_session.strong_ref();
+    if (!session)
+        return Optional<Web::FileAPI::SerializedBlobURLEntry> {};
+    return session->blob_url_store->resolve(url, token);
 }
 
 void WebWorkerClient::did_request_file(ByteString path, i32 request_id)
 {
-    WorkerProcessManager::the().worker_did_request_file(m_agent_id, move(path), request_id);
+    if (!m_inside_settings)
+        return;
+
+    // NB: As a page, a worker reads a local file only through this broker, and only local file content may.
+    if (!m_may_read_local_files) {
+        async_handle_file_return(EACCES, {}, request_id);
+        return;
+    }
+
+    auto file = open_local_file_for_renderer(path);
+    if (file.is_error())
+        async_handle_file_return(file.error().code(), {}, request_id);
+    else
+        async_handle_file_return(0, file.release_value(), request_id);
 }
 
-void WebWorkerClient::did_store_hsts_policy(String domain, HTTP::HSTS::ParsedHSTSPolicy policy)
+void WebWorkerClient::request_media_server_connection()
 {
-    Application::hsts_store(m_is_private).store_policy(domain, policy);
+    // A MediaServer cannot take in new platform features once it is running, so it is not launched without them.
+    Application::the().when_platform_features_are_current([weak_self = make_weak_ptr<WebWorkerClient>()] {
+        auto self = weak_self.strong_ref();
+        if (!self || !self->is_open())
+            return;
+        auto connection = connect_new_media_server_client(self->m_media_server_client, self->child_id(), self->is_private(), [weak_self]() -> ErrorOr<IPC::TransportHandle> {
+            auto self = weak_self.strong_ref();
+            if (!self)
+                return Error::from_string_literal("The worker is gone");
+            TRY(ensure_audio_server_is_running(self->m_audio_server_client, self->child_id(), self->is_private()));
+            return connect_new_audio_server_client(*self->m_audio_server_client, self->m_audio_tab_id);
+        });
+        if (connection.is_error()) {
+            warnln("Unable to connect a MediaServer client: {}", connection.error());
+            self->async_media_server_connection_ready(OptionalNone {});
+            return;
+        }
+        self->async_media_server_connection_ready(move(connection.value().handle));
+    });
 }
 
-Messages::WebWorkerClient::DidIsKnownHstsHostResponse WebWorkerClient::did_is_known_hsts_host(String domain)
+Messages::WebWorkerClient::RequestImageDecoderConnectionResponse WebWorkerClient::request_image_decoder_connection()
 {
-    return Application::hsts_store(m_is_private).is_known_hsts_host(domain);
+    // NB: A thread is part of its process, and what the decoder of a process may see goes by all that the process hosts.
+    auto host = m_host.strong_ref();
+    if (!host)
+        return Optional<IPC::TransportHandle> {};
+    return host->connect_new_image_decoder_client(m_image_decoder_client_generation);
 }
 
-void WebWorkerClient::did_post_broadcast_channel_message(Web::HTML::BroadcastChannelMessage message)
+void WebWorkerClient::did_release_image_decoder()
 {
-    WorkerProcessManager::the().worker_did_post_broadcast_channel_message(m_agent_id, move(message));
+    if (auto generation = exchange(m_image_decoder_client_generation, {}); generation.has_value())
+        ImageDecoderManager::the().process_did_release_decoder(child_id(), *generation);
 }
 
-Messages::WebWorkerClient::StartWorkerAgentResponse WebWorkerClient::start_worker_agent(Web::HTML::WorkerAgentStartRequest request)
+Messages::WebWorkerClient::RequestCompositorConnectionResponse WebWorkerClient::request_compositor_connection()
 {
-    return WorkerProcessManager::the().start_worker_agent(*this, move(request));
+    auto handle = Application::the().connect_new_compositor_canvas_client();
+    if (handle.is_error()) {
+        warnln("Unable to connect a worker to the compositor: {}", handle.error());
+        return { Optional<IPC::TransportHandle> {}, 0 };
+    }
+    return { handle.release_value(), Application::the().compositor_generation() };
 }
 
-void WebWorkerClient::close_worker_agent(Web::HTML::WorkerAgentId agent_id, Web::HTML::WorkerAgentOwnerToken owner_token)
+void WebWorkerClient::did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage message)
 {
-    WorkerProcessManager::the().close_worker_agent(*this, agent_id, owner_token);
+    if (auto settings = hosted_environment(message.environment_id); settings.has_value())
+        WorkerAgentManager::the().post_broadcast_channel_message(move(message), *settings, *this, m_is_private);
+}
+
+void WebWorkerClient::register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::TransportHandle worker_transport)
+{
+    auto outside_settings = hosted_environment(request.outside_settings.id);
+    WorkerAgentManager::the().register_dedicated_worker(*this, outside_settings, move(request), move(worker_transport));
+}
+
+Messages::WebWorkerClient::ConnectToIndexedDbResponse WebWorkerClient::connect_to_indexed_db(Web::HTML::EnvironmentId environment_id)
+{
+    auto session = this->session();
+    auto environment = hosted_environment(environment_id);
+    if (!session || !environment.has_value())
+        return OptionalNone {};
+    auto storage_key = obtain_a_storage_key(*environment);
+    if (!storage_key.has_value())
+        return OptionalNone {};
+    return IndexedDBRegistry::the().connect(*session, storage_key->to_string(), *this);
+}
+
+void WebWorkerClient::indexed_db_request(u64 client_id, ByteBuffer request)
+{
+    if (!IndexedDBRegistry::the().handle_request(*this, client_id, request.bytes()))
+        did_misbehave("indexed_db_request"sv, "the request is for another process's client, or doesn't decode"sv);
+}
+
+void WebWorkerClient::disconnect_from_indexed_db(u64 client_id)
+{
+    IndexedDBRegistry::the().disconnect(*this, client_id);
+}
+
+void WebWorkerClient::indexed_db_events(u64 client_id, ByteBuffer events)
+{
+    async_indexed_db_events(client_id, events.bytes());
 }
 
 }

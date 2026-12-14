@@ -1,13 +1,13 @@
 // https://dom.spec.whatwg.org/#interface-attr
 [Exposed=Window]
 interface Attr : Node {
-    readonly attribute Utf16DOMString? namespaceURI;
-    readonly attribute Utf16DOMString? prefix;
-    readonly attribute Utf16DOMString localName;
-    readonly attribute Utf16DOMString name;
-    [CEReactions] attribute Utf16DOMString value;
+    [ImplementedIn=Rust] readonly attribute DOMString? namespaceURI;
+    [ImplementedIn=Rust] readonly attribute DOMString? prefix;
+    [ImplementedIn=Rust] readonly attribute DOMString localName;
+    [ImplementedIn=Rust] readonly attribute DOMString name;
+    [CEReactions, ImplementedIn=Rust] attribute DOMString value;
 
-    readonly attribute Element? ownerElement;
+    [ImplementedIn=Rust, DirectGetter] readonly attribute Element? ownerElement;
 
-    readonly attribute boolean specified; // useless; always returns true
+    [ImplementedIn=Rust] readonly attribute boolean specified; // useless; always returns true
 };

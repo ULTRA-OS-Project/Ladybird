@@ -3,8 +3,8 @@
 interface HTMLLegendElement : HTMLElement {
     [HTMLConstructor] constructor();
 
-    readonly attribute HTMLFormElement? form;
+    [ImplementedIn=Rust] readonly attribute HTMLFormElement? form;
 
     // Obsolete
-    [CEReactions, Reflect] attribute Utf16DOMString align;
+    [CEReactions, Reflect] attribute DOMString align;
 };

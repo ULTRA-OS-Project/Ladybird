@@ -127,9 +127,6 @@ public:
     [[nodiscard]] String to_string_without_validation();
     ErrorOr<String> to_string();
 
-    [[nodiscard]] FlyString to_fly_string_without_validation() const;
-    ErrorOr<FlyString> to_fly_string() const;
-
     [[nodiscard]] ErrorOr<ByteBuffer> to_byte_buffer() const;
 
     [[nodiscard]] StringView string_view() const;
@@ -149,7 +146,7 @@ public:
     ErrorOr<void> try_join(SeparatorType const& separator, CollectionType const& collection, StringView fmtstr = "{}"sv)
     {
         bool first = true;
-        for (auto& item : collection) {
+        for (auto const& item : collection) {
             if (!first)
                 TRY(try_append(separator));
             TRY(try_appendff(fmtstr, item));

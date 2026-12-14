@@ -9,53 +9,70 @@
 #include <AK/Forward.h>
 #include <LibGC/Ptr.h>
 #include <LibJS/Forward.h>
-#include <LibJS/Runtime/Object.h>
-#include <LibWeb/Bindings/PlatformObject.h>
+#include <LibJS/Heap/Cell.h>
+#include <LibJS/Runtime/HostObject.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
 
 namespace Web::HTML {
 
-class WEB_API WindowProxy final : public Bindings::PlatformObject {
-    WEB_NON_IDL_PLATFORM_OBJECT(WindowProxy, Bindings::PlatformObject)
+extern WEB_API JSHostClass const window_proxy_host_class;
+
+// 7.2.3 The WindowProxy exotic object, https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-windowproxy-exotic-object
+// The exotic object is a host object whose internal methods are those of a WindowProxy. This cell is its companion: it
+// holds the internal slots, and the object and the cell keep each other alive.
+class WEB_API WindowProxy final : public JS::Cell {
+    GC_CELL(WindowProxy, JS::Cell);
     GC_DECLARE_ALLOCATOR(WindowProxy);
 
 public:
+    // Scripts see object(), never this cell.
+    using JSValueConversionIsForbidden = void;
+
     static GC::Ref<WindowProxy> create(JS::Realm&);
+
+    // The WindowProxy whose exotic object this is, or null for any other object.
+    static WindowProxy* from_object(JS::Object const& object)
+    {
+        // Every platform object is a JS::HostObject, so its host class is read here without a virtual call. Every
+        // generated EventTarget and Window binding reaches this through impl_from().
+        if (!object.is_platform_object())
+            return nullptr;
+        auto const& host_object = static_cast<JS::HostObject const&>(object);
+        if (&host_object.host_class() != &window_proxy_host_class)
+            return nullptr;
+        return static_cast<WindowProxy*>(host_object.host_data().ptr());
+    }
+
     virtual ~WindowProxy() override = default;
 
-    virtual JS::ThrowCompletionOr<JS::Object*> internal_get_prototype_of() const override;
-    virtual JS::ThrowCompletionOr<bool> internal_set_prototype_of(Object* prototype) override;
-    virtual JS::ThrowCompletionOr<bool> internal_is_extensible() const override;
-    virtual JS::ThrowCompletionOr<bool> internal_prevent_extensions() override;
-    virtual JS::ThrowCompletionOr<Optional<JS::PropertyDescriptor>> internal_get_own_property(JS::PropertyKey const&) const override;
-    virtual JS::ThrowCompletionOr<bool> internal_define_own_property(JS::PropertyKey const&, JS::PropertyDescriptor&, Optional<JS::PropertyDescriptor>* precomputed_get_own_property = nullptr) override;
-    virtual JS::ThrowCompletionOr<JS::Value> internal_get(JS::PropertyKey const&, JS::Value receiver, JS::CacheableGetPropertyMetadata*, PropertyLookupPhase) const override;
-    virtual JS::ThrowCompletionOr<bool> internal_set(JS::PropertyKey const&, JS::Value value, JS::Value receiver, JS::CacheableSetPropertyMetadata*, PropertyLookupPhase) override;
-    virtual JS::ThrowCompletionOr<bool> internal_delete(JS::PropertyKey const&) override;
-    virtual JS::ThrowCompletionOr<GC::RootVector<JS::Value>> internal_own_property_keys() const override;
+    JS::HostObject& object() const { return *m_object; }
+    JS::Realm& realm() const;
 
     GC::Ptr<Window> window() const { return m_window; }
     void set_window(GC::Ref<Window>);
+    GC::Ptr<RemoteWindow> remote_window() const { return m_remote_window; }
+    void set_window(GC::Ref<RemoteWindow>);
+    // The [[Window]] is a provisional navigable's, standing in until the document it populates activates. Scripts
+    // keep reaching the document the remote navigable displays through the proxy until then.
+    void set_remote_window_over_provisional_window(GC::Ref<RemoteWindow>);
 
     GC::Ptr<BrowsingContext> associated_browsing_context() const;
+    GC::Ptr<Navigable> navigable() const;
 
 private:
-    explicit WindowProxy(JS::Realm&);
-    Bindings::PlatformObject& cross_origin_window_wrapper() const;
+    explicit WindowProxy(GC::Ref<JS::HostObject>);
 
-    virtual bool is_html_window_proxy() const override { return true; }
+    bool is_of_main_world() const;
+
     virtual void visit_edges(JS::Cell::Visitor&) override;
 
-    // [[Window]], https://html.spec.whatwg.org/multipage/window-object.html#concept-windowproxy-window
-    GC::Ptr<Window> m_window;
+    GC::Ref<JS::HostObject> m_object;
 
-    // Keeps the per-realm Window wrapper alive while cross-origin property descriptors cached on it can be reused
-    // through this WindowProxy.
-    mutable GC::Ptr<Bindings::PlatformObject> m_cross_origin_window_wrapper;
+    // [[Window]], https://html.spec.whatwg.org/multipage/window-object.html#concept-windowproxy-window
+    // A Window of this process, or the RemoteWindow standing for one hosted by another.
+    GC::Ptr<Window> m_window;
+    GC::Ptr<RemoteWindow> m_remote_window;
 };
 
 }
-
-template<>
-inline bool JS::Object::fast_is<Web::HTML::WindowProxy>() const { return is_html_window_proxy(); }

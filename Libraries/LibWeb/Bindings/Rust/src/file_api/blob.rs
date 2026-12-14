@@ -1,0 +1,643 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Blob, https://w3c.github.io/FileAPI/#blob-section
+
+use core::cell::{Ref as CellRef, RefCell};
+use core::ffi::c_void;
+use core::ops::Deref;
+use core::ptr::NonNull;
+
+use ak::{Utf16String, Utf16StringUnits};
+use libjs_rust::api::{
+    ArrayBuffer, ArrayBufferShared, Gc, MarkedVec, Object, PrimitiveString, Realm, ThrowCompletionOr, Trace,
+    TypedArrayKind, Value, Vm, create_typed_array_on_buffer,
+};
+
+use super::file::File;
+use crate::bindings::conversions::{BufferSource, ToJs, UsvString};
+use crate::bindings::environment_settings_object::settings_object_of_realm;
+use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, cell_if_abi, cell_into_abi};
+use crate::bindings::promise::{
+    ReactionSteps, WebIdlPromise, create_rejected_promise_from_exception, upon_fulfillment,
+};
+use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
+use crate::bindings::{CallContext, WebIdlResult};
+use crate::encoding::text_decoder_stream::TextDecoderStream;
+use crate::encoding::utf8;
+use crate::streams::readable_stream::ReadableStream;
+use crate::streams::readable_stream_default_reader::ReadableStreamDefaultReader;
+
+/// The result of get stream on a blob of the bytes in the realm, https://w3c.github.io/FileAPI/#blob-get-stream
+fn web_blob_get_stream_of(realm: Gc<Realm>, bytes: &[u8]) -> Ref<ReadableStream> {
+    let vm = Vm::of_this_thread();
+    // 1. Let stream be a new ReadableStream created in blob’s relevant Realm.
+    // NB: The realm may be that of another world than the main one, which the settings object does not tell apart.
+    let stream = allocate(vm, |_| ReadableStream::new(realm));
+    let settings_object = settings_object_of_realm(vm, realm);
+    // SAFETY: The stream and the settings object are live, and LibWeb copies the bytes.
+    unsafe { web_blob_set_up_stream(cell_into_abi(stream), settings_object.as_ptr(), ak::Span::new(bytes)) };
+    stream
+}
+
+/// The ArrayBuffer that reading all bytes fulfills its promise with.
+fn array_buffer_of(value: Value) -> Gc<ArrayBuffer> {
+    value
+        .as_object()
+        .downcast::<ArrayBuffer>()
+        .expect("reading all bytes fulfills its promise with an ArrayBuffer")
+}
+
+unsafe extern "C" {
+    fn web_blob_bytes_destroy(owner: *mut c_void);
+    fn web_blob_set_up_stream(stream: *mut c_void, settings_object: *mut c_void, bytes: ak::Span<'_, u8>);
+}
+
+/// The enumeration EndingType of FileAPI/Blob.idl.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum EndingType {
+    Transparent,
+    Native,
+}
+
+/// The dictionary BlobPropertyBag of FileAPI/Blob.idl, whose members the bindings convert.
+pub(crate) struct BlobPropertyBag {
+    pub(crate) endings: EndingType,
+    pub(crate) r#type: Utf16String,
+}
+
+/// An object of Blob or of File, which inherits from it.
+#[derive(Clone, Trace)]
+pub(crate) enum AnyBlob {
+    Blob(Ref<Blob>),
+    File(Ref<File>),
+}
+
+impl Deref for AnyBlob {
+    type Target = Blob;
+
+    fn deref(&self) -> &Blob {
+        match self {
+            Self::Blob(blob) => blob,
+            Self::File(file) => {
+                let file: &File = file;
+                file.parent()
+            }
+        }
+    }
+}
+
+/// https://webidl.spec.whatwg.org/#js-interface
+impl ToJs for AnyBlob {
+    fn to_js(self, cx: &CallContext) -> ThrowCompletionOr<Value> {
+        match self {
+            Self::Blob(blob) => blob.to_js(cx),
+            Self::File(file) => file.to_js(cx),
+        }
+    }
+}
+
+impl AnyBlob {
+    /// The cell of the object, as LibWeb's C++ code holds it.
+    pub(crate) fn cell_into_abi(self) -> *mut c_void {
+        match self {
+            Self::Blob(blob) => cell_into_abi(blob),
+            Self::File(file) => cell_into_abi(file),
+        }
+    }
+
+    /// The object whose cell C++ holds, a Blob or a File.
+    ///
+    /// # Safety
+    ///
+    /// `cell` must be the live cell of a Blob or of a File.
+    pub(crate) unsafe fn from_abi(cell: *mut c_void) -> Self {
+        // SAFETY: The caller passes the live cell of a Blob or of a File.
+        if let Some(blob) = unsafe { cell_if_abi::<Blob>(cell) } {
+            return Self::Blob(blob);
+        }
+        // SAFETY: As above.
+        Self::File(unsafe { cell_if_abi::<File>(cell) }.expect("C++ passes the cell of a Blob"))
+    }
+}
+
+/// The union (BufferSource or Blob or USVString) of FileAPI/Blob.idl, whose members the bindings convert.
+#[derive(Clone, Trace)]
+pub(crate) enum BlobPart {
+    BufferSource(BufferSource),
+    Blob(AnyBlob),
+    USVString(#[gc(untraced)] UsvString),
+}
+
+/// Bytes that C++ owns for a Blob, as it hands them over: the owner, which web_blob_bytes_destroy() destroys, and the
+/// bytes, which live as long as it.
+#[repr(C)]
+pub(crate) struct ForeignBytesAbi {
+    pub(crate) owner: *mut c_void,
+    pub(crate) data: *const u8,
+    pub(crate) length: usize,
+}
+
+/// Bytes that a C++ Web::FileAPI::BlobBytes owns: those that C++ created the Blob with, or moved into immutable bytes
+/// or shared memory.
+struct ForeignBytes {
+    owner: NonNull<c_void>,
+    data: *const u8,
+    length: usize,
+}
+
+impl ForeignBytes {
+    /// # Safety
+    ///
+    /// `bytes` must be bytes that C++ hands over, which nothing else destroys.
+    unsafe fn from_abi(bytes: ForeignBytesAbi) -> Self {
+        Self {
+            owner: NonNull::new(bytes.owner).expect("C++ hands over the owner of the bytes"),
+            data: bytes.data,
+            length: bytes.length,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: The owner keeps the bytes alive and unchanged for as long as it lives.
+        unsafe { ak::slice_from_raw_parts(self.data, self.length) }
+    }
+}
+
+impl Drop for ForeignBytes {
+    fn drop(&mut self) {
+        // SAFETY: The value owns the owner, which nothing uses after this.
+        unsafe { web_blob_bytes_destroy(self.owner.as_ptr()) };
+    }
+}
+
+/// https://w3c.github.io/FileAPI/#dfn-byte-sequence
+enum ByteSequence {
+    Owned(Vec<u8>),
+    Foreign(ForeignBytes),
+}
+
+impl ByteSequence {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Foreign(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
+#[derive(Trace)]
+pub(crate) struct Blob {
+    // https://w3c.github.io/FileAPI/#dfn-byte-sequence
+    // NB: The bytes move into immutable bytes or shared memory the first time C++ shares them, and stay in shared
+    //     memory once there.
+    #[gc(untraced)]
+    byte_sequence: RefCell<ByteSequence>,
+    // https://w3c.github.io/FileAPI/#dfn-type
+    #[gc(untraced)]
+    r#type: Utf16String,
+}
+
+impl Wrappable for Blob {
+    const OWNS_EXTERNAL_MEMORY: bool = true;
+    const COUNTS_EXTERNAL_MEMORY_WHEN_ALLOCATED: bool = true;
+
+    fn external_memory_size(&self) -> usize {
+        match &*self.byte_sequence.borrow() {
+            ByteSequence::Owned(bytes) => bytes.capacity(),
+            ByteSequence::Foreign(bytes) => bytes.as_slice().len(),
+        }
+    }
+}
+
+fn append_utf8(bytes: &mut Vec<u8>, string: &UsvString) {
+    let length = string.utf8_length();
+    bytes.reserve(length);
+    // SAFETY: The spare capacity has room for the encoding, which encode_utf8() initializes before the length grows
+    //         over it.
+    unsafe {
+        let written = string.encode_utf8(bytes.spare_capacity_mut());
+        bytes.set_len(bytes.len() + written);
+    }
+}
+
+// https://w3c.github.io/FileAPI/#convert-line-endings-to-native
+fn convert_line_endings_to_native(s: &str) -> String {
+    // 1. Let native line ending be the code point U+000A LF.
+    let native_line_ending = "\n";
+
+    // 2. If the underlying platform’s conventions are to represent newlines as a carriage return and line feed
+    //    sequence, set native line ending to the code point U+000D CR followed by the code point U+000A LF.
+    // NOTE: this step is a no-op since LibWeb does not compile on Windows, which is the only platform we know of that
+    //       that uses a carriage return and line feed sequence for line endings.
+
+    let code_points = s.as_bytes();
+    let collect_token = |position: &mut usize| {
+        let token_start = *position;
+        while *position < code_points.len() && code_points[*position] != b'\n' && code_points[*position] != b'\r' {
+            *position += 1;
+        }
+        &s[token_start..*position]
+    };
+
+    // 3. Set result to the empty string.
+    let mut result = String::with_capacity(s.len());
+
+    // 4. Let position be a position variable for s, initially pointing at the start of s.
+    let mut position = 0;
+
+    // 5. Let token be the result of collecting a sequence of code points that are not equal to U+000A LF or U+000D CR
+    //    from s given position.
+    let token = collect_token(&mut position);
+
+    // 6. Append token to result.
+    result.push_str(token);
+
+    // 7. While position is not past the end of s:
+    while position < code_points.len() {
+        // 1. If the code point at position within s equals U+000D CR:
+        if code_points[position] == b'\r' {
+            // 1. Append native line ending to result.
+            result.push_str(native_line_ending);
+
+            // 2. Advance position by 1.
+            position += 1;
+
+            // 3. If position is not past the end of s and the code point at position within s equals U+000A LF advance
+            //    position by 1.
+            if position < code_points.len() && code_points[position] == b'\n' {
+                position += 1;
+            }
+        }
+        // 2. Otherwise if the code point at position within s equals U+000A LF, advance position by 1 and append native
+        //    line ending to result.
+        else if code_points[position] == b'\n' {
+            position += 1;
+            result.push_str(native_line_ending);
+        }
+
+        // 3. Let token be the result of collecting a sequence of code points that are not equal to U+000A LF or U+000D
+        //    CR from s given position.
+        let token = collect_token(&mut position);
+
+        // 4. Append token to result.
+        result.push_str(token);
+    }
+
+    // 8. Return result.
+    result
+}
+
+// https://w3c.github.io/FileAPI/#process-blob-parts
+pub(crate) fn process_blob_parts(blob_parts: &MarkedVec<'_, BlobPart>, options: &BlobPropertyBag) -> Vec<u8> {
+    // 1. Let bytes be an empty sequence of bytes.
+    let mut bytes = Vec::new();
+
+    // 2. For each element in parts:
+    for element in blob_parts.values().iter() {
+        match element {
+            // 1. If element is a USVString, run the following sub-steps:
+            BlobPart::USVString(string) => {
+                // 1. Let s be element.
+                // 2. If the endings member of options is "native", set s to the result of converting line endings
+                //    to native of element.
+                // 3. Append the result of UTF-8 encoding s to bytes.
+                if options.endings == EndingType::Native {
+                    bytes.extend_from_slice(convert_line_endings_to_native(&string.to_utf8()).as_bytes());
+                } else {
+                    append_utf8(&mut bytes, string);
+                }
+            }
+            // 2. If element is a BufferSource, get a copy of the bytes held by the buffer source, and append those
+            //    bytes to bytes.
+            BlobPart::BufferSource(buffer_source) => {
+                // SAFETY: Appending the bytes neither runs script nor allocates a cell.
+                unsafe { buffer_source.with_bytes(|held_bytes| bytes.extend_from_slice(held_bytes)) };
+            }
+            // 3. If element is a Blob, append the bytes it represents to bytes.
+            BlobPart::Blob(blob) => bytes.extend_from_slice(&blob.raw_bytes()),
+        }
+    }
+
+    // 3. Return bytes.
+    bytes
+}
+
+fn is_basic_latin(string: &Utf16String) -> bool {
+    match string.as_units() {
+        Utf16StringUnits::Ascii(bytes) | Utf16StringUnits::Latin1(bytes) => {
+            bytes.iter().all(|&byte| (0x20..=0x7E).contains(&byte))
+        }
+        Utf16StringUnits::Utf16(code_units) => code_units.iter().all(|&code_unit| (0x20..=0x7E).contains(&code_unit)),
+    }
+}
+
+/// The type of a Blob or a File that is constructed with the type member of its options.
+pub(crate) fn type_from_options(r#type: &Utf16String) -> Utf16String {
+    // 1. If the type member is provided and is not the empty string, let t be set to the type dictionary member.
+    //    If t contains any characters outside the range U+0020 to U+007E, then set t to the empty string and return
+    //    from these substeps.
+    if !is_basic_latin(r#type) {
+        return Utf16String::default();
+    }
+
+    // 2. Convert every character in t to ASCII lowercase.
+    to_ascii_lowercase(r#type)
+}
+
+/// Converts a string whose code units are all in the range U+0020 to U+007E to ASCII lowercase.
+fn to_ascii_lowercase(string: &Utf16String) -> Utf16String {
+    let lowercase: Vec<u8> = string
+        .to_utf16()
+        .iter()
+        .map(|&code_unit| (code_unit as u8).to_ascii_lowercase())
+        .collect();
+    Utf16String::from_ascii(&lowercase)
+}
+
+impl Blob {
+    pub(crate) fn new(bytes: Vec<u8>, r#type: Utf16String) -> Self {
+        Self {
+            byte_sequence: RefCell::new(ByteSequence::Owned(bytes)),
+            r#type,
+        }
+    }
+
+    /// A Blob that refers to bytes that C++ hands over.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must be bytes that C++ hands over, which nothing else destroys.
+    pub(crate) unsafe fn with_foreign_bytes(bytes: ForeignBytesAbi, r#type: Utf16String) -> Self {
+        Self {
+            // SAFETY: The caller hands over the bytes.
+            byte_sequence: RefCell::new(ByteSequence::Foreign(unsafe { ForeignBytes::from_abi(bytes) })),
+            r#type,
+        }
+    }
+
+    pub(crate) fn raw_bytes(&self) -> CellRef<'_, [u8]> {
+        CellRef::map(self.byte_sequence.borrow(), ByteSequence::as_slice)
+    }
+
+    pub(crate) fn foreign_bytes_owner(&self) -> *mut c_void {
+        match &*self.byte_sequence.borrow() {
+            ByteSequence::Owned(_) => core::ptr::null_mut(),
+            ByteSequence::Foreign(bytes) => bytes.owner.as_ptr(),
+        }
+    }
+
+    pub(crate) fn type_string(&self) -> &Utf16String {
+        &self.r#type
+    }
+
+    /// Makes the Blob refer to the same bytes in storage that C++ hands over, as it does when it moves them to shared
+    /// memory.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must be bytes that C++ hands over, which nothing else destroys.
+    pub(crate) unsafe fn set_foreign_bytes(&self, bytes: ForeignBytesAbi) {
+        // SAFETY: The caller hands over the bytes.
+        let bytes = unsafe { ForeignBytes::from_abi(bytes) };
+        *self.byte_sequence.borrow_mut() = ByteSequence::Foreign(bytes);
+    }
+
+    // https://w3c.github.io/FileAPI/#ref-for-dom-blob-blob
+    pub(crate) fn construct(
+        _: &mut CallContext,
+        blob_parts: Option<MarkedVec<'_, BlobPart>>,
+        options: BlobPropertyBag,
+    ) -> WebIdlResult<Self> {
+        // 1. If invoked with zero parameters, return a new Blob object consisting of 0 bytes, with size set to 0, and
+        //    with type set to the empty string.
+        // NB: The steps below do that for a Blob constructed with zero parameters, whose options are an empty
+        //     dictionary.
+
+        // 2. Let bytes be the result of processing blob parts given blobParts and options.
+        let bytes = blob_parts.map_or_else(Vec::new, |blob_parts| process_blob_parts(&blob_parts, &options));
+
+        // 3. If the type member of the options argument is not the empty string, run the following sub-steps:
+        let r#type = if options.r#type.is_empty() {
+            Utf16String::default()
+        } else {
+            type_from_options(&options.r#type)
+        };
+
+        // 4. Return a Blob object referring to bytes as its associated byte sequence, with its size set to the length
+        //    of bytes, and its type set to the value of t from the substeps above.
+        Ok(Self::new(bytes, r#type))
+    }
+
+    // https://w3c.github.io/FileAPI/#dfn-size
+    pub(crate) fn size(&self, _: &mut CallContext) -> WebIdlResult<u64> {
+        Ok(self.raw_bytes().len() as u64)
+    }
+
+    // https://w3c.github.io/FileAPI/#dfn-type
+    pub(crate) fn r#type(&self, _: &mut CallContext) -> WebIdlResult<Utf16String> {
+        Ok(self.r#type.clone())
+    }
+
+    // https://w3c.github.io/FileAPI/#dfn-slice
+    pub(crate) fn slice(
+        &self,
+        cx: &mut CallContext,
+        start: Option<i64>,
+        end: Option<i64>,
+        content_type: Option<Utf16String>,
+    ) -> WebIdlResult<Ref<Blob>> {
+        // 1. Let sliceStart, sliceEnd, and sliceContentType be null.
+        // 2. If start is given, set sliceStart to start.
+        // 3. If end is given, set sliceEnd to end.
+        // 3. If contentType is given, set sliceContentType to contentType.
+        // 4. Return the result of slice blob given this, sliceStart, sliceEnd, and sliceContentType.
+        Ok(allocate(cx.vm(), |_| {
+            self.slice_blob(start, end, content_type.as_ref())
+        }))
+    }
+
+    // https://w3c.github.io/FileAPI/#slice-blob
+    pub(crate) fn slice_blob(&self, start: Option<i64>, end: Option<i64>, content_type: Option<&Utf16String>) -> Blob {
+        let bytes = self.raw_bytes();
+
+        // 1. Let originalSize be blob’s size.
+        let original_size = i64::try_from(bytes.len()).expect("a Blob has fewer than 2^63 bytes");
+
+        // 2. The start parameter, if non-null, is a value for the start point of a slice blob call, and must be treated
+        //    as a byte-order position, with the zeroth position representing the first byte. User agents must normalize
+        //    start according to the following:
+        let relative_start = match start {
+            // a. If start is null, let relativeStart be 0.
+            None => 0,
+            // b. If start is negative, let relativeStart be max((originalSize + start), 0).
+            Some(start) if start < 0 => (original_size + start).max(0),
+            // c. Otherwise, let relativeStart be min(start, originalSize).
+            Some(start) => start.min(original_size),
+        };
+
+        // 3. The end parameter, if non-null. is a value for the end point of a slice blob call. User agents must
+        //    normalize end according to the following:
+        let relative_end = match end {
+            // a. If end is null, let relativeEnd be originalSize.
+            None => original_size,
+            // b. If end is negative, let relativeEnd be max((originalSize + end), 0).
+            Some(end) if end < 0 => (original_size + end).max(0),
+            // c. Otherwise, let relativeEnd be min(end, originalSize).
+            Some(end) => end.min(original_size),
+        };
+
+        // 4. The contentType parameter, if non-null, is used to set the ASCII-encoded string in lower case representing
+        //    the media type of the Blob. User agents must normalize contentType according to the following:
+        let relative_content_type = match content_type {
+            // a. If contentType is null, let relativeContentType be set to the empty string.
+            None => Utf16String::default(),
+            // b. Otherwise, let relativeContentType be set to contentType and run the substeps below:
+            // 1. If relativeContentType contains any characters outside the range of U+0020 to U+007E, then set
+            //    relativeContentType to the empty string and return from these substeps:
+            Some(content_type) if !is_basic_latin(content_type) => Utf16String::default(),
+            // 2. Convert every character in relativeContentType to ASCII lowercase.
+            Some(content_type) => to_ascii_lowercase(content_type),
+        };
+
+        // 5. Let span be max((relativeEnd - relativeStart), 0).
+        let span = (relative_end - relative_start).max(0);
+
+        // 6. Return a new Blob object S with the following characteristics:
+        // a. S refers to span consecutive bytes from blob’s associated byte sequence, beginning with the byte at
+        //    byte-order position relativeStart.
+        // b. S.size = span.
+        // c. S.type = relativeContentType.
+        let relative_start = usize::try_from(relative_start).expect("relativeStart is not negative");
+        let span = usize::try_from(span).expect("span is not negative");
+        Blob::new(
+            bytes[relative_start..relative_start + span].to_vec(),
+            relative_content_type,
+        )
+    }
+
+    // https://w3c.github.io/FileAPI/#dom-blob-stream
+    pub(crate) fn stream(&self, cx: &mut CallContext) -> WebIdlResult<Ref<ReadableStream>> {
+        // The stream() method, when invoked, must return the result of calling get stream on this.
+        Ok(web_blob_get_stream_of(cx.realm(), &self.raw_bytes()))
+    }
+
+    // https://w3c.github.io/FileAPI/#dom-blob-text
+    pub(crate) fn text(&self, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
+        Ok(self.read_all_bytes_then(cx, |cx, _, bytes| {
+            // NB: UTF-8 decode the bytes.
+            let bytes = array_buffer_of(bytes);
+            // SAFETY: Decoding the bytes neither runs script nor allocates a cell.
+            let text = unsafe { BufferSource::ArrayBuffer(bytes).with_bytes(utf8::decode_for_js) }?;
+            Ok(Value::from_string(PrimitiveString::create(cx.vm(), text)))
+        }))
+    }
+
+    // https://w3c.github.io/FileAPI/#dom-blob-arraybuffer
+    pub(crate) fn array_buffer(&self, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
+        Ok(self.read_all_bytes_then(cx, |cx, realm, bytes| {
+            // NB: Return a new ArrayBuffer of the bytes.
+            let bytes = array_buffer_of(bytes);
+            // SAFETY: Copying the bytes neither runs script nor allocates a cell.
+            let copy = unsafe { BufferSource::ArrayBuffer(bytes).with_bytes(<[u8]>::to_vec) };
+            Ok(Value::from_object(ArrayBuffer::create_from_bytes(
+                cx.vm(),
+                realm,
+                &copy,
+                ArrayBufferShared::No,
+            )))
+        }))
+    }
+
+    // https://w3c.github.io/FileAPI/#dom-blob-textstream
+    pub(crate) fn text_stream(&self, cx: &mut CallContext) -> WebIdlResult<Ref<ReadableStream>> {
+        // 1. Let stream be the result of calling get stream on this.
+        let stream = self.stream(cx)?;
+
+        // 2. Let decoder be a new TextDecoderStream in this's relevant realm.
+        // 3. Set up decoder with UTF-8.
+        let decoder = TextDecoderStream::set_up(cx, encoding_rs::UTF_8, false, false);
+
+        // 4. Return the result of calling stream, piped through decoder.
+        Ok(ReadableStream::piped_through(
+            stream,
+            cx.vm(),
+            decoder.transform(),
+            false,
+            false,
+            false,
+            None,
+        ))
+    }
+
+    // https://w3c.github.io/FileAPI/#dom-blob-bytes
+    pub(crate) fn bytes(&self, cx: &mut CallContext) -> WebIdlResult<WebIdlPromise> {
+        Ok(self.read_all_bytes_then(cx, |cx, realm, bytes| {
+            // NB: Return a new Uint8Array over the bytes.
+            let bytes = array_buffer_of(bytes);
+            let typed_array =
+                create_typed_array_on_buffer(cx.vm(), realm, TypedArrayKind::Uint8Array, bytes.byte_length(), bytes);
+            Ok(Value::from_object(typed_array.upcast::<Object>()))
+        }))
+    }
+
+    /// Reads all bytes of a new stream of the blob, and returns the promise of transforming the promise of reading
+    /// them, which is fulfilled with an ArrayBuffer of the bytes, by the fulfillment handler, which is given the realm
+    /// of the call.
+    fn read_all_bytes_then(&self, cx: &mut CallContext, handler: ReactionSteps<Gc<Realm>>) -> WebIdlPromise {
+        let (vm, realm) = (cx.vm(), cx.realm());
+
+        // NB: Get a stream of the blob, and a reader for it.
+        let stream = web_blob_get_stream_of(realm, &self.raw_bytes());
+        let reader = match ReadableStream::get_a_reader(stream, vm) {
+            Ok(reader) => reader,
+            // NB: If getting the reader throws, return a promise rejected with the exception.
+            Err(exception) => return create_rejected_promise_from_exception(vm, realm, exception),
+        };
+
+        // NB: Read all bytes from the reader, and transform the promise by the fulfillment handler.
+        let promise = ReadableStreamDefaultReader::read_all_bytes_deprecated(vm, reader);
+        upon_fulfillment(vm, promise, realm, handler)
+    }
+
+    pub(crate) fn serialize(&self, serialized: &mut SerializationWriter) {
+        // FIXME: 1. Set serialized.[[SnapshotState]] to value’s snapshot state.
+
+        // NON-STANDARD: FileAPI spec doesn't specify that type should be serialized, although
+        //               to be conformant with other browsers this needs to be serialized.
+        serialized.write_utf16_string(&self.r#type);
+
+        // 2. Set serialized.[[ByteSequence]] to value’s underlying byte sequence.
+        serialized.write_bytes(&self.raw_bytes());
+    }
+
+    pub(crate) fn deserialize(serialized: &mut SerializationReader) -> WebIdlResult<Self> {
+        // FIXME: 1. Set value’s snapshot state to serialized.[[SnapshotState]].
+
+        // NON-STANDARD: FileAPI spec doesn't specify that type should be deserialized, although
+        //               to be conformant with other browsers this needs to be deserialized.
+        let r#type = serialized.read_utf16_string()?;
+
+        // 2. Set value’s underlying byte sequence to serialized.[[ByteSequence]].
+        Ok(Self::new(serialized.read_bytes()?, r#type))
+    }
+}
+
+impl Serializable for Blob {
+    fn serialization_steps(
+        &self,
+        _: &mut CallContext,
+        serialized: &mut SerializationWriter,
+        _for_storage: bool,
+    ) -> WebIdlResult<()> {
+        self.serialize(serialized);
+        Ok(())
+    }
+
+    fn deserialization_steps(_: &mut CallContext, serialized: &mut SerializationReader) -> WebIdlResult<Self> {
+        Self::deserialize(serialized)
+    }
+}

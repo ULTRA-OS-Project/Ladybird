@@ -4,67 +4,217 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Shared plumbing for the C++/Rust FFI boundary: retained C++ object pointers, the call-scope
-//! lifetime marker that pins borrowed DOM data, and borrowed DOM string views.
+//! Shared utilities for C++/Rust FFI data.
 
-use std::ffi::c_void;
 use std::marker::PhantomData;
-use std::ptr::NonNull;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RetainedCxxPointer(Option<NonNull<c_void>>);
+use crate::css::css_tokenizer::TokenizerInput;
 
-impl RetainedCxxPointer {
-    pub(crate) fn new(pointer: *const c_void) -> Self {
-        Self(NonNull::new(pointer.cast_mut()))
-    }
-
-    pub(crate) fn as_ptr(self) -> *const c_void {
-        self.0.map_or(std::ptr::null(), |pointer| pointer.as_ptr().cast_const())
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StyleNestingParent {
+    None,
+    Style,
+    Scope,
 }
-
-/// Zero-sized marker whose borrow scopes every pointer C++ lends to Rust for the duration of one
-/// synchronous FFI call. Types holding `PhantomData<&'a FfiCallScope>` cannot outlive the call.
-pub(crate) struct FfiCallScope;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub struct FfiDomStringView {
-    pub data: *const c_void,
+pub struct FfiStringView {
+    pub data: *const u16,
     pub length: usize,
-    pub is_ascii: bool,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct DomStringView<'a> {
-    view: FfiDomStringView,
-    marker: PhantomData<&'a FfiCallScope>,
+/// An object C++ holds a strong reference to, through a pointer `Rc::into_raw()` gave it, lent for `'a`.
+///
+/// Only C++ makes one, and a test from a borrowed `Rc`, so it is never null.
+#[repr(transparent)]
+pub struct RcRef<'a, T> {
+    pointer: *const T,
+    lent: PhantomData<&'a std::rc::Rc<T>>,
 }
 
-impl DomStringView<'_> {
-    /// The caller vouches that `view` borrows storage which stays valid for the current FFI call;
-    /// the lifetime parameter ties the wrapper to that call scope.
-    pub(crate) fn new(view: FfiDomStringView) -> Self {
+#[cfg(test)]
+impl<'a, T> RcRef<'a, T> {
+    pub(crate) fn new(rc: &'a std::rc::Rc<T>) -> Self {
         Self {
-            view,
-            marker: PhantomData,
+            pointer: std::rc::Rc::as_ptr(rc),
+            lent: PhantomData,
+        }
+    }
+}
+
+impl<T> RcRef<'_, T> {
+    /// A strong reference of Rust's own to the object.
+    pub(crate) fn to_rc(&self) -> std::rc::Rc<T> {
+        assert!(!self.pointer.is_null(), "C++ lends a live object");
+        // SAFETY: The pointer comes from `Rc::into_raw()`, and the object is live for 'a.
+        unsafe {
+            std::rc::Rc::increment_strong_count(self.pointer);
+            std::rc::Rc::from_raw(self.pointer)
+        }
+    }
+}
+
+/// [`RcRef`] for an object C++ holds through a pointer `Arc::into_raw()` gave it.
+#[repr(transparent)]
+pub struct ArcRef<'a, T> {
+    pointer: *const T,
+    lent: PhantomData<&'a std::sync::Arc<T>>,
+}
+
+#[cfg(test)]
+impl<'a, T> ArcRef<'a, T> {
+    pub(crate) fn new(arc: &'a std::sync::Arc<T>) -> Self {
+        Self {
+            pointer: std::sync::Arc::as_ptr(arc),
+            lent: PhantomData,
+        }
+    }
+}
+
+impl<T> ArcRef<'_, T> {
+    /// A strong reference of Rust's own to the object.
+    pub(crate) fn to_arc(&self) -> std::sync::Arc<T> {
+        assert!(!self.pointer.is_null(), "C++ lends a live object");
+        // SAFETY: The pointer comes from `Arc::into_raw()`, and the object is live while it is lent.
+        unsafe {
+            std::sync::Arc::increment_strong_count(self.pointer);
+            std::sync::Arc::from_raw(self.pointer)
+        }
+    }
+}
+
+/// A strong reference C++ hands back, through a pointer `Rc::into_raw()` gave it, or null for none.
+///
+/// Only C++ makes one, so the reference is Rust's own once it is handed over, and dropping one releases it.
+#[repr(transparent)]
+pub struct OwnedRc<T> {
+    pointer: *const T,
+    owned: PhantomData<std::rc::Rc<T>>,
+}
+
+impl<T> OwnedRc<T> {
+    fn take(&mut self) -> Option<std::rc::Rc<T>> {
+        let pointer = std::mem::replace(&mut self.pointer, std::ptr::null());
+        // SAFETY: A non-null pointer comes from `Rc::into_raw()`, and its reference is this handle's own.
+        (!pointer.is_null()).then(|| unsafe { std::rc::Rc::from_raw(pointer) })
+    }
+}
+
+impl<T> Drop for OwnedRc<T> {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}
+
+/// [`OwnedRc`] for a reference C++ hands back through a pointer `Arc::into_raw()` gave it.
+#[repr(transparent)]
+pub struct OwnedArc<T> {
+    pointer: *const T,
+    owned: PhantomData<std::sync::Arc<T>>,
+}
+
+impl<T> OwnedArc<T> {
+    fn take(&mut self) -> Option<std::sync::Arc<T>> {
+        let pointer = std::mem::replace(&mut self.pointer, std::ptr::null());
+        // SAFETY: A non-null pointer comes from `Arc::into_raw()`, and its reference is this handle's own.
+        (!pointer.is_null()).then(|| unsafe { std::sync::Arc::from_raw(pointer) })
+    }
+}
+
+impl<T> Drop for OwnedArc<T> {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}
+
+/// An object C++ hands back, through a pointer `Box::into_raw()` gave it, or null for none.
+///
+/// Only C++ makes one, so the object is Rust's own once it is handed over, and dropping one drops it.
+#[repr(transparent)]
+pub struct OwnedBox<T> {
+    pointer: *mut T,
+    owned: PhantomData<Box<T>>,
+}
+
+impl<T> OwnedBox<T> {
+    fn take(&mut self) -> Option<Box<T>> {
+        let pointer = std::mem::replace(&mut self.pointer, std::ptr::null_mut());
+        // SAFETY: A non-null pointer comes from `Box::into_raw()`, and its object is this handle's own.
+        (!pointer.is_null()).then(|| unsafe { Box::from_raw(pointer) })
+    }
+}
+
+impl<T> Drop for OwnedBox<T> {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}
+
+/// Text borrowed for `'a`, as Latin-1 bytes or UTF-16 code units.
+///
+/// Rust builds a view only from a borrowed slice, and C++ hands one over under the same contract: exactly one non-empty
+/// pointer identifies `length` units that stay readable for `'a`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct FfiUtf16View<'a> {
+    latin1: *const u8,
+    utf16: *const u16,
+    length: usize,
+    units: PhantomData<TokenizerInput<'a>>,
+}
+
+impl Default for FfiUtf16View<'_> {
+    fn default() -> Self {
+        Self {
+            latin1: std::ptr::null(),
+            utf16: std::ptr::null(),
+            length: 0,
+            units: PhantomData,
+        }
+    }
+}
+
+impl<'a> FfiUtf16View<'a> {
+    pub(crate) fn from_latin1(units: &'a [u8]) -> Self {
+        Self {
+            latin1: units.as_ptr(),
+            length: units.len(),
+            ..Self::default()
         }
     }
 
-    pub(crate) fn len(self) -> usize {
-        self.view.length
+    pub(crate) fn from_utf16(units: &'a [u16]) -> Self {
+        Self {
+            utf16: units.as_ptr(),
+            length: units.len(),
+            ..Self::default()
+        }
     }
 
-    pub(crate) fn code_unit_at(self, index: usize) -> u16 {
-        assert!(index < self.len());
-        assert!(!self.view.data.is_null());
-        if self.view.is_ascii {
-            // SAFETY: C++ guarantees that an ASCII view points at `length` bytes.
-            return u16::from(unsafe { *(self.view.data.cast::<u8>().add(index)) });
+    pub(crate) fn from_input(input: TokenizerInput<'a>) -> Self {
+        match input {
+            TokenizerInput::Latin1(units) => Self::from_latin1(units),
+            TokenizerInput::Utf16(units) => Self::from_utf16(units),
         }
-        // SAFETY: C++ guarantees that a UTF-16 view points at `length` aligned code units.
-        unsafe { *(self.view.data.cast::<u16>().add(index)) }
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.length == 0
+    }
+
+    /// The viewed units, or none for a view that names both or neither kind of storage.
+    pub(crate) fn units(self) -> Option<TokenizerInput<'a>> {
+        // SAFETY: The view's contract keeps exactly one non-empty pointer readable for `length` units during `'a`.
+        unsafe { TokenizerInput::from_raw_parts(self.latin1, self.utf16, self.length) }
+    }
+
+    pub(crate) fn to_utf16(self) -> Option<Vec<u16>> {
+        let units = self.units()?;
+        let mut output = Vec::with_capacity(units.len());
+        units.append_to(&mut output);
+        Some(output)
     }
 }
 
@@ -74,20 +224,4 @@ pub(crate) fn ascii_lowercase(code_unit: u16) -> u16 {
     } else {
         code_unit
     }
-}
-
-pub(crate) fn utf16_equals_ignoring_ascii_case(first: DomStringView<'_>, second: &[u16]) -> bool {
-    first.len() == second.len()
-        && second
-            .iter()
-            .enumerate()
-            .all(|(index, &second)| ascii_lowercase(first.code_unit_at(index)) == ascii_lowercase(second))
-}
-
-pub(crate) fn utf16_equals(first: DomStringView<'_>, second: &[u16]) -> bool {
-    first.len() == second.len()
-        && second
-            .iter()
-            .enumerate()
-            .all(|(index, &second)| first.code_unit_at(index) == second)
 }

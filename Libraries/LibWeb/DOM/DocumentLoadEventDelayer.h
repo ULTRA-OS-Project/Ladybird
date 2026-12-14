@@ -7,16 +7,22 @@
 #pragma once
 
 #include <AK/Noncopyable.h>
+#include <LibGC/Forward.h>
 #include <LibGC/Weak.h>
 #include <LibWeb/Forward.h>
 
 namespace Web::DOM {
 
+enum class DocumentLoadEventDelayerReason {
+    Other,
+    StyleSheetRequest,
+};
+
 class DocumentLoadEventDelayer {
     AK_MAKE_NONCOPYABLE(DocumentLoadEventDelayer);
 
 public:
-    explicit DocumentLoadEventDelayer(Document&);
+    explicit DocumentLoadEventDelayer(Document&, DocumentLoadEventDelayerReason = DocumentLoadEventDelayerReason::Other);
 
     DocumentLoadEventDelayer(DocumentLoadEventDelayer&&);
     DocumentLoadEventDelayer& operator=(DocumentLoadEventDelayer&&);
@@ -25,6 +31,10 @@ public:
 
 private:
     GC::Weak<Document> m_document;
+    DocumentLoadEventDelayerReason m_reason { DocumentLoadEventDelayerReason::Other };
 };
 
 }
+
+// NB: A delayer holds its document weakly, so a function can capture it without an edge to trace.
+GC_UNTRACED_CAPTURE(Web::DOM::DocumentLoadEventDelayer);

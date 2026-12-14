@@ -6,6 +6,7 @@
 
 #include <AK/Atomic.h>
 #include <AK/ByteBuffer.h>
+#include <AK/GenericShorthands.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
@@ -21,15 +22,15 @@
 #include <LibDevTools/IndexedDBSerialization.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
 #include <LibHTTP/Header.h>
-#include <LibRequests/CameFromCache.h>
+#include <LibRequests/CacheState.h>
 #include <LibRequests/RequestTimingInfo.h>
 #include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
-#include <LibWeb/CSS/StyleSheetIdentifier.h>
-#include <LibWebView/Attribute.h>
-#include <LibWebView/ConsoleOutput.h>
-#include <LibWebView/DOMNodeProperties.h>
-#include <LibWebView/Mutation.h>
+#include <LibWebCommon/CSS/StyleSheetIdentifier.h>
+#include <LibWebCommon/WebView/Attribute.h>
+#include <LibWebCommon/WebView/ConsoleOutput.h>
+#include <LibWebCommon/WebView/DOMNodeProperties.h>
+#include <LibWebCommon/WebView/Mutation.h>
 
 using namespace AK::TimeLiterals;
 
@@ -529,15 +530,16 @@ static HTTP::Cookie::Cookie make_cookie(String name, String value, String domain
     return cookie;
 }
 
-static String cookie_unique_key(StringView name, StringView domain, StringView path)
+static String cookie_unique_key(StringView name, StringView domain, StringView path, StringView partition_key = {})
 {
-    return MUST(String::formatted("{}{}{}{}{}{}",
+    return MUST(String::formatted("{}{}{}{}{}{}{}",
         name,
         "{9d414cc5-8319-0a04-0586-c0a6ae01670a}"sv,
         domain,
         "{9d414cc5-8319-0a04-0586-c0a6ae01670a}"sv,
         path,
-        "{9d414cc5-8319-0a04-0586-c0a6ae01670a}"sv));
+        "{9d414cc5-8319-0a04-0586-c0a6ae01670a}"sv,
+        partition_key));
 }
 
 static bool cookie_matches(HTTP::Cookie::Cookie const& cookie, StringView name, StringView domain, StringView path)
@@ -681,7 +683,8 @@ public:
         auto key_matches_cookie = [](HTTP::Cookie::Cookie const& left, HTTP::Cookie::Cookie const& right) {
             return left.name == right.name
                 && left.domain == right.domain
-                && left.path == right.path;
+                && left.path == right.path
+                && left.partition_key == right.partition_key;
         };
 
         if (old_cookie.has_value()) {
@@ -716,7 +719,8 @@ public:
         auto key_matches_cookie = [](HTTP::Cookie::Cookie const& left, HTTP::Cookie::Cookie const& right) {
             return left.name == right.name
                 && left.domain == right.domain
-                && left.path == right.path;
+                && left.path == right.path
+                && left.partition_key == right.partition_key;
         };
 
         for (auto const& cookie_to_delete : cookies) {
@@ -1136,14 +1140,14 @@ public:
     virtual void retrieve_sources(DevTools::TabDescription const&, OnSourcesReceived callback) const override
     {
         ++retrieve_sources_call_count;
-        callback(Vector<Web::HTML::ScriptRegistry::Description> { fixture_source });
+        callback(Vector<Web::HTML::ScriptRegistryDescription> { fixture_source });
     }
 
-    virtual void retrieve_source(DevTools::TabDescription const&, Web::HTML::ScriptRegistry::Identifier source_id, OnSourceReceived callback) const override
+    virtual void retrieve_source(DevTools::TabDescription const&, Web::HTML::ScriptRegistryIdentifier source_id, OnSourceReceived callback) const override
     {
         ++retrieve_source_call_count;
         if (source_id == fixture_live_source.id) {
-            callback(Web::HTML::ScriptRegistry::Content {
+            callback(Web::HTML::ScriptRegistryContent {
                 .content_type = fixture_live_source.content_type,
                 .text = "console.log('live source');"_utf16,
             });
@@ -1155,7 +1159,7 @@ public:
             return;
         }
 
-        callback(Web::HTML::ScriptRegistry::Content {
+        callback(Web::HTML::ScriptRegistryContent {
             .content_type = fixture_source.content_type,
             .text = "console.log('hello from source');"_utf16,
         });
@@ -1171,6 +1175,175 @@ public:
     {
         ++stop_listening_for_sources_call_count;
         on_source_available = nullptr;
+    }
+
+    virtual void attach_debugger(DevTools::TabDescription const&, OnDebuggerPaused on_paused, OnDebuggerResumed on_resumed) const override
+    {
+        ++attach_debugger_call_count;
+        on_debugger_paused = move(on_paused);
+        on_debugger_resumed = move(on_resumed);
+    }
+
+    virtual void configure_debugger(DevTools::TabDescription const&, WebView::DebuggerConfiguration configuration) const override
+    {
+        ++configure_debugger_call_count;
+        debugger_configuration = configuration;
+    }
+
+    virtual void detach_debugger(DevTools::TabDescription const&) const override
+    {
+        ++detach_debugger_call_count;
+        on_debugger_paused = nullptr;
+        on_debugger_resumed = nullptr;
+    }
+
+    virtual void interrupt_debugger(DevTools::TabDescription const&) const override
+    {
+        ++interrupt_debugger_call_count;
+    }
+
+    virtual void resume_debugger(DevTools::TabDescription const&, WebView::DebuggerResumeMode mode) const override
+    {
+        ++resume_debugger_call_count;
+        debugger_resume_mode = mode;
+    }
+
+    virtual void update_debugger_blackboxing(DevTools::TabDescription const&, Utf16String url, Vector<WebView::DebuggerBlackboxRange> ranges, WebView::DebuggerBlackboxingOperation operation) const override
+    {
+        ++update_debugger_blackboxing_call_count;
+        last_debugger_blackbox_url = move(url);
+        last_debugger_blackbox_ranges = move(ranges);
+        last_debugger_blackboxing_operation = operation;
+    }
+
+    virtual void set_debugger_breakpoint(DevTools::TabDescription const&, WebView::DebuggerBreakpointLocation location, WebView::DebuggerBreakpointOptions options, OnDebuggerBreakpointOperationComplete on_complete) const override
+    {
+        ++set_debugger_breakpoint_call_count;
+        last_debugger_breakpoint_location = move(location);
+        last_debugger_breakpoint_options = move(options);
+        if (fail_debugger_breakpoint_operation) {
+            on_complete(Error::from_errno(EIO));
+            return;
+        }
+        on_complete({});
+    }
+
+    virtual void remove_debugger_breakpoint(DevTools::TabDescription const&, WebView::DebuggerBreakpointLocation location, OnDebuggerBreakpointOperationComplete on_complete) const override
+    {
+        ++remove_debugger_breakpoint_call_count;
+        last_debugger_breakpoint_location = move(location);
+        if (fail_debugger_breakpoint_operation) {
+            on_complete(Error::from_errno(EIO));
+            return;
+        }
+        on_complete({});
+    }
+
+    virtual void retrieve_debugger_source_positions(DevTools::TabDescription const&, Web::HTML::ScriptRegistryIdentifier source_id, OnDebuggerSourcePositionsReceived on_complete) const override
+    {
+        ++retrieve_debugger_source_positions_call_count;
+        last_debugger_source_id = source_id;
+        on_complete(Vector<WebView::DebuggerSourcePosition> {
+            { 1, 0 },
+            { 1, 12 },
+            { 2, 4 },
+            { 5, 1 },
+        });
+    }
+
+    virtual void retrieve_debugger_environments(DevTools::TabDescription const&, u64 frame_id, OnDebuggerEnvironmentsReceived on_complete) const override
+    {
+        ++retrieve_debugger_environments_call_count;
+        last_debugger_frame_id = frame_id;
+        Vector<WebView::DebuggerEnvironment> environments;
+        WebView::DebuggerEnvironment function_environment;
+        function_environment.id = 1;
+        function_environment.type = WebView::DebuggerEnvironmentType::Function;
+        function_environment.parent_id = 2;
+        function_environment.function_name = "handleClick"_utf16;
+        WebView::DebuggerValue count_value;
+        count_value.type = WebView::DebuggerValueType::Number;
+        count_value.number_value = 42;
+        function_environment.bindings.append({
+            .name = "count"_utf16,
+            .value = move(count_value),
+            .writable = true,
+        });
+        environments.append(move(function_environment));
+        WebView::DebuggerValue window_value;
+        window_value.type = WebView::DebuggerValueType::Object;
+        window_value.object_id = 10;
+        window_value.object_class = "Window"_string;
+        WebView::DebuggerEnvironment global_environment;
+        global_environment.id = 2;
+        global_environment.type = WebView::DebuggerEnvironmentType::Object;
+        global_environment.object = move(window_value);
+        environments.append(move(global_environment));
+        on_complete(move(environments));
+    }
+
+    virtual void evaluate_javascript_in_debugger_frame(DevTools::TabDescription const&, u64 frame_id, String const& source_text, OnDebuggerEvaluationComplete on_complete) const override
+    {
+        ++evaluate_javascript_in_debugger_frame_call_count;
+        last_debugger_frame_id = frame_id;
+        last_debugger_evaluation_source = source_text;
+        if (debugger_evaluation_error.has_value()) {
+            on_complete(*debugger_evaluation_error);
+            return;
+        }
+        WebView::DebuggerValue value;
+        value.type = WebView::DebuggerValueType::Number;
+        value.number_value = 43;
+        on_complete(WebView::DebuggerEvaluationResult {
+            .value = move(value),
+            .is_throw = debugger_evaluation_is_throw,
+        });
+    }
+
+    virtual void evaluate_javascript(DevTools::TabDescription const&, String const& script, OnScriptEvaluationComplete on_complete) const override
+    {
+        last_evaluated_script = script;
+        on_complete(console_evaluation_result);
+    }
+
+    virtual void retrieve_debugger_object_properties(DevTools::TabDescription const&, u64 object_id, WebView::DebuggerObjectScope scope, OnDebuggerObjectPropertiesReceived on_complete) const override
+    {
+        ++retrieve_debugger_object_properties_call_count;
+        last_debugger_object_id = object_id;
+        last_debugger_object_scope = scope;
+        if (debugger_object_properties_error.has_value()) {
+            on_complete(*debugger_object_properties_error);
+            return;
+        }
+        WebView::DebuggerObjectProperties properties;
+        WebView::DebuggerValue prototype;
+        prototype.type = WebView::DebuggerValueType::Null;
+        properties.prototype = move(prototype);
+        WebView::DebuggerValue answer;
+        answer.type = WebView::DebuggerValueType::Number;
+        answer.number_value = 42;
+        WebView::DebuggerProperty answer_property;
+        answer_property.name = "answer"_utf16;
+        answer_property.value = move(answer);
+        answer_property.writable = true;
+        answer_property.enumerable = true;
+        answer_property.configurable = true;
+        properties.properties.append(move(answer_property));
+        WebView::DebuggerValue title;
+        title.type = WebView::DebuggerValueType::String;
+        title.text = "Ladybird"_utf16;
+        WebView::DebuggerProperty title_property;
+        title_property.name = "title"_utf16;
+        title_property.value = move(title);
+        title_property.enumerable = true;
+        properties.properties.append(move(title_property));
+        on_complete(move(properties));
+    }
+
+    virtual void complete_console_input(DevTools::TabDescription const&, String const& input, OnConsoleInputCompleted callback) const override
+    {
+        last_console_input_to_complete = input;
+        callback(console_input_completion);
     }
 
     virtual void resolve_dom_node_url(DevTools::TabDescription const&, Optional<Web::UniqueNodeID> node_id, String const& url, OnResolvedURLReceived callback) const override
@@ -1212,6 +1385,10 @@ public:
         if (!navigation_listeners.is_empty())
             navigation_listeners.take_first();
     }
+
+    virtual void start_sending_console_output(DevTools::TabDescription const&, bool messages, bool errors) const override { console_output_requests.append({ messages, errors }); }
+    virtual void listen_for_inspect_element_requests(DevTools::TabDescription const&, OnInspectElementRequest callback) const override { on_inspect_element_request = move(callback); }
+    virtual void stop_listening_for_inspect_element_requests(DevTools::TabDescription const&) const override { on_inspect_element_request = nullptr; }
     virtual void did_connect_devtools_client(DevTools::TabDescription const&) const override { ++did_connect_devtools_client_call_count; }
     virtual void did_disconnect_devtools_client(DevTools::TabDescription const&) const override { ++did_disconnect_devtools_client_call_count; }
 
@@ -1221,10 +1398,63 @@ public:
         on_dom_mutation(move(mutation));
     }
 
-    void emit_console_log(JS::Console::LogLevel level, Vector<JsonValue> arguments) const
+    void emit_console_log(JS::ConsoleLogLevel level, Vector<JsonValue> arguments) const
     {
         VERIFY(on_console_message);
-        on_console_message({ UnixDateTime::from_seconds_since_epoch(10), WebView::ConsoleLog { level, move(arguments) } });
+        on_console_message({
+            UnixDateTime::from_seconds_since_epoch(10),
+            WebView::ConsoleLog {
+                .level = level,
+                .arguments = move(arguments),
+                .type = WebView::ConsoleLogType::ConsoleAPI,
+                .location = {},
+                .stacktrace = {},
+            },
+        });
+    }
+
+    void emit_logpoint() const
+    {
+        VERIFY(on_console_message);
+        WebView::StackFrame location {
+            .function = "run"_string,
+            .file = "https://example.test/app.js"_string,
+            .line = 8,
+            .column = 3,
+        };
+        Vector<WebView::StackFrame> stacktrace;
+        stacktrace.append(location);
+        on_console_message({
+            UnixDateTime::from_seconds_since_epoch(10),
+            WebView::ConsoleLog {
+                .level = JS::ConsoleLogLevel::Log,
+                .arguments = { 42 },
+                .type = WebView::ConsoleLogType::LogPoint,
+                .location = move(location),
+                .stacktrace = move(stacktrace),
+            },
+        });
+    }
+
+    void emit_logpoint_error() const
+    {
+        VERIFY(on_console_message);
+        on_console_message({
+            UnixDateTime::from_seconds_since_epoch(10),
+            WebView::ConsoleLog {
+                .level = JS::ConsoleLogLevel::Log,
+                .arguments = { "Logpoint expression did not produce an argument list"_string },
+                .type = WebView::ConsoleLogType::LogPointError,
+                .location = {},
+                .stacktrace = {},
+            },
+        });
+    }
+
+    void emit_console_group_end() const
+    {
+        VERIFY(on_console_message);
+        on_console_message({ UnixDateTime::from_seconds_since_epoch(13), WebView::ConsoleGroupEnd {} });
     }
 
     void emit_console_trace() const
@@ -1243,7 +1473,7 @@ public:
         on_console_message({ UnixDateTime::from_seconds_since_epoch(12), WebView::ConsoleError { "TypeError"_string, "bad things"_string, move(stack), true } });
     }
 
-    void emit_network_lifecycle(String referrer_policy = "strict-origin-when-cross-origin"_string, bool is_navigation_request = false, Web::Fetch::Infrastructure::Request::Priority priority = Web::Fetch::Infrastructure::Request::Priority::Auto) const
+    void emit_network_lifecycle(String referrer_policy = "strict-origin-when-cross-origin"_string, bool is_navigation_request = false, Web::Fetch::Infrastructure::RequestPriority priority = Web::Fetch::Infrastructure::RequestPriority::Auto) const
     {
         VERIFY(on_network_request_started);
         VERIFY(on_network_response_headers_received);
@@ -1273,7 +1503,7 @@ public:
             .status_code = 200,
             .reason_phrase = "OK"_string,
             .response_headers = move(response_headers),
-            .came_from_cache = Requests::CameFromCache::Yes });
+            .cache_state = Requests::CacheState::Local });
 
         ByteBuffer response_body;
         response_body.append("{\"ok\":true}", 11);
@@ -1328,6 +1558,12 @@ public:
         on_node_picker_event(move(event));
     }
 
+    void emit_inspect_element_request(Web::UniqueNodeID node_id) const
+    {
+        VERIFY(on_inspect_element_request);
+        on_inspect_element_request(node_id);
+    }
+
     void emit_cookie_change(Vector<HTTP::Cookie::Cookie> cookies) const
     {
         VERIFY(on_host_cookie_change);
@@ -1365,6 +1601,7 @@ public:
     mutable Function<void(u64, ByteBuffer)> on_network_response_body_received;
     mutable Function<void(DevToolsDelegate::NetworkRequestCompleteData)> on_network_request_finished;
     mutable Function<void(DevToolsDelegate::NodePickerEvent)> on_node_picker_event;
+    mutable Function<void(Web::UniqueNodeID)> on_inspect_element_request;
     mutable Function<void(Vector<HTTP::Cookie::Cookie>)> on_host_cookie_change;
     mutable HashMap<u64, Function<void(DevToolsDelegate::StorageChange)>> storage_change_listeners;
     String tab_url { "https://example.test/"_string };
@@ -1381,7 +1618,7 @@ public:
     mutable Vector<HTTP::Cookie::Cookie> fixture_cookies;
     mutable Vector<DevTools::DevToolsDelegate::StorageItem> fixture_local_storage_items;
     mutable Vector<DevTools::DevToolsDelegate::StorageItem> fixture_session_storage_items;
-    mutable Web::HTML::ScriptRegistry::Description fixture_source {
+    mutable Web::HTML::ScriptRegistryDescription fixture_source {
         .id = { .document_id = 1, .script_id = 1 },
         .url = {},
         .display_url = "https://example.test/app.js"_utf16,
@@ -1392,7 +1629,7 @@ public:
         .source_start_column = 0,
         .source_length = 33,
     };
-    mutable Web::HTML::ScriptRegistry::Description fixture_live_source {
+    mutable Web::HTML::ScriptRegistryDescription fixture_live_source {
         .id = { .document_id = 1, .script_id = 2 },
         .url = {},
         .display_url = "https://example.test/live.js"_utf16,
@@ -1470,6 +1707,38 @@ public:
     mutable size_t listen_for_sources_call_count { 0 };
     mutable size_t stop_listening_for_sources_call_count { 0 };
     mutable DevTools::DevToolsDelegate::OnSourceAvailable on_source_available;
+    mutable size_t attach_debugger_call_count { 0 };
+    mutable size_t configure_debugger_call_count { 0 };
+    mutable size_t detach_debugger_call_count { 0 };
+    mutable size_t interrupt_debugger_call_count { 0 };
+    mutable size_t resume_debugger_call_count { 0 };
+    mutable size_t update_debugger_blackboxing_call_count { 0 };
+    mutable size_t set_debugger_breakpoint_call_count { 0 };
+    mutable size_t remove_debugger_breakpoint_call_count { 0 };
+    mutable size_t retrieve_debugger_source_positions_call_count { 0 };
+    mutable size_t retrieve_debugger_environments_call_count { 0 };
+    mutable size_t evaluate_javascript_in_debugger_frame_call_count { 0 };
+    mutable size_t retrieve_debugger_object_properties_call_count { 0 };
+    mutable Optional<WebView::DebuggerObjectScope> last_debugger_object_scope;
+    mutable Optional<String> last_evaluated_script;
+    WebView::DebuggerValue console_evaluation_result;
+    mutable Optional<String> debugger_object_properties_error;
+    mutable DevTools::DevToolsDelegate::OnDebuggerPaused on_debugger_paused;
+    mutable DevTools::DevToolsDelegate::OnDebuggerResumed on_debugger_resumed;
+    mutable WebView::DebuggerConfiguration debugger_configuration;
+    mutable WebView::DebuggerResumeMode debugger_resume_mode { WebView::DebuggerResumeMode::Continue };
+    mutable Optional<Utf16String> last_debugger_blackbox_url;
+    mutable Vector<WebView::DebuggerBlackboxRange> last_debugger_blackbox_ranges;
+    mutable WebView::DebuggerBlackboxingOperation last_debugger_blackboxing_operation { WebView::DebuggerBlackboxingOperation::Blackbox };
+    mutable Optional<WebView::DebuggerBreakpointLocation> last_debugger_breakpoint_location;
+    mutable Optional<WebView::DebuggerBreakpointOptions> last_debugger_breakpoint_options;
+    mutable Optional<Web::HTML::ScriptRegistryIdentifier> last_debugger_source_id;
+    mutable Optional<u64> last_debugger_frame_id;
+    mutable Optional<String> last_debugger_evaluation_source;
+    mutable Optional<String> debugger_evaluation_error;
+    mutable Optional<u64> last_debugger_object_id;
+    mutable bool fail_debugger_breakpoint_operation { false };
+    mutable bool debugger_evaluation_is_throw { false };
     mutable size_t resolve_dom_node_url_call_count { 0 };
     mutable size_t listen_for_console_messages_call_count { 0 };
     mutable size_t stop_listening_for_console_messages_call_count { 0 };
@@ -1478,6 +1747,7 @@ public:
     mutable size_t listen_for_navigation_events_call_count { 0 };
     mutable size_t stop_listening_for_navigation_events_call_count { 0 };
     mutable size_t did_connect_devtools_client_call_count { 0 };
+    mutable Vector<Array<bool, 2>> console_output_requests;
     mutable size_t did_disconnect_devtools_client_call_count { 0 };
     mutable size_t navigate_tab_call_count { 0 };
     mutable size_t reload_tab_call_count { 0 };
@@ -1508,6 +1778,8 @@ public:
     mutable size_t last_attribute_count { 0 };
     mutable Optional<Web::UniqueNodeID> last_resolved_url_node;
     mutable Optional<String> last_url_to_resolve;
+    mutable Optional<String> last_console_input_to_complete;
+    DevToolsDelegate::ConsoleInputCompletion console_input_completion;
     mutable String resolved_dom_node_url { "https://example.test/scripts/app.js"_string };
     mutable Optional<String> last_navigated_url;
     mutable Optional<bool> last_reload_bypass_cache;
@@ -1518,6 +1790,8 @@ public:
 
 class ProtocolClient {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     static NonnullOwnPtr<ProtocolClient> connect(Core::EventLoop& loop, DevTools::DevToolsServer& server)
     {
         auto port = server.local_port();
@@ -1561,6 +1835,11 @@ public:
     {
         auto serialized = message.serialized();
         auto packet = MUST(String::formatted("{}:{}", serialized.byte_count(), serialized));
+        send_packet_bytes(packet.bytes());
+    }
+
+    void send_raw_packet(StringView packet)
+    {
         send_packet_bytes(packet.bytes());
     }
 
@@ -1656,12 +1935,10 @@ private:
 
     JsonObject read_message_now()
     {
-        MUST(m_socket->set_blocking(true));
-        auto restore_nonblocking = ScopeGuard([&] { MUST(m_socket->set_blocking(false)); });
-
         ByteBuffer length_buffer;
         while (true) {
-            auto byte = MUST(m_socket->read_value<u8>());
+            u8 byte = 0;
+            read_until_filled({ &byte, 1 });
             if (byte == ':')
                 break;
             length_buffer.append(byte);
@@ -1672,12 +1949,33 @@ private:
 
         ByteBuffer message_buffer;
         message_buffer.resize(*length);
-        MUST(m_socket->read_until_filled(message_buffer));
+        read_until_filled(message_buffer);
 
         auto value = JsonValue::from_string(message_buffer);
         VERIFY(!value.is_error());
         VERIFY(value.value().is_object());
         return value.release_value().as_object();
+    }
+
+    // The server writes a large packet from its event loop as the socket drains, so keep pumping it while reading.
+    void read_until_filled(Bytes buffer)
+    {
+        auto is_filled = [&] {
+            while (!buffer.is_empty()) {
+                auto result = m_socket->read_some(buffer);
+                if (result.is_error()) {
+                    VERIFY(first_is_one_of(result.error().code(), EAGAIN, EWOULDBLOCK));
+                    return false;
+                }
+                if (result.value().is_empty()) {
+                    VERIFY(!m_socket->is_eof());
+                    return false;
+                }
+                buffer = buffer.slice(result.value().size());
+            }
+            return true;
+        };
+        spin_until(m_loop, move(is_filled), 10000_ms);
     }
 
     Core::EventLoop& m_loop;
@@ -1686,6 +1984,8 @@ private:
 };
 
 struct TestSession {
+    AK_ALLOC_WITH_KMALLOC;
+
     Core::EventLoop loop;
     TestDevToolsDelegate delegate;
     OwnPtr<DevTools::DevToolsServer> server;
@@ -1732,6 +2032,40 @@ static size_t source_actor_count(DevTools::DevToolsServer const& server)
             ++count;
     }
     return count;
+}
+
+TEST_CASE(devtools_server_does_not_block_on_a_client_that_is_slow_to_read)
+{
+    auto session = create_session();
+    auto& connection = *session->server->connection();
+
+    // Far larger than the socket buffers, so most of it has to wait for the client to read.
+    auto payload = MUST(String::repeated('a', 16 * MiB));
+
+    JsonObject large_message;
+    large_message.set("from"sv, "test"sv);
+    large_message.set("payload"sv, payload);
+    connection.send_message(large_message);
+
+    JsonObject small_message;
+    small_message.set("from"sv, "test"sv);
+    small_message.set("payload"sv, "small"sv);
+    connection.send_message(small_message);
+
+    pump(session->loop);
+    EXPECT(session->server->has_active_connection());
+
+    auto read_test_message = [&] {
+        while (true) {
+            auto message = session->client->read_message();
+            if (message.get_string("from"sv) == "test"sv)
+                return message;
+        }
+    };
+
+    EXPECT_EQ(read_test_message().get_string("payload"sv), payload);
+    EXPECT_EQ(read_test_message().get_string("payload"sv), "small"sv);
+    EXPECT(session->server->has_active_connection());
 }
 
 TEST_CASE(devtools_server_reports_connection_state)
@@ -2010,7 +2344,8 @@ static JsonArray get_indexed_database_cleared_paths(JsonObject const& stores_cle
 static JsonObject make_cookie_edit_items(HTTP::Cookie::Cookie const& cookie)
 {
     JsonObject items;
-    items.set("uniqueKey"sv, cookie_unique_key(cookie.name, cookie.domain, cookie.path));
+    items.set("uniqueKey"sv, cookie_unique_key(cookie.name, cookie.domain, cookie.path, cookie.partition_key.to_utf8()));
+    items.set("partitionKey"sv, cookie.partition_key.to_utf8());
     items.set("name"sv, cookie.name);
     items.set("value"sv, cookie.value);
     items.set("host"sv, cookie.domain);
@@ -2047,13 +2382,13 @@ static JsonObject add_cookie(ProtocolClient& client, StringView cookies_actor, S
     return client.request(move(request));
 }
 
-static JsonObject remove_cookie(ProtocolClient& client, StringView cookies_actor, StringView name, StringView domain, StringView path)
+static JsonObject remove_cookie(ProtocolClient& client, StringView cookies_actor, StringView name, StringView domain, StringView path, StringView partition_key = {})
 {
     JsonObject request;
     request.set("to"sv, cookies_actor);
     request.set("type"sv, "removeItem"sv);
     request.set("host"sv, "https://example.test"sv);
-    request.set("name"sv, cookie_unique_key(name, domain, path));
+    request.set("name"sv, cookie_unique_key(name, domain, path, partition_key));
     return client.request(move(request));
 }
 
@@ -2182,6 +2517,19 @@ TEST_CASE(connection_accepts_fragmented_packets)
     EXPECT(root.has_string("deviceActor"sv));
 }
 
+TEST_CASE(connection_rejects_wrapped_packet_lengths)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+
+    (void)client.read_message();
+    EXPECT(client.request("root"sv, "listTabs"sv).has_array("tabs"sv));
+
+    client.send_raw_packet("18446744073709551615:{}"sv);
+    spin_until(session->loop, [&] { return !session->server->has_active_connection(); });
+    EXPECT(!session->server->has_active_connection());
+}
+
 TEST_CASE(history_navigation_requests)
 {
     auto session = create_session();
@@ -2249,6 +2597,7 @@ TEST_CASE(target_bootstrap_and_lifetime)
     EXPECT(target.has_string("styleSheetsActor"sv));
     EXPECT(target.has_string("threadActor"sv));
     EXPECT(target.has_string("accessibilityActor"sv));
+    EXPECT(!target.get_object("traits"sv)->get_bool("watchpoints"sv).value());
     EXPECT_EQ(session->delegate.did_connect_devtools_client_call_count, 1u);
     EXPECT_EQ(session->delegate.listen_for_console_messages_call_count, 1u);
     EXPECT_EQ(session->delegate.listen_for_network_events_call_count, 1u);
@@ -2266,6 +2615,30 @@ TEST_CASE(target_bootstrap_and_lifetime)
     EXPECT_EQ(session->delegate.stop_listening_for_dom_mutations_call_count, 1u);
     EXPECT_EQ(session->delegate.clear_highlighted_dom_node_call_count, 1u);
     EXPECT_EQ(session->delegate.clear_inspected_dom_node_call_count, 1u);
+}
+
+TEST_CASE(deferred_frame_initialization_does_not_retain_tab_actor)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    auto tab_actor = actor_from(get_tab(client), "actor"sv);
+    auto watcher_actor = actor_from(client.request(tab_actor, "getWatcher"sv), "actor"sv);
+
+    JsonObject watch_targets;
+    watch_targets.set("to"sv, watcher_actor);
+    watch_targets.set("type"sv, "watchTargets"sv);
+    watch_targets.set("targetType"sv, "frame"sv);
+    EXPECT_EQ(client.request(move(watch_targets)).get_string("from"sv).value(), watcher_actor);
+
+    auto actor = session->server->actor_registry().find(tab_actor);
+    VERIFY(actor != session->server->actor_registry().end());
+    auto weak_tab_actor = actor->value->make_weak_ptr();
+
+    session->server.clear();
+    EXPECT(!weak_tab_actor);
+    pump(session->loop);
 }
 
 TEST_CASE(storage_cookie_resource)
@@ -2403,6 +2776,36 @@ TEST_CASE(source_resources)
     EXPECT_EQ(source.get_string("source"sv).value(), "console.log('hello from source');"sv);
     EXPECT_EQ(session->delegate.retrieve_sources_call_count, 2u);
     EXPECT_EQ(session->delegate.retrieve_source_call_count, 1u);
+
+    auto breakable_lines = client.request(source_actor, "getBreakableLines"sv).get_array("lines"sv).release_value();
+    EXPECT_EQ(breakable_lines.size(), 3u);
+    EXPECT_EQ(breakable_lines[0].get_integer<u32>().value(), 1u);
+    EXPECT_EQ(breakable_lines[1].get_integer<u32>().value(), 2u);
+    EXPECT_EQ(breakable_lines[2].get_integer<u32>().value(), 5u);
+    EXPECT_EQ(session->delegate.retrieve_debugger_source_positions_call_count, 1u);
+    VERIFY(session->delegate.last_debugger_source_id.has_value());
+    EXPECT(*session->delegate.last_debugger_source_id == session->delegate.fixture_source.id);
+
+    JsonObject position_request;
+    position_request.set("to"sv, source_actor);
+    position_request.set("type"sv, "getBreakpointPositionsCompressed"sv);
+    JsonObject query;
+    JsonObject start;
+    start.set("line"sv, 1);
+    start.set("column"sv, 10);
+    query.set("start"sv, move(start));
+    JsonObject end;
+    end.set("line"sv, 5);
+    end.set("column"sv, 1);
+    query.set("end"sv, move(end));
+    position_request.set("query"sv, move(query));
+    auto positions = client.request(move(position_request)).get_object("positions"sv).release_value();
+    EXPECT_EQ(positions.get_array("1"sv)->size(), 1u);
+    EXPECT_EQ(positions.get_array("1"sv)->at(0).get_integer<u32>().value(), 12u);
+    EXPECT_EQ(positions.get_array("2"sv)->size(), 1u);
+    EXPECT_EQ(positions.get_array("2"sv)->at(0).get_integer<u32>().value(), 4u);
+    EXPECT(!positions.has("5"sv));
+    EXPECT_EQ(session->delegate.retrieve_debugger_source_positions_call_count, 2u);
     EXPECT_EQ(session->delegate.listen_for_sources_call_count, 1u);
     VERIFY(session->delegate.on_source_available);
 
@@ -2426,6 +2829,773 @@ TEST_CASE(source_resources)
         return source_actor_count(*session->server) == 1u
             && !session->server->actor_registry().contains(live_source_actor);
     });
+}
+
+TEST_CASE(debugger_source_blackboxing)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    auto tab_actor = actor_from(get_tab(client), "actor"sv);
+    auto watcher_actor = actor_from(client.request(tab_actor, "getWatcher"sv), "actor"sv);
+
+    JsonObject watch_targets;
+    watch_targets.set("to"sv, watcher_actor);
+    watch_targets.set("type"sv, "watchTargets"sv);
+    watch_targets.set("targetType"sv, "frame"sv);
+    EXPECT_EQ(client.request(move(watch_targets)).get_string("from"sv).value(), watcher_actor);
+
+    auto target = read_packet_with_type(client, "target-available-form"sv).get_object("target"sv).release_value();
+    auto thread_actor = actor_from(target, "threadActor"sv);
+    auto sources = client.request(thread_actor, "sources"sv).get_array("sources"sv).release_value();
+    EXPECT_EQ(sources.size(), 1u);
+    auto source_actor = actor_from(sources[0].as_object(), "actor"sv);
+    EXPECT_EQ(sources[0].as_object().get_bool("isBlackBoxed"sv).value(), false);
+
+    auto blackboxing_actor = actor_from(client.request(watcher_actor, "getBlackboxingActor"sv), "blackboxing"sv);
+    EXPECT_EQ(actor_from(client.request(watcher_actor, "getBlackboxingActor"sv), "blackboxing"sv), blackboxing_actor);
+
+    JsonObject reversed_range;
+    JsonObject reversed_start;
+    reversed_start.set("line"sv, 5);
+    reversed_start.set("column"sv, 8);
+    reversed_range.set("start"sv, move(reversed_start));
+    JsonObject reversed_end;
+    reversed_end.set("line"sv, 2);
+    reversed_end.set("column"sv, 4);
+    reversed_range.set("end"sv, move(reversed_end));
+    JsonArray reversed_ranges;
+    reversed_ranges.must_append(move(reversed_range));
+    JsonObject reversed_blackbox;
+    reversed_blackbox.set("to"sv, blackboxing_actor);
+    reversed_blackbox.set("type"sv, "blackbox"sv);
+    reversed_blackbox.set("url"sv, "https://example.test/app.js"sv);
+    reversed_blackbox.set("range"sv, move(reversed_ranges));
+    EXPECT_EQ(client.request(move(reversed_blackbox)).get_string("error"sv).value(), "missingParameter"sv);
+    EXPECT_EQ(session->delegate.update_debugger_blackboxing_call_count, 0u);
+
+    JsonObject blackbox;
+    blackbox.set("to"sv, blackboxing_actor);
+    blackbox.set("type"sv, "blackbox"sv);
+    blackbox.set("url"sv, "https://example.test/app.js"sv);
+    blackbox.set("range"sv, JsonArray {});
+    EXPECT_EQ(client.request(move(blackbox)).get_string("from"sv).value(), blackboxing_actor);
+    EXPECT_EQ(session->delegate.update_debugger_blackboxing_call_count, 1u);
+    EXPECT_EQ(*session->delegate.last_debugger_blackbox_url, "https://example.test/app.js"_utf16);
+    EXPECT(session->delegate.last_debugger_blackbox_ranges.is_empty());
+    EXPECT_EQ(session->delegate.last_debugger_blackboxing_operation, WebView::DebuggerBlackboxingOperation::Blackbox);
+
+    sources = client.request(thread_actor, "sources"sv).get_array("sources"sv).release_value();
+    EXPECT_EQ(sources[0].as_object().get_bool("isBlackBoxed"sv).value(), true);
+
+    JsonObject unblackbox;
+    unblackbox.set("to"sv, source_actor);
+    unblackbox.set("type"sv, "unblackbox"sv);
+    unblackbox.set("range"sv, JsonValue {});
+    EXPECT_EQ(client.request(move(unblackbox)).get_string("from"sv).value(), source_actor);
+    EXPECT_EQ(session->delegate.update_debugger_blackboxing_call_count, 2u);
+    EXPECT_EQ(session->delegate.last_debugger_blackboxing_operation, WebView::DebuggerBlackboxingOperation::Unblackbox);
+
+    JsonObject range;
+    JsonObject start;
+    start.set("line"sv, 2);
+    start.set("column"sv, 4);
+    range.set("start"sv, move(start));
+    JsonObject end;
+    end.set("line"sv, 5);
+    end.set("column"sv, 8);
+    range.set("end"sv, move(end));
+    JsonArray ranges;
+    ranges.must_append(move(range));
+
+    blackbox = {};
+    blackbox.set("to"sv, blackboxing_actor);
+    blackbox.set("type"sv, "blackbox"sv);
+    blackbox.set("url"sv, "https://example.test/app.js"sv);
+    blackbox.set("range"sv, move(ranges));
+    EXPECT_EQ(client.request(move(blackbox)).get_string("from"sv).value(), blackboxing_actor);
+    EXPECT_EQ(session->delegate.update_debugger_blackboxing_call_count, 3u);
+    EXPECT_EQ(session->delegate.last_debugger_blackbox_ranges.size(), 1u);
+    EXPECT_EQ(session->delegate.last_debugger_blackbox_ranges[0].start.line, 2u);
+    EXPECT_EQ(session->delegate.last_debugger_blackbox_ranges[0].start.column, 4u);
+    EXPECT_EQ(session->delegate.last_debugger_blackbox_ranges[0].end.line, 5u);
+    EXPECT_EQ(session->delegate.last_debugger_blackbox_ranges[0].end.column, 8u);
+
+    sources = client.request(thread_actor, "sources"sv).get_array("sources"sv).release_value();
+    EXPECT_EQ(sources[0].as_object().get_bool("isBlackBoxed"sv).value(), false);
+
+    JsonObject legacy_blackbox;
+    legacy_blackbox.set("to"sv, source_actor);
+    legacy_blackbox.set("type"sv, "blackbox"sv);
+    legacy_blackbox.set("range"sv, JsonValue {});
+    auto legacy_response = client.request(move(legacy_blackbox));
+    EXPECT_EQ(legacy_response.get_bool("pausedInSource"sv).value(), false);
+    EXPECT_EQ(session->delegate.update_debugger_blackboxing_call_count, 4u);
+
+    sources = client.request(thread_actor, "sources"sv).get_array("sources"sv).release_value();
+    EXPECT_EQ(sources[0].as_object().get_bool("isBlackBoxed"sv).value(), true);
+
+    JsonObject partial_range;
+    JsonObject partial_start;
+    partial_start.set("line"sv, 2);
+    partial_start.set("column"sv, 4);
+    partial_range.set("start"sv, move(partial_start));
+    JsonObject partial_end;
+    partial_end.set("line"sv, 5);
+    partial_end.set("column"sv, 8);
+    partial_range.set("end"sv, move(partial_end));
+    JsonArray partial_ranges;
+    partial_ranges.must_append(move(partial_range));
+    JsonObject partial_unblackbox;
+    partial_unblackbox.set("to"sv, blackboxing_actor);
+    partial_unblackbox.set("type"sv, "unblackbox"sv);
+    partial_unblackbox.set("url"sv, "https://example.test/app.js"sv);
+    partial_unblackbox.set("range"sv, move(partial_ranges));
+    EXPECT_EQ(client.request(move(partial_unblackbox)).get_string("from"sv).value(), blackboxing_actor);
+    EXPECT_EQ(session->delegate.update_debugger_blackboxing_call_count, 5u);
+    EXPECT_EQ(session->delegate.last_debugger_blackboxing_operation, WebView::DebuggerBlackboxingOperation::Unblackbox);
+    EXPECT_EQ(session->delegate.last_debugger_blackbox_ranges.size(), 1u);
+
+    sources = client.request(thread_actor, "sources"sv).get_array("sources"sv).release_value();
+    EXPECT_EQ(sources[0].as_object().get_bool("isBlackBoxed"sv).value(), false);
+
+    session->delegate.emit_navigation();
+    spin_until(session->loop, [&] {
+        return session->delegate.update_debugger_blackboxing_call_count == 7;
+    });
+    EXPECT_EQ(session->delegate.update_debugger_blackboxing_call_count, 7u);
+    EXPECT_EQ(*session->delegate.last_debugger_blackbox_url, "https://example.test/app.js"_utf16);
+    EXPECT_EQ(session->delegate.last_debugger_blackboxing_operation, WebView::DebuggerBlackboxingOperation::Unblackbox);
+    EXPECT_EQ(session->delegate.last_debugger_blackbox_ranges.size(), 1u);
+}
+
+TEST_CASE(debugger_pause_and_resume)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    auto tab_actor = actor_from(get_tab(client), "actor"sv);
+    auto watcher_actor = actor_from(client.request(tab_actor, "getWatcher"sv), "actor"sv);
+
+    auto configuration_actor = actor_from(client.request(watcher_actor, "getThreadConfigurationActor"sv).get_object("configuration"sv).release_value(), "actor"sv);
+    JsonObject update_configuration;
+    update_configuration.set("to"sv, configuration_actor);
+    update_configuration.set("type"sv, "updateConfiguration"sv);
+    JsonObject configuration;
+    configuration.set("ignoreCaughtExceptions"sv, false);
+    configuration.set("pauseOnExceptions"sv, true);
+    configuration.set("shouldPauseOnDebuggerStatement"sv, false);
+    configuration.set("skipBreakpoints"sv, true);
+    update_configuration.set("configuration"sv, move(configuration));
+    EXPECT_EQ(client.request(move(update_configuration)).get_string("from"sv).value(), configuration_actor);
+    EXPECT_EQ(session->delegate.configure_debugger_call_count, 1u);
+    EXPECT(!session->delegate.debugger_configuration.ignore_caught_exceptions);
+    EXPECT(session->delegate.debugger_configuration.pause_on_exceptions);
+    EXPECT(!session->delegate.debugger_configuration.should_pause_on_debugger_statement);
+    EXPECT(session->delegate.debugger_configuration.skip_breakpoints);
+
+    JsonObject watch_resources;
+    watch_resources.set("to"sv, watcher_actor);
+    watch_resources.set("type"sv, "watchResources"sv);
+    JsonArray resource_types;
+    resource_types.must_append("thread-state"sv);
+    watch_resources.set("resourceTypes"sv, move(resource_types));
+    EXPECT_EQ(client.request(move(watch_resources)).get_string("from"sv).value(), watcher_actor);
+    EXPECT_EQ(session->delegate.attach_debugger_call_count, 0u);
+
+    JsonObject watch_targets;
+    watch_targets.set("to"sv, watcher_actor);
+    watch_targets.set("type"sv, "watchTargets"sv);
+    watch_targets.set("targetType"sv, "frame"sv);
+    EXPECT_EQ(client.request(move(watch_targets)).get_string("from"sv).value(), watcher_actor);
+
+    auto target = read_packet_with_type(client, "target-available-form"sv).get_object("target"sv).release_value();
+    auto target_actor = actor_from(target, "actor"sv);
+    auto console_actor = actor_from(target, "consoleActor"sv);
+    auto thread_actor = actor_from(target, "threadActor"sv);
+
+    EXPECT_EQ(session->delegate.attach_debugger_call_count, 1u);
+    VERIFY(session->delegate.on_debugger_paused);
+
+    WebView::DebuggerPause pause {
+        .reason = WebView::DebuggerPauseReason::DebuggerStatement,
+        .reason_message = {},
+        .exception = {},
+        .frames = {},
+    };
+    pause.frames.append({
+        .id = 1,
+        .display_name = "handleClick"_utf16,
+        .location = {
+            .source = session->delegate.fixture_source,
+            .line = 4,
+            .column = 2,
+        },
+        .this_value = {},
+        .arguments = {},
+    });
+    pause.frames.append({
+        .id = 2,
+        .display_name = "dispatchEvent"_utf16,
+        .location = {
+            .source = session->delegate.fixture_source,
+            .line = 9,
+            .column = 4,
+        },
+        .this_value = {},
+        .arguments = {},
+    });
+    session->delegate.on_debugger_paused(move(pause));
+
+    auto paused = read_resource(client, "thread-state"sv, "resources-available-array"sv, target_actor);
+    EXPECT_EQ(paused.get_string("state"sv).value(), "paused"sv);
+    EXPECT_EQ(paused.get_object("why"sv)->get_string("type"sv).value(), "debuggerStatement"sv);
+    auto frame = paused.get_object("frame"sv).release_value();
+    EXPECT_EQ(frame.get_string("displayName"sv).value(), "handleClick"sv);
+    EXPECT_EQ(frame.get_string("state"sv).value(), "on-stack"sv);
+    EXPECT_EQ(frame.get_object("where"sv)->get_integer<u32>("line"sv).value(), 4u);
+    EXPECT_EQ(frame.get_object("where"sv)->get_integer<u32>("column"sv).value(), 2u);
+    auto frame_actor = actor_from(frame, "actor"sv);
+
+    JsonObject frames_request;
+    frames_request.set("to"sv, thread_actor);
+    frames_request.set("type"sv, "frames"sv);
+    frames_request.set("start"sv, 0);
+    frames_request.set("count"sv, 0);
+    auto frames = client.request(move(frames_request)).get_array("frames"sv).release_value();
+    EXPECT(frames.is_empty());
+
+    frames_request = {};
+    frames_request.set("to"sv, thread_actor);
+    frames_request.set("type"sv, "frames"sv);
+    frames_request.set("start"sv, 0);
+    frames = client.request(move(frames_request)).get_array("frames"sv).release_value();
+    EXPECT_EQ(frames.size(), 2u);
+    EXPECT_EQ(frames[0].as_object().get_string("displayName"sv).value(), "handleClick"sv);
+    EXPECT(!frames[0].as_object().get_bool("oldest"sv).value());
+    EXPECT_EQ(frames[1].as_object().get_string("displayName"sv).value(), "dispatchEvent"sv);
+    EXPECT(frames[1].as_object().get_bool("oldest"sv).value());
+
+    auto environment = client.request(frame_actor, "getEnvironment"sv);
+    EXPECT_EQ(environment.get_string("from"sv).value(), frame_actor);
+    EXPECT_EQ(environment.get_string("type"sv).value(), "function"sv);
+    EXPECT_EQ(environment.get_object("function"sv)->get_string("displayName"sv).value(), "handleClick"sv);
+    auto variables = environment.get_object("bindings"sv)->get_object("variables"sv).release_value();
+    EXPECT_EQ(variables.get_object("count"sv)->get("value"sv)->get_double_with_precision_loss().value(), 42);
+    auto parent_environment = environment.get_object("parent"sv).release_value();
+    EXPECT_EQ(parent_environment.get_string("type"sv).value(), "object"sv);
+    EXPECT_EQ(parent_environment.get_object("object"sv)->get_string("class"sv).value(), "Window"sv);
+    EXPECT_EQ(session->delegate.retrieve_debugger_environments_call_count, 1u);
+    VERIFY(session->delegate.last_debugger_frame_id.has_value());
+    EXPECT_EQ(*session->delegate.last_debugger_frame_id, 1u);
+
+    auto object_actor = parent_environment.get_object("object"sv)->get_string("actor"sv).release_value();
+    JsonObject options;
+    options.set("sort"sv, true);
+    JsonObject enum_properties;
+    enum_properties.set("to"sv, object_actor);
+    enum_properties.set("type"sv, "enumProperties"sv);
+    enum_properties.set("options"sv, move(options));
+    auto properties = client.request(move(enum_properties));
+    auto iterator = properties.get_object("iterator"sv).release_value();
+    EXPECT_EQ(iterator.get_integer<size_t>("count"sv).value(), 2u);
+    auto iterator_actor = iterator.get_string("actor"sv).release_value();
+    JsonObject slice;
+    slice.set("to"sv, iterator_actor);
+    slice.set("type"sv, "slice"sv);
+    slice.set("start"sv, 0);
+    slice.set("count"sv, 1);
+    auto property_slice = client.request(move(slice));
+    auto own_properties = property_slice.get_object("ownProperties"sv).release_value();
+    EXPECT_EQ(own_properties.size(), 1u);
+    EXPECT_EQ(own_properties.get_object("answer"sv)->get("value"sv)->get_double_with_precision_loss().value(), 42);
+    auto all_properties = client.request(iterator_actor, "all"sv).get_object("ownProperties"sv).release_value();
+    EXPECT_EQ(all_properties.get_object("title"sv)->get_string("value"sv).value(), "Ladybird"sv);
+    EXPECT_EQ(session->delegate.retrieve_debugger_object_properties_call_count, 1u);
+    VERIFY(session->delegate.last_debugger_object_id.has_value());
+    EXPECT_EQ(*session->delegate.last_debugger_object_id, 10u);
+    EXPECT_EQ(client.request(iterator_actor, "release"sv).get_string("from"sv).value(), iterator_actor);
+    spin_until(session->loop, [&] { return !session->server->actor_registry().contains(iterator_actor); });
+
+    session->delegate.debugger_object_properties_error = "Unable to find paused object"_string;
+    auto property_error = client.request(object_actor, "prototypeAndProperties"sv);
+    EXPECT_EQ(property_error.get_string("error"sv).value(), "unknownActor"sv);
+    EXPECT_EQ(property_error.get_string("message"sv).value(), "Unable to find paused object"sv);
+    session->delegate.debugger_object_properties_error.clear();
+
+    EXPECT_EQ(client.request(object_actor, "release"sv).get_string("from"sv).value(), object_actor);
+    spin_until(session->loop, [&] { return !session->server->actor_registry().contains(object_actor); });
+
+    JsonObject evaluate;
+    evaluate.set("to"sv, console_actor);
+    evaluate.set("type"sv, "evaluateJSAsync"sv);
+    evaluate.set("text"sv, "count + 1"sv);
+    evaluate.set("frameActor"sv, frame_actor);
+    auto evaluation_request = client.request(move(evaluate));
+    auto result_id = evaluation_request.get_string("resultID"sv).release_value();
+    auto evaluation = read_packet_with_type(client, "evaluationResult"sv);
+    EXPECT_EQ(evaluation.get_string("resultID"sv).value(), result_id);
+    EXPECT_EQ(evaluation.get_string("input"sv).value(), "count + 1"sv);
+    EXPECT_EQ(evaluation.get("result"sv)->get_double_with_precision_loss().value(), 43);
+    EXPECT(!evaluation.get_bool("hasException"sv).value());
+    EXPECT_EQ(session->delegate.evaluate_javascript_in_debugger_frame_call_count, 1u);
+    EXPECT_EQ(session->delegate.last_debugger_frame_id.value(), 1u);
+    EXPECT_EQ(session->delegate.last_debugger_evaluation_source.value(), "count + 1"sv);
+
+    session->delegate.debugger_evaluation_is_throw = true;
+    evaluate.set("to"sv, console_actor);
+    evaluate.set("type"sv, "evaluateJSAsync"sv);
+    evaluate.set("text"sv, "throw 43"sv);
+    evaluate.set("frameActor"sv, frame_actor);
+    evaluation_request = client.request(move(evaluate));
+    result_id = evaluation_request.get_string("resultID"sv).release_value();
+    evaluation = read_packet_with_type(client, "evaluationResult"sv);
+    EXPECT_EQ(evaluation.get_string("resultID"sv).value(), result_id);
+    EXPECT_EQ(evaluation.get("exception"sv)->get_double_with_precision_loss().value(), 43);
+    EXPECT(evaluation.get_bool("hasException"sv).value());
+
+    session->delegate.debugger_evaluation_is_throw = false;
+    session->delegate.debugger_evaluation_error = "Unable to evaluate debugger expression"_string;
+    evaluate.set("to"sv, console_actor);
+    evaluate.set("type"sv, "evaluateJSAsync"sv);
+    evaluate.set("text"sv, "invalid expression"sv);
+    evaluate.set("frameActor"sv, frame_actor);
+    evaluation_request = client.request(move(evaluate));
+    result_id = evaluation_request.get_string("resultID"sv).release_value();
+    evaluation = read_packet_with_type(client, "evaluationResult"sv);
+    EXPECT_EQ(evaluation.get_string("resultID"sv).value(), result_id);
+    EXPECT_EQ(evaluation.get_string("exception"sv).value(), "Unable to evaluate debugger expression"sv);
+    EXPECT_EQ(evaluation.get_string("exceptionMessage"sv).value(), "Unable to evaluate debugger expression"sv);
+    EXPECT(evaluation.get_bool("hasException"sv).value());
+    session->delegate.debugger_evaluation_error.clear();
+
+    JsonObject resume_request;
+    resume_request.set("to"sv, thread_actor);
+    resume_request.set("type"sv, "resume"sv);
+    JsonObject resume_limit;
+    resume_limit.set("type"sv, "next"sv);
+    resume_request.set("resumeLimit"sv, move(resume_limit));
+    auto resume = client.request(move(resume_request));
+    EXPECT_EQ(resume.get_string("from"sv).value(), thread_actor);
+    EXPECT_EQ(session->delegate.resume_debugger_call_count, 1u);
+    EXPECT_EQ(session->delegate.debugger_resume_mode, WebView::DebuggerResumeMode::StepOver);
+    auto resumed = read_resource(client, "thread-state"sv, "resources-available-array"sv, target_actor);
+    EXPECT_EQ(resumed.get_string("state"sv).value(), "resumed"sv);
+
+    spin_until(session->loop, [&] {
+        return !session->server->actor_registry().contains(frame_actor);
+    });
+
+    WebView::DebuggerValue exception;
+    exception.type = WebView::DebuggerValueType::Object;
+    exception.object_id = 11;
+    exception.object_class = "Error"_string;
+    WebView::DebuggerPause exception_pause {
+        .reason = WebView::DebuggerPauseReason::Exception,
+        .reason_message = {},
+        .exception = move(exception),
+        .frames = {},
+    };
+    exception_pause.frames.append({
+        .id = 3,
+        .display_name = "throwError"_utf16,
+        .location = {
+            .source = session->delegate.fixture_source,
+            .line = 12,
+            .column = 1,
+        },
+        .this_value = {},
+        .arguments = {},
+    });
+    session->delegate.on_debugger_paused(move(exception_pause));
+
+    paused = read_resource(client, "thread-state"sv, "resources-available-array"sv, target_actor);
+    EXPECT_EQ(paused.get_object("why"sv)->get_string("type"sv).value(), "exception"sv);
+    auto exception_grip = paused.get_object("why"sv)->get_object("exception"sv).release_value();
+    EXPECT_EQ(exception_grip.get_string("class"sv).value(), "Error"sv);
+
+    JsonObject exception_properties_request;
+    exception_properties_request.set("to"sv, actor_from(exception_grip, "actor"sv));
+    exception_properties_request.set("type"sv, "enumProperties"sv);
+    exception_properties_request.set("options"sv, JsonObject {});
+    auto exception_properties = client.request(move(exception_properties_request));
+    auto exception_iterator = actor_from(exception_properties.get_object("iterator"sv).release_value(), "actor"sv);
+    auto exception_own_properties = client.request(exception_iterator, "all"sv).get_object("ownProperties"sv).release_value();
+    EXPECT_EQ(exception_own_properties.get_object("answer"sv)->get("value"sv)->get_double_with_precision_loss().value(), 42);
+    EXPECT_EQ(session->delegate.last_debugger_object_id.value(), 11u);
+
+    EXPECT_EQ(client.request(thread_actor, "resume"sv).get_string("from"sv).value(), thread_actor);
+    EXPECT_EQ(session->delegate.debugger_resume_mode, WebView::DebuggerResumeMode::Continue);
+    resumed = read_resource(client, "thread-state"sv, "resources-available-array"sv, target_actor);
+    EXPECT_EQ(resumed.get_string("state"sv).value(), "resumed"sv);
+
+    WebView::DebuggerPause navigation_pause {
+        .reason = WebView::DebuggerPauseReason::DebuggerStatement,
+        .reason_message = {},
+        .exception = {},
+        .frames = {},
+    };
+    navigation_pause.frames.append({
+        .id = 4,
+        .display_name = "beforeReload"_utf16,
+        .location = {
+            .source = session->delegate.fixture_source,
+            .line = 18,
+            .column = 1,
+        },
+        .this_value = {},
+        .arguments = {},
+    });
+    session->delegate.on_debugger_paused(move(navigation_pause));
+    paused = read_resource(client, "thread-state"sv, "resources-available-array"sv, target_actor);
+    EXPECT_EQ(paused.get_string("state"sv).value(), "paused"sv);
+
+    session->delegate.emit_navigation_start();
+    spin_until(session->loop, [&] {
+        return session->delegate.resume_debugger_call_count == 3;
+    });
+    EXPECT_EQ(session->delegate.resume_debugger_call_count, 3u);
+    EXPECT_EQ(session->delegate.debugger_resume_mode, WebView::DebuggerResumeMode::Continue);
+    resumed = read_resource(client, "thread-state"sv, "resources-available-array"sv, target_actor);
+    EXPECT_EQ(resumed.get_string("state"sv).value(), "resumed"sv);
+}
+
+TEST_CASE(debugger_thread_state_protocol)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    auto tab_actor = actor_from(get_tab(client), "actor"sv);
+    auto watcher_actor = actor_from(client.request(tab_actor, "getWatcher"sv), "actor"sv);
+
+    JsonObject watch_resources;
+    watch_resources.set("to"sv, watcher_actor);
+    watch_resources.set("type"sv, "watchResources"sv);
+    JsonArray resource_types;
+    resource_types.must_append("thread-state"sv);
+    watch_resources.set("resourceTypes"sv, move(resource_types));
+    (void)client.request(move(watch_resources));
+
+    auto target = get_frame_target(client, tab_actor);
+    auto target_actor = actor_from(target, "actor"sv);
+    auto thread_actor = actor_from(target, "threadActor"sv);
+
+    EXPECT_EQ(client.request(thread_actor, "resume"sv).get_string("error"sv).value(), "wrongState"sv);
+    EXPECT_EQ(client.request(thread_actor, "frames"sv).get_string("error"sv).value(), "wrongState"sv);
+
+    JsonObject interrupt;
+    interrupt.set("to"sv, thread_actor);
+    interrupt.set("type"sv, "interrupt"sv);
+    interrupt.set("when"sv, "onNext"sv);
+    EXPECT_EQ(client.request(move(interrupt)).get_string("from"sv).value(), thread_actor);
+    EXPECT_EQ(session->delegate.interrupt_debugger_call_count, 1u);
+
+    WebView::DebuggerValue this_value;
+    this_value.type = WebView::DebuggerValueType::Object;
+    this_value.object_id = 20;
+    this_value.object_class = "Object"_string;
+    WebView::DebuggerPause pause {
+        .reason = WebView::DebuggerPauseReason::Entry,
+        .reason_message = {},
+        .exception = {},
+        .frames = {},
+    };
+    pause.frames.append({
+        .id = 1,
+        .display_name = "youngest"_utf16,
+        .location = { .source = session->delegate.fixture_source, .line = 4, .column = 2 },
+        .this_value = move(this_value),
+        .arguments = {},
+    });
+    pause.frames.append({
+        .id = 2,
+        .display_name = "caller"_utf16,
+        .location = { .source = session->delegate.fixture_source, .line = 9, .column = 4 },
+        .this_value = {},
+        .arguments = {},
+    });
+    session->delegate.on_debugger_paused(move(pause));
+
+    auto paused = read_resource(client, "thread-state"sv, "resources-available-array"sv, target_actor);
+    auto why = paused.get_object("why"sv).release_value();
+    EXPECT_EQ(why.get_string("type"sv).value(), "interrupted"sv);
+    EXPECT(why.get_bool("onNext"sv).value());
+
+    auto paused_frame = paused.get_object("frame"sv).release_value();
+    auto object_actor = paused_frame.get_object("this"sv)->get_string("actor"sv).release_value();
+    auto symbols = client.request(object_actor, "enumSymbols"sv).get_object("iterator"sv).release_value();
+    EXPECT_EQ(symbols.get_string("type"sv).value(), "symbolIterator"sv);
+    EXPECT_EQ(symbols.get_integer<size_t>("count"sv).value(), 0u);
+    auto symbol_iterator = actor_from(symbols, "actor"sv);
+    EXPECT(client.request(symbol_iterator, "all"sv).get_array("ownSymbols"sv)->is_empty());
+    EXPECT_EQ(client.request(symbol_iterator, "release"sv).get_string("from"sv).value(), symbol_iterator);
+    spin_until(session->loop, [&] { return !session->server->actor_registry().contains(symbol_iterator); });
+
+    JsonObject frames_request;
+    frames_request.set("to"sv, thread_actor);
+    frames_request.set("type"sv, "frames"sv);
+    auto frames = client.request(move(frames_request)).get_array("frames"sv).release_value();
+    VERIFY(frames.size() == 2u);
+    auto youngest_frame = actor_from(frames[0].as_object(), "actor"sv);
+    auto older_frame = actor_from(frames[1].as_object(), "actor"sv);
+
+    JsonObject resume_from_older_frame;
+    resume_from_older_frame.set("to"sv, thread_actor);
+    resume_from_older_frame.set("type"sv, "resume"sv);
+    JsonObject older_frame_resume_limit;
+    older_frame_resume_limit.set("type"sv, "next"sv);
+    resume_from_older_frame.set("resumeLimit"sv, move(older_frame_resume_limit));
+    resume_from_older_frame.set("frameActorID"sv, older_frame);
+    EXPECT_EQ(client.request(move(resume_from_older_frame)).get_string("error"sv).value(), "unsupported"sv);
+
+    JsonObject resume_from_unknown_frame;
+    resume_from_unknown_frame.set("to"sv, thread_actor);
+    resume_from_unknown_frame.set("type"sv, "resume"sv);
+    JsonObject unknown_frame_resume_limit;
+    unknown_frame_resume_limit.set("type"sv, "next"sv);
+    resume_from_unknown_frame.set("resumeLimit"sv, move(unknown_frame_resume_limit));
+    resume_from_unknown_frame.set("frameActorID"sv, "missing-frame"sv);
+    EXPECT_EQ(client.request(move(resume_from_unknown_frame)).get_string("error"sv).value(), "unknownActor"sv);
+
+    JsonObject resume_from_youngest_frame;
+    resume_from_youngest_frame.set("to"sv, thread_actor);
+    resume_from_youngest_frame.set("type"sv, "resume"sv);
+    JsonObject youngest_frame_resume_limit;
+    youngest_frame_resume_limit.set("type"sv, "next"sv);
+    resume_from_youngest_frame.set("resumeLimit"sv, move(youngest_frame_resume_limit));
+    resume_from_youngest_frame.set("frameActorID"sv, youngest_frame);
+    EXPECT_EQ(client.request(move(resume_from_youngest_frame)).get_string("from"sv).value(), thread_actor);
+    EXPECT_EQ(session->delegate.debugger_resume_mode, WebView::DebuggerResumeMode::StepOver);
+    (void)read_resource(client, "thread-state"sv, "resources-available-array"sv, target_actor);
+    WebView::DebuggerPause populated_pause {
+        .reason = WebView::DebuggerPauseReason::Breakpoint,
+        .reason_message = {},
+        .exception = {},
+        .frames = {},
+    };
+    populated_pause.frames.append({
+        .id = 3,
+        .display_name = "populatedPause"_utf16,
+        .location = { .source = session->delegate.fixture_source, .line = 12, .column = 6 },
+        .this_value = {},
+        .arguments = {},
+    });
+    session->delegate.on_debugger_paused(move(populated_pause));
+    (void)read_resource(client, "thread-state"sv, "resources-available-array"sv, target_actor);
+
+    WebView::DebuggerPause empty_pause {
+        .reason = WebView::DebuggerPauseReason::Breakpoint,
+        .reason_message = {},
+        .exception = {},
+        .frames = {},
+    };
+    session->delegate.on_debugger_paused(move(empty_pause));
+    auto empty_pause_resumed = read_resource(client, "thread-state"sv, "resources-available-array"sv, target_actor);
+    EXPECT_EQ(empty_pause_resumed.get_string("state"sv).value(), "resumed"sv);
+    EXPECT_EQ(session->delegate.debugger_resume_mode, WebView::DebuggerResumeMode::Continue);
+
+    WebView::DebuggerPause overlay_pause {
+        .reason = WebView::DebuggerPauseReason::Breakpoint,
+        .reason_message = {},
+        .exception = {},
+        .frames = {},
+    };
+    overlay_pause.frames.append({
+        .id = 3,
+        .display_name = "overlayPause"_utf16,
+        .location = { .source = session->delegate.fixture_source, .line = 12, .column = 6 },
+        .this_value = {},
+        .arguments = {},
+    });
+    session->delegate.on_debugger_paused(move(overlay_pause));
+    (void)read_resource(client, "thread-state"sv, "resources-available-array"sv, target_actor);
+
+    VERIFY(session->delegate.on_debugger_resumed);
+    session->delegate.on_debugger_resumed();
+    auto overlay_resumed = read_resource(client, "thread-state"sv, "resources-available-array"sv, target_actor);
+    EXPECT_EQ(overlay_resumed.get_string("state"sv).value(), "resumed"sv);
+}
+
+TEST_CASE(debugger_breakpoints)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    auto tab_actor = actor_from(get_tab(client), "actor"sv);
+    auto watcher_actor = actor_from(client.request(tab_actor, "getWatcher"sv), "actor"sv);
+    auto breakpoint_list_actor = actor_from(client.request(watcher_actor, "getBreakpointListActor"sv), "breakpointList"sv);
+    EXPECT_EQ(actor_from(client.request(watcher_actor, "getBreakpointListActor"sv), "breakpointList"sv), breakpoint_list_actor);
+
+    auto make_breakpoint_request = [&](StringView type, JsonObject location) {
+        JsonObject request;
+        request.set("to"sv, breakpoint_list_actor);
+        request.set("type"sv, type);
+        request.set("location"sv, move(location));
+        if (type == "setBreakpoint"sv) {
+            JsonObject options;
+            options.set("condition"sv, "enabled"sv);
+            options.set("logValue"sv, "counter"sv);
+            options.set("showStacktrace"sv, true);
+            request.set("options"sv, move(options));
+        }
+        return request;
+    };
+
+    JsonObject location;
+    location.set("sourceUrl"sv, "https://example.test/app.js"sv);
+    location.set("line"sv, 8);
+    location.set("column"sv, 3);
+    EXPECT_EQ(client.request(make_breakpoint_request("setBreakpoint"sv, move(location))).get_string("from"sv).value(), breakpoint_list_actor);
+    EXPECT_EQ(session->delegate.set_debugger_breakpoint_call_count, 1u);
+    VERIFY(session->delegate.last_debugger_breakpoint_location.has_value());
+    EXPECT_EQ(session->delegate.last_debugger_breakpoint_location->filename, "https://example.test/app.js"_utf16);
+    EXPECT_EQ(session->delegate.last_debugger_breakpoint_location->line, 8u);
+    EXPECT_EQ(session->delegate.last_debugger_breakpoint_location->column, 3u);
+    VERIFY(session->delegate.last_debugger_breakpoint_options.has_value());
+    EXPECT_EQ(session->delegate.last_debugger_breakpoint_options->condition.value(), "enabled"_utf16);
+    EXPECT_EQ(session->delegate.last_debugger_breakpoint_options->log_value.value(), "counter"_utf16);
+    EXPECT(session->delegate.last_debugger_breakpoint_options->show_stacktrace);
+
+    location.set("sourceUrl"sv, "https://example.test/app.js"sv);
+    location.set("line"sv, 8);
+    location.set("column"sv, 3);
+    EXPECT_EQ(client.request(make_breakpoint_request("removeBreakpoint"sv, move(location))).get_string("from"sv).value(), breakpoint_list_actor);
+    EXPECT_EQ(session->delegate.remove_debugger_breakpoint_call_count, 1u);
+
+    JsonObject watch_targets;
+    watch_targets.set("to"sv, watcher_actor);
+    watch_targets.set("type"sv, "watchTargets"sv);
+    watch_targets.set("targetType"sv, "frame"sv);
+    (void)client.request(move(watch_targets));
+    auto target = read_packet_with_type(client, "target-available-form"sv).get_object("target"sv).release_value();
+    auto thread_actor = actor_from(target, "threadActor"sv);
+    auto sources = client.request(thread_actor, "sources"sv).get_array("sources"sv).release_value();
+    auto source_actor = actor_from(sources[0].as_object(), "actor"sv);
+
+    location.set("sourceId"sv, source_actor);
+    location.set("sourceUrl"sv, "https://example.test/wrong.js"sv);
+    location.set("line"sv, 4);
+    location.set("column"sv, JsonValue {});
+    EXPECT_EQ(client.request(make_breakpoint_request("setBreakpoint"sv, move(location))).get_string("from"sv).value(), breakpoint_list_actor);
+    EXPECT_EQ(session->delegate.set_debugger_breakpoint_call_count, 2u);
+    EXPECT_EQ(session->delegate.last_debugger_breakpoint_location->filename, session->delegate.fixture_source.display_url);
+    VERIFY(session->delegate.last_debugger_breakpoint_location->source_id.has_value());
+    EXPECT(session->delegate.last_debugger_breakpoint_location->source_id.value() == session->delegate.fixture_source.id);
+    EXPECT_EQ(session->delegate.last_debugger_breakpoint_location->line, 4u);
+    EXPECT(!session->delegate.last_debugger_breakpoint_location->column.has_value());
+
+    location.set("sourceId"sv, "missing-source"sv);
+    location.set("sourceUrl"sv, "https://example.test/fallback.js"sv);
+    location.set("line"sv, 5);
+    EXPECT_EQ(client.request(make_breakpoint_request("setBreakpoint"sv, move(location))).get_string("from"sv).value(), breakpoint_list_actor);
+    EXPECT_EQ(session->delegate.set_debugger_breakpoint_call_count, 3u);
+    EXPECT(!session->delegate.last_debugger_breakpoint_location->source_id.has_value());
+    EXPECT_EQ(session->delegate.last_debugger_breakpoint_location->filename, "https://example.test/fallback.js"_utf16);
+
+    location.set("sourceUrl"sv, session->delegate.fixture_source.display_url.to_utf8());
+    location.set("line"sv, 4);
+    location.set("column"sv, JsonValue {});
+    EXPECT_EQ(client.request(make_breakpoint_request("removeBreakpoint"sv, move(location))).get_string("from"sv).value(), breakpoint_list_actor);
+    EXPECT_EQ(session->delegate.remove_debugger_breakpoint_call_count, 2u);
+    VERIFY(session->delegate.last_debugger_breakpoint_location->source_id.has_value());
+    EXPECT(session->delegate.last_debugger_breakpoint_location->source_id.value() == session->delegate.fixture_source.id);
+
+    location.set("sourceUrl"sv, "https://example.test/app.js"sv);
+    auto invalid_location = client.request(make_breakpoint_request("setBreakpoint"sv, move(location)));
+    EXPECT_EQ(invalid_location.get_string("error"sv).value(), "missingParameter"sv);
+
+    session->delegate.fail_debugger_breakpoint_operation = true;
+    location.set("sourceUrl"sv, "https://example.test/app.js"sv);
+    location.set("line"sv, 9);
+    auto failed_breakpoint = client.request(make_breakpoint_request("setBreakpoint"sv, move(location)));
+    EXPECT_EQ(failed_breakpoint.get_string("error"sv).value(), "breakpointFailed"sv);
+    EXPECT_EQ(failed_breakpoint.get_string("message"sv).value(), MUST(String::formatted("{}", Error::from_errno(EIO))));
+}
+
+TEST_CASE(debugger_state_is_replayed_after_target_switch)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    auto tab_actor = actor_from(get_tab(client), "actor"sv);
+    auto watcher_actor = actor_from(client.request(tab_actor, "getWatcher"sv), "actor"sv);
+    auto target = get_frame_target(client, tab_actor);
+
+    JsonObject watch_resources;
+    watch_resources.set("to"sv, watcher_actor);
+    watch_resources.set("type"sv, "watchResources"sv);
+    JsonArray resource_types;
+    resource_types.must_append("thread-state"sv);
+    watch_resources.set("resourceTypes"sv, move(resource_types));
+    (void)client.request(move(watch_resources));
+    EXPECT_EQ(session->delegate.attach_debugger_call_count, 1u);
+
+    auto configuration_actor = actor_from(client.request(watcher_actor, "getThreadConfigurationActor"sv).get_object("configuration"sv).release_value(), "actor"sv);
+    JsonObject update_configuration;
+    update_configuration.set("to"sv, configuration_actor);
+    update_configuration.set("type"sv, "updateConfiguration"sv);
+    JsonObject configuration;
+    configuration.set("pauseOnExceptions"sv, true);
+    configuration.set("skipBreakpoints"sv, true);
+    update_configuration.set("configuration"sv, move(configuration));
+    (void)client.request(move(update_configuration));
+    EXPECT_EQ(session->delegate.configure_debugger_call_count, 1u);
+
+    auto breakpoint_list_actor = actor_from(client.request(watcher_actor, "getBreakpointListActor"sv), "breakpointList"sv);
+    auto set_breakpoint = [&](StringView source_url, u32 line, Optional<StringView> source_id = {}) {
+        JsonObject request;
+        request.set("to"sv, breakpoint_list_actor);
+        request.set("type"sv, "setBreakpoint"sv);
+        JsonObject location;
+        location.set("sourceUrl"sv, source_url);
+        if (source_id.has_value())
+            location.set("sourceId"sv, *source_id);
+        location.set("line"sv, line);
+        request.set("location"sv, move(location));
+        request.set("options"sv, JsonObject {});
+        return client.request(move(request));
+    };
+    auto remove_breakpoint = [&](StringView source_url, u32 line) {
+        JsonObject request;
+        request.set("to"sv, breakpoint_list_actor);
+        request.set("type"sv, "removeBreakpoint"sv);
+        JsonObject location;
+        location.set("sourceUrl"sv, source_url);
+        location.set("line"sv, line);
+        request.set("location"sv, move(location));
+        return client.request(move(request));
+    };
+
+    auto thread_actor = actor_from(target, "threadActor"sv);
+    auto sources = client.request(thread_actor, "sources"sv).get_array("sources"sv).release_value();
+    auto source_actor = actor_from(sources[0].as_object(), "actor"sv);
+
+    (void)set_breakpoint(session->delegate.fixture_source.display_url.to_utf8(), 4, source_actor);
+    (void)set_breakpoint("https://example.test/removed.js"sv, 5);
+    (void)remove_breakpoint("https://example.test/removed.js"sv, 5);
+    session->delegate.fail_debugger_breakpoint_operation = true;
+    EXPECT_EQ(set_breakpoint("https://example.test/failed.js"sv, 6).get_string("error"sv).value(), "breakpointFailed"sv);
+    session->delegate.fail_debugger_breakpoint_operation = false;
+    EXPECT_EQ(session->delegate.set_debugger_breakpoint_call_count, 3u);
+
+    session->delegate.emit_navigation();
+    (void)read_packet_with_type(client, "target-destroyed-form"sv);
+    auto new_target = read_packet_with_type(client, "target-available-form"sv).get_object("target"sv).release_value();
+    EXPECT_NE(actor_from(new_target, "actor"sv), actor_from(target, "actor"sv));
+
+    EXPECT_EQ(session->delegate.attach_debugger_call_count, 2u);
+    EXPECT_EQ(session->delegate.configure_debugger_call_count, 2u);
+    EXPECT(session->delegate.debugger_configuration.pause_on_exceptions);
+    EXPECT(session->delegate.debugger_configuration.skip_breakpoints);
+    EXPECT_EQ(session->delegate.remove_debugger_breakpoint_call_count, 2u);
+    EXPECT_EQ(session->delegate.set_debugger_breakpoint_call_count, 4u);
+    EXPECT_EQ(session->delegate.last_debugger_breakpoint_location->filename, session->delegate.fixture_source.display_url);
+    EXPECT(!session->delegate.last_debugger_breakpoint_location->source_id.has_value());
 }
 
 TEST_CASE(storage_web_storage_resources)
@@ -3312,6 +4482,38 @@ TEST_CASE(storage_cookie_edit_item)
     EXPECT(cookie_matches(session->delegate.fixture_cookies[0], "gamma"sv, "example.test"sv, "/"sv));
 }
 
+TEST_CASE(storage_cookie_partitions_have_distinct_identities)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    auto first_party_cookie = make_cookie("alpha"_string, "first-party"_string, "example.test"_string, "/"_string);
+    auto partitioned_cookie = make_cookie("alpha"_string, "partitioned"_string, "example.test"_string, "/"_string);
+    partitioned_cookie.partition_key = "https://top.test"_utf16;
+    session->delegate.fixture_cookies.append(first_party_cookie);
+    session->delegate.fixture_cookies.append(partitioned_cookie);
+
+    auto cookies_actor = get_cookies_actor(client);
+    auto objects = get_cookie_store_objects(client, cookies_actor);
+    EXPECT_EQ(objects.get_integer<size_t>("total"sv).value(), 2u);
+
+    auto find_fixture = [&](StringView partition_key) -> HTTP::Cookie::Cookie const& {
+        return *session->delegate.fixture_cookies.find_if([&](auto const& cookie) { return cookie.partition_key.to_utf8() == partition_key; });
+    };
+
+    auto response = edit_cookie(client, cookies_actor, partitioned_cookie, "value"sv, "partitioned"_string, "edited"_string);
+    EXPECT(response.get("errorString"sv).value().is_null());
+    EXPECT_EQ(session->delegate.fixture_cookies.size(), 2u);
+    EXPECT_EQ(find_fixture(""sv).value, "first-party"sv);
+    EXPECT_EQ(find_fixture("https://top.test"sv).value, "edited"sv);
+
+    response = remove_cookie(client, cookies_actor, "alpha"sv, "example.test"sv, "/"sv, "https://top.test"sv);
+    EXPECT_EQ(session->delegate.fixture_cookies.size(), 1u);
+    EXPECT(session->delegate.fixture_cookies[0].partition_key.is_empty());
+    EXPECT_EQ(session->delegate.fixture_cookies[0].value, "first-party"sv);
+}
+
 TEST_CASE(storage_cookie_add_and_remove_items)
 {
     auto session = create_session();
@@ -3471,6 +4673,244 @@ TEST_CASE(walker_node_picker)
     EXPECT_EQ(client.request(move(children)).get_array("nodes"sv)->size(), 1u);
 }
 
+TEST_CASE(console_inspect_element)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    auto target = get_frame_target(client, actor_from(get_tab(client), "actor"sv));
+    auto console_actor = actor_from(target, "consoleActor"sv);
+
+    session->delegate.emit_inspect_element_request(Web::UniqueNodeID { 5 });
+
+    auto event = read_packet_with_type(client, "inspectObject"sv);
+    EXPECT_EQ(event.get_string("from"sv).value(), console_actor);
+    EXPECT_EQ(event.get_string("inspectFromAnnotation"sv).value(), "browser-context-menu"sv);
+
+    auto grip = event.get_object("objectActor"sv).release_value();
+    EXPECT_EQ(grip.get_object("preview"sv)->get_integer<u16>("nodeType"sv).value(), 1u);
+
+    auto content_dom_reference = grip.get_object("contentDomReference"sv).release_value();
+    EXPECT_EQ(content_dom_reference.get_integer<u64>("browsingContextId"sv).value(), target.get_integer<u64>("browsingContextID"sv).value());
+    EXPECT_EQ(content_dom_reference.get_integer<Web::UniqueNodeID::Type>("id"sv).value(), 5);
+
+    auto inspector_actor = actor_from(target, "inspectorActor"sv);
+    auto walker_actor = actor_from(get_walker(client, inspector_actor), "actor"sv);
+
+    auto resolve = [&](JsonObject reference) {
+        JsonObject request;
+        request.set("to"sv, walker_actor);
+        request.set("type"sv, "getNodeActorFromContentDomReference"sv);
+        request.set("contentDomReference"sv, move(reference));
+        return client.request(move(request));
+    };
+
+    // The reference names a text node, so the walker answers with its element: The DIV that contains it.
+    auto response = resolve(content_dom_reference);
+    auto node_front = response.get_object("nodeFront"sv).release_value();
+    auto node = node_front.get_object("node"sv).release_value();
+    EXPECT_EQ(node.get_string("nodeName"sv).value(), "DIV"sv);
+    EXPECT_EQ(node_front.get_array("newParents"sv)->size(), 2u);
+
+    JsonObject is_in_dom_tree;
+    is_in_dom_tree.set("to"sv, walker_actor);
+    is_in_dom_tree.set("type"sv, "isInDOMTree"sv);
+    is_in_dom_tree.set("node"sv, actor_from(node, "actor"sv));
+    EXPECT(client.request(move(is_in_dom_tree)).get_bool("attached"sv).value());
+
+    auto other_tab_reference = content_dom_reference;
+    other_tab_reference.set("browsingContextId"sv, 999);
+    EXPECT(resolve(move(other_tab_reference)).get("nodeFront"sv)->is_null());
+
+    auto unknown_node_reference = content_dom_reference;
+    unknown_node_reference.set("id"sv, 999);
+    EXPECT(resolve(move(unknown_node_reference)).get("nodeFront"sv)->is_null());
+}
+
+TEST_CASE(console_evaluation_result_object_grips)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    auto target = get_frame_target(client, actor_from(get_tab(client), "actor"sv));
+    auto console_actor = actor_from(target, "consoleActor"sv);
+
+    // WebContent names the objects inside a result's grip fields by ID; the server makes each one an object actor.
+    session->delegate.console_evaluation_result = {
+        .type = WebView::DebuggerValueType::Object,
+        .boolean_value = false,
+        .number_value = 0,
+        .text = {},
+        .object_id = 7,
+        .object_class = "NodeList"_string,
+        .grip_fields = MUST(JsonValue::from_string(R"~~~({"preview":{"kind":"ArrayLike","length":1,"items":[
+            {"type":"object","objectId":8,"class":"HTMLDivElement","contentDomReference":{"id":5},
+             "preview":{"kind":"DOMNode","nodeName":"div","attributes":{"class":"x"}}}]}})~~~"sv)),
+    };
+
+    JsonObject evaluate;
+    evaluate.set("to"sv, console_actor);
+    evaluate.set("type"sv, "evaluateJSAsync"sv);
+    evaluate.set("text"sv, "document.querySelectorAll('div')"sv);
+    auto result_id = client.request(move(evaluate)).get_string("resultID"sv).release_value();
+
+    auto evaluation = read_packet_with_type(client, "evaluationResult"sv);
+    EXPECT_EQ(evaluation.get_string("resultID"sv).value(), result_id);
+    auto result = evaluation.get_object("result"sv).release_value();
+    EXPECT_EQ(result.get_string("class"sv).value(), "NodeList"sv);
+    EXPECT(result.has_string("actor"sv));
+    EXPECT_EQ(result.get_object("preview"sv)->get_integer<u32>("length"sv).value(), 1u);
+
+    auto item = result.get_object("preview"sv)->get_array("items"sv)->at(0).as_object();
+    auto item_actor = actor_from(item, "actor"sv);
+    EXPECT_NE(item_actor, actor_from(result, "actor"sv));
+    EXPECT_EQ(item.get_string("class"sv).value(), "HTMLDivElement"sv);
+    EXPECT(!item.has("objectId"sv));
+    EXPECT_EQ(item.get_object("preview"sv)->get_object("attributes"sv)->get_string("class"sv).value(), "x"sv);
+    EXPECT_EQ(item.get_object("contentDomReference"sv)->get_integer<u64>("id"sv).value(), 5u);
+    EXPECT_EQ(item.get_object("contentDomReference"sv)->get_integer<u64>("browsingContextId"sv).value(), target.get_integer<u64>("browsingContextID"sv).value());
+
+    // Expanding an object of a console result asks for the properties of the console's object, not the debugger's.
+    auto properties = client.request(item_actor, "prototypeAndProperties"sv);
+    EXPECT_EQ(session->delegate.last_debugger_object_id.value(), 8u);
+    EXPECT_EQ(session->delegate.last_debugger_object_scope.value(), WebView::DebuggerObjectScope::Console);
+    EXPECT(properties.get_object("ownProperties"sv)->has("answer"sv));
+}
+
+TEST_CASE(console_log_object_grips)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    (void)get_frame_target(client, actor_from(get_tab(client), "actor"sv));
+
+    // WebContent names a logged object by ID; the server makes it an object actor.
+    auto logged_object = MUST(JsonValue::from_string(R"~~~({"type":"object","objectId":9,"class":"Object",
+        "preview":{"kind":"Object","ownProperties":{"answer":42},"ownPropertiesLength":1}})~~~"sv));
+    session->delegate.emit_console_log(JS::ConsoleLogLevel::Log, { "label"_string, move(logged_object) });
+    auto arguments = read_resource(client, "console-message"sv).get_array("arguments"sv).release_value();
+    EXPECT_EQ(arguments.at(0).as_string(), "label"sv);
+    auto grip = arguments.at(1).as_object();
+    EXPECT_EQ(grip.get_string("class"sv).value(), "Object"sv);
+    EXPECT(!grip.has("objectId"sv));
+    EXPECT_EQ(grip.get_object("preview"sv)->get_object("ownProperties"sv)->get_integer<u32>("answer"sv).value(), 42u);
+
+    // Expanding a logged object asks for the properties of the console's object, not the debugger's.
+    auto properties = client.request(actor_from(grip, "actor"sv), "prototypeAndProperties"sv);
+    EXPECT_EQ(session->delegate.last_debugger_object_id.value(), 9u);
+    EXPECT_EQ(session->delegate.last_debugger_object_scope.value(), WebView::DebuggerObjectScope::Console);
+    EXPECT(properties.get_object("ownProperties"sv)->has("answer"sv));
+}
+
+TEST_CASE(console_output_is_requested_when_watched)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    auto tab_actor = actor_from(get_tab(client), "actor"sv);
+    auto watcher_actor = actor_from(client.request(tab_actor, "getWatcher"sv), "actor"sv);
+    auto watch = [&](StringView resource_type) {
+        JsonObject watch_resources;
+        watch_resources.set("to"sv, watcher_actor);
+        watch_resources.set("type"sv, "watchResources"sv);
+        JsonArray resource_types;
+        resource_types.must_append(resource_type);
+        watch_resources.set("resourceTypes"sv, move(resource_types));
+        (void)client.request(move(watch_resources));
+    };
+
+    // Nothing listens for the page's output before there's a frame target, so the request waits for one.
+    watch("error-message"sv);
+    EXPECT(session->delegate.console_output_requests.is_empty());
+
+    JsonObject watch_targets;
+    watch_targets.set("to"sv, watcher_actor);
+    watch_targets.set("type"sv, "watchTargets"sv);
+    watch_targets.set("targetType"sv, "frame"sv);
+    client.send(move(watch_targets));
+    (void)read_packet_with_type(client, "target-available-form"sv);
+    EXPECT_EQ(session->delegate.console_output_requests.size(), 1u);
+    EXPECT_EQ(session->delegate.console_output_requests[0], (Array { false, true }));
+
+    // Watching messages later asks for those the page output before, which watching errors alone left out.
+    watch("console-message"sv);
+    EXPECT_EQ(session->delegate.console_output_requests.size(), 2u);
+    EXPECT_EQ(session->delegate.console_output_requests[1], (Array { true, false }));
+
+    watch("console-message"sv);
+    EXPECT_EQ(session->delegate.console_output_requests.size(), 2u);
+}
+
+TEST_CASE(console_message_levels)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    (void)get_frame_target(client, actor_from(get_tab(client), "actor"sv));
+
+    // Every console method reaches the client as a level it knows. The console formats counts and times itself.
+    auto level_of = [&](JS::ConsoleLogLevel level) {
+        session->delegate.emit_console_log(level, { "text"_string });
+        return read_resource(client, "console-message"sv).get_string("level"sv).release_value();
+    };
+    EXPECT_EQ(level_of(JS::ConsoleLogLevel::Assert), "error"sv);
+    EXPECT_EQ(level_of(JS::ConsoleLogLevel::Count), "log"sv);
+    EXPECT_EQ(level_of(JS::ConsoleLogLevel::CountReset), "warn"sv);
+    EXPECT_EQ(level_of(JS::ConsoleLogLevel::Dir), "dir"sv);
+    EXPECT_EQ(level_of(JS::ConsoleLogLevel::DirXML), "dirxml"sv);
+    EXPECT_EQ(level_of(JS::ConsoleLogLevel::Group), "group"sv);
+    EXPECT_EQ(level_of(JS::ConsoleLogLevel::GroupCollapsed), "groupCollapsed"sv);
+    EXPECT_EQ(level_of(JS::ConsoleLogLevel::Table), "table"sv);
+    EXPECT_EQ(level_of(JS::ConsoleLogLevel::TimeEnd), "log"sv);
+    EXPECT_EQ(level_of(JS::ConsoleLogLevel::TimeLog), "log"sv);
+
+    session->delegate.emit_console_group_end();
+    auto group_end = read_resource(client, "console-message"sv);
+    EXPECT_EQ(group_end.get_string("level"sv).value(), "groupEnd"sv);
+    EXPECT(group_end.get_array("arguments"sv)->is_empty());
+}
+
+TEST_CASE(console_autocomplete)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    auto target = get_frame_target(client, actor_from(get_tab(client), "actor"sv));
+    auto console_actor = actor_from(target, "consoleActor"sv);
+
+    auto autocomplete = [&](StringView text, Optional<size_t> cursor) {
+        JsonObject request;
+        request.set("to"sv, console_actor);
+        request.set("type"sv, "autocomplete"sv);
+        request.set("text"sv, text);
+        if (cursor.has_value())
+            request.set("cursor"sv, *cursor);
+        return client.request(move(request));
+    };
+
+    session->delegate.console_input_completion = { .matches = Vector { "body"_string, "bodyText"_string }, .match_prop = "bo"_string };
+
+    auto response = autocomplete("document.bo"sv, {});
+    EXPECT_EQ(session->delegate.last_console_input_to_complete.value(), "document.bo"sv);
+    EXPECT_EQ(response.get_array("matches"sv)->size(), 2u);
+    EXPECT_EQ(response.get_array("matches"sv)->at(0).as_string(), "body"sv);
+    EXPECT_EQ(response.get_string("matchProp"sv).value(), "bo"sv);
+    EXPECT_EQ(response.get_bool("isElementAccess"sv).value(), false);
+
+    // Only the text before the cursor is completed.
+    (void)autocomplete("document.bo + 1"sv, 11);
+    EXPECT_EQ(session->delegate.last_console_input_to_complete.value(), "document.bo"sv);
+
+    session->delegate.console_input_completion = {};
+    EXPECT(autocomplete("f().x"sv, {}).get("matches"sv)->is_null());
+}
+
 TEST_CASE(inspector_walker_navigation_reloads_root)
 {
     auto session = create_session();
@@ -3489,6 +4929,18 @@ TEST_CASE(inspector_walker_navigation_reloads_root)
 
     auto div_actor = query_selector(client, walker_actor, root_node_actor, "div"sv);
 
+    Vector<String> old_target_actors;
+    old_target_actors.append(actor_from(target, "actor"sv));
+    old_target_actors.append(actor_from(target, "accessibilityActor"sv));
+    old_target_actors.append(actor_from(target, "consoleActor"sv));
+    old_target_actors.append(actor_from(target, "cssPropertiesActor"sv));
+    old_target_actors.append(actor_from(target, "inspectorActor"sv));
+    old_target_actors.append(actor_from(target, "styleSheetsActor"sv));
+    old_target_actors.append(actor_from(target, "threadActor"sv));
+    old_target_actors.append(walker_actor);
+    old_target_actors.append(root_node_actor);
+    old_target_actors.append(div_actor);
+
     JsonObject watch_root;
     watch_root.set("to"sv, walker_actor);
     watch_root.set("type"sv, "watchRootNode"sv);
@@ -3506,6 +4958,10 @@ TEST_CASE(inspector_walker_navigation_reloads_root)
     is_in_dom_tree.set("type"sv, "isInDOMTree"sv);
     is_in_dom_tree.set("node"sv, div_actor);
     EXPECT(!client.request(move(is_in_dom_tree)).get_bool("attached"sv).value());
+    spin_until(session->loop, [&] {
+        return !session->server->actor_registry().contains(root_node_actor)
+            && !session->server->actor_registry().contains(div_actor);
+    });
 
     EXPECT_EQ(session->delegate.clear_highlighted_dom_node_call_count, 1u);
     EXPECT_EQ(session->delegate.clear_inspected_dom_node_call_count, 1u);
@@ -3521,13 +4977,7 @@ TEST_CASE(inspector_walker_navigation_reloads_root)
     auto root_available = read_packet_with_type(client, "root-available"sv);
     auto new_root_node = root_available.get_object("node"sv).release_value();
     auto new_root_node_actor = actor_from(new_root_node, "actor"sv);
-    auto main_actor = query_selector(client, walker_actor, new_root_node_actor, "main"sv);
-
-    JsonObject main_is_in_dom_tree;
-    main_is_in_dom_tree.set("to"sv, walker_actor);
-    main_is_in_dom_tree.set("type"sv, "isInDOMTree"sv);
-    main_is_in_dom_tree.set("node"sv, main_actor);
-    EXPECT(client.request(move(main_is_in_dom_tree)).get_bool("attached"sv).value());
+    old_target_actors.append(new_root_node_actor);
 
     EXPECT_EQ(session->delegate.inspect_tab_call_count, 2u);
 
@@ -3545,6 +4995,14 @@ TEST_CASE(inspector_walker_navigation_reloads_root)
     EXPECT_NE(
         new_target.get_integer<u64>("innerWindowId"sv).value(),
         target.get_integer<u64>("innerWindowId"sv).value());
+
+    spin_until(session->loop, [&] {
+        for (auto const& actor : old_target_actors) {
+            if (session->server->actor_registry().contains(actor))
+                return false;
+        }
+        return true;
+    });
 
     EXPECT_EQ(client.request(actor_from(new_target, "actor"sv), "listFrames"sv).get_string("from"sv).value(), actor_from(new_target, "actor"sv));
 
@@ -3643,6 +5101,28 @@ TEST_CASE(inspector_resolves_relative_urls)
     EXPECT_EQ(session->delegate.last_url_to_resolve.value(), "fallback.js"sv);
 }
 
+TEST_CASE(walker_rejects_wrong_actor_type)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    auto target = get_frame_target(client, actor_from(get_tab(client), "actor"sv));
+    auto walker = actor_from(get_walker(client, actor_from(target, "inspectorActor"sv)), "actor"sv);
+
+    JsonObject request;
+    request.set("to"sv, walker);
+    request.set("type"sv, "getNodeFromActor"sv);
+    request.set("actorID"sv, "root"sv);
+    JsonArray path;
+    path.must_append("rawAccessible"sv);
+    path.must_append("DOMNode"sv);
+    request.set("path"sv, move(path));
+
+    EXPECT_EQ(client.request(move(request)).get_string("error"sv).value(), "unknownActor"sv);
+    EXPECT(client.request("root"sv, "listTabs"sv).has_array("tabs"sv));
+}
+
 TEST_CASE(inspector_walker_highlighter_layout_and_editing)
 {
     auto session = create_session();
@@ -3673,6 +5153,18 @@ TEST_CASE(inspector_walker_highlighter_layout_and_editing)
     auto span_actor = query_selector(client, walker_actor, root_node_actor, "span"sv);
     auto flex_actor = query_selector(client, walker_actor, root_node_actor, "aside"sv);
     auto first_flex_item_actor = query_selector(client, walker_actor, root_node_actor, "p"sv);
+
+    JsonObject target_children;
+    target_children.set("to"sv, walker_actor);
+    target_children.set("type"sv, "children"sv);
+    target_children.set("node"sv, div_actor);
+    auto serialized_target_children = client.request(move(target_children)).get_array("nodes"sv).release_value();
+    auto before = serialized_target_children.values().first_matching([](auto const& child) {
+        return child.as_object().get_string("displayName"sv).value_or({}) == "::before"sv;
+    });
+    VERIFY(before.has_value());
+    EXPECT(before->as_object().get_bool("isPseudoElement"sv).value());
+
     JsonObject previous_sibling;
     previous_sibling.set("to"sv, walker_actor);
     previous_sibling.set("type"sv, "previousSibling"sv);
@@ -4146,6 +5638,54 @@ TEST_CASE(devtools_server_teardown_with_pending_actor_cleanup)
     pump(session->loop);
 }
 
+TEST_CASE(devtools_disconnect_detaches_debugger_before_destroying_actors)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    auto tab_actor = actor_from(get_tab(client), "actor"sv);
+    auto watcher_actor = actor_from(client.request(tab_actor, "getWatcher"sv), "actor"sv);
+    (void)get_frame_target(client, tab_actor);
+
+    JsonObject watch_resources;
+    watch_resources.set("to"sv, watcher_actor);
+    watch_resources.set("type"sv, "watchResources"sv);
+    JsonArray resource_types;
+    resource_types.must_append("thread-state"sv);
+    watch_resources.set("resourceTypes"sv, move(resource_types));
+    (void)client.request(move(watch_resources));
+    EXPECT_EQ(session->delegate.attach_debugger_call_count, 1u);
+
+    session->server->connection()->on_connection_closed();
+    session->server->connection()->on_connection_closed();
+    spin_until(session->loop, [&] { return session->delegate.detach_debugger_call_count == 1; });
+    EXPECT_EQ(session->delegate.did_disconnect_devtools_client_call_count, 1u);
+}
+
+TEST_CASE(devtools_server_destruction_detaches_debugger_before_destroying_actors)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    auto tab_actor = actor_from(get_tab(client), "actor"sv);
+    auto watcher_actor = actor_from(client.request(tab_actor, "getWatcher"sv), "actor"sv);
+    (void)get_frame_target(client, tab_actor);
+
+    JsonObject watch_resources;
+    watch_resources.set("to"sv, watcher_actor);
+    watch_resources.set("type"sv, "watchResources"sv);
+    JsonArray resource_types;
+    resource_types.must_append("thread-state"sv);
+    watch_resources.set("resourceTypes"sv, move(resource_types));
+    (void)client.request(move(watch_resources));
+
+    session->server.clear();
+    EXPECT_EQ(session->delegate.detach_debugger_call_count, 1u);
+    EXPECT_EQ(session->delegate.did_disconnect_devtools_client_call_count, 1u);
+}
+
 TEST_CASE(network_event_reports_request_metadata)
 {
     auto session = create_session("https://example.test/"sv, 42);
@@ -4155,7 +5695,7 @@ TEST_CASE(network_event_reports_request_metadata)
     auto target = get_frame_target(client, actor_from(get_tab(client), "actor"sv));
     auto inner_window_id = target.get_integer<u64>("innerWindowId"sv).value();
 
-    session->delegate.emit_network_lifecycle("no-referrer"_string, true, Web::Fetch::Infrastructure::Request::Priority::High);
+    session->delegate.emit_network_lifecycle("no-referrer"_string, true, Web::Fetch::Infrastructure::RequestPriority::High);
     auto network_event = read_resource(client, "network-event"sv);
     EXPECT_EQ(network_event.get_integer<u64>("browsingContextID"sv).value(), 42u);
     EXPECT_EQ(network_event.get_integer<u64>("innerWindowId"sv).value(), inner_window_id);
@@ -4172,6 +5712,113 @@ TEST_CASE(network_event_reports_request_metadata)
     EXPECT_EQ(completion_update.get_integer<u64>("innerWindowId"sv).value(), inner_window_id);
 }
 
+TEST_CASE(network_event_reports_non_utf8_response_headers)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    (void)get_frame_target(client, actor_from(get_tab(client), "actor"sv));
+    session->delegate.emit_network_lifecycle();
+    auto network_event = read_resource(client, "network-event"sv);
+
+    Vector<HTTP::Header> response_headers;
+    response_headers.append({ "X-DevTools-Probe", ByteString { "\xff", 1 } });
+    session->delegate.on_network_response_headers_received({ .request_id = 100,
+        .status_code = 200,
+        .reason_phrase = "OK"_string,
+        .response_headers = move(response_headers),
+        .cache_state = Requests::CacheState::NotCached });
+
+    auto network_actor = network_event.get_string("actor"sv).release_value();
+    auto headers = client.request(network_actor, "getResponseHeaders"sv).get_array("headers"sv).release_value();
+    EXPECT_EQ(headers.size(), 1u);
+    EXPECT_EQ(headers[0].as_object().get_string("value"sv).value(), "\xc3\xbf"sv);
+}
+
+static DevTools::DevToolsDelegate::NetworkRequestData make_binary_post_request()
+{
+    ByteBuffer request_body;
+    request_body.append("\xff\xfe\xfd", 3);
+
+    return { .request_id = 100,
+        .url = "https://example.test/upload"_string,
+        .method = "POST"_string,
+        .start_time = UnixDateTime::from_seconds_since_epoch(20),
+        .request_headers = {},
+        .request_body = move(request_body),
+        .initiator_type = "fetch"_string,
+        .referrer_policy = "strict-origin-when-cross-origin"_string,
+        .is_navigation_request = false,
+        .priority = Web::Fetch::Infrastructure::RequestPriority::Auto };
+}
+
+TEST_CASE(network_event_reports_non_utf8_request_body)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    (void)get_frame_target(client, actor_from(get_tab(client), "actor"sv));
+    session->delegate.on_network_request_started(make_binary_post_request());
+    auto network_actor = read_resource(client, "network-event"sv).get_string("actor"sv).release_value();
+
+    auto post_data = client.request(network_actor, "getRequestPostData"sv).get_object("postData"sv).release_value();
+    EXPECT_EQ(post_data.get_string("text"sv).value(), "\xc3\xbf\xc3\xbe\xc3\xbd"sv);
+    EXPECT_EQ(post_data.get_integer<i64>("size"sv).value(), 3);
+}
+
+TEST_CASE(network_event_reports_non_utf8_content_type)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    (void)get_frame_target(client, actor_from(get_tab(client), "actor"sv));
+    session->delegate.on_network_request_started(make_binary_post_request());
+    auto network_actor = read_resource(client, "network-event"sv).get_string("actor"sv).release_value();
+
+    Vector<HTTP::Header> response_headers;
+    response_headers.append({ "Content-Type", ByteString { "text/\xff; charset=\xff", 17 } });
+    session->delegate.on_network_response_headers_received({ .request_id = 100,
+        .status_code = 200,
+        .reason_phrase = "OK"_string,
+        .response_headers = move(response_headers),
+        .cache_state = Requests::CacheState::NotCached });
+
+    auto update = read_resource(client, "network-event"sv, "resources-updated-array"sv);
+    EXPECT_EQ(update.get_object("resourceUpdates"sv)->get_string("mimeType"sv).value(), "text/\xc3\xbf; charset=\xc3\xbf"sv);
+
+    auto content = client.request(network_actor, "getResponseContent"sv).get_object("content"sv).release_value();
+    EXPECT_EQ(content.get_string("mimeType"sv).value(), "text/\xc3\xbf"sv);
+}
+
+TEST_CASE(network_event_outlives_the_frame_target_it_started_on)
+{
+    auto session = create_session();
+    auto& client = *session->client;
+    (void)client.read_message();
+
+    (void)get_frame_target(client, actor_from(get_tab(client), "actor"sv));
+    session->delegate.on_network_request_started(make_binary_post_request());
+    auto network_actor = read_resource(client, "network-event"sv).get_string("actor"sv).release_value();
+
+    // A finished navigation replaces the frame target, while the request is still waiting for its response.
+    session->delegate.emit_navigation_finish();
+    while (client.read_message().get_string("type"sv).value_or({}) != "target-available-form"sv) { }
+
+    session->delegate.on_network_response_headers_received({ .request_id = 100,
+        .status_code = 501,
+        .reason_phrase = "Not Implemented"_string,
+        .response_headers = {},
+        .cache_state = Requests::CacheState::NotCached });
+    auto update = read_resource(client, "network-event"sv, "resources-updated-array"sv);
+    EXPECT_EQ(update.get_object("resourceUpdates"sv)->get_string("status"sv).value(), "501"sv);
+
+    auto post_data = client.request(network_actor, "getRequestPostData"sv).get_object("postData"sv).release_value();
+    EXPECT_EQ(post_data.get_integer<i64>("size"sv).value(), 3);
+}
+
 TEST_CASE(console_network_navigation_and_accessibility)
 {
     auto session = create_session();
@@ -4181,9 +5828,22 @@ TEST_CASE(console_network_navigation_and_accessibility)
     auto target = get_frame_target(client, actor_from(get_tab(client), "actor"sv));
     auto accessibility_actor = actor_from(target, "accessibilityActor"sv);
 
-    session->delegate.emit_console_log(JS::Console::LogLevel::Warn, { "careful"_string });
+    session->delegate.emit_console_log(JS::ConsoleLogLevel::Warn, { "careful"_string });
     auto warning = read_resource(client, "console-message"sv);
     EXPECT_EQ(warning.get_string("level"sv).value(), "warn"sv);
+
+    session->delegate.emit_logpoint();
+    auto logpoint = read_resource(client, "console-message"sv);
+    EXPECT_EQ(logpoint.get_string("level"sv).value(), "logPoint"sv);
+    EXPECT_EQ(logpoint.get_string("filename"sv).value(), "https://example.test/app.js"sv);
+    EXPECT_EQ(logpoint.get_integer<u64>("lineNumber"sv).value(), 8u);
+    EXPECT_EQ(logpoint.get_integer<u64>("columnNumber"sv).value(), 3u);
+    EXPECT_EQ(logpoint.get_array("stacktrace"sv)->at(0).as_object().get_string("functionName"sv).value(), "run"sv);
+
+    session->delegate.emit_logpoint_error();
+    auto logpoint_error = read_resource(client, "console-message"sv);
+    EXPECT_EQ(logpoint_error.get_string("level"sv).value(), "logPointError"sv);
+    EXPECT_EQ(logpoint_error.get_array("arguments"sv)->at(0).as_string(), "Logpoint expression did not produce an argument list"sv);
 
     session->delegate.emit_console_trace();
     auto trace = read_resource(client, "console-message"sv);

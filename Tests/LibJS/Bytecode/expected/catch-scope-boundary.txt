@@ -1,106 +1,110 @@
-$37aa5f7d catch-scope-boundary.js:14:1
-  Registers: 11
+$e218f9c8 catch-scope-boundary.js:14:1
+  Registers: 9
   Blocks:    1
   Constants:
     [0] = Undefined
 
 block0:
-  [   0] GetGlobal dst:reg6, `console`
-  [  10] GetById dst:reg7, base:reg6, `log` (console.log)
-  [  28] GetGlobal dst:reg9, `throwInCatch`
-  [  38] Call dst:reg8, callee:reg9, this_value:Undefined, throwInCatch
-  [  58] Call dst:reg5, callee:reg7, this_value:reg6, console.log, arguments:[reg8]
-  [  80] GetGlobal dst:reg6, `console`
-  [  90] GetById dst:reg8, base:reg6, `log` (console.log)
-  [  a8] GetGlobal dst:reg10, `throwInCatchWithLocals`
-  [  b8] Call dst:reg9, callee:reg10, this_value:Undefined, throwInCatchWithLocals
-  [  d8] Call dst:reg7, callee:reg8, this_value:reg6, console.log, arguments:[reg9]
-  [ 100] End value:reg7
+  [   0] Enter
+  [   1] Mov dst:reg5, src:Undefined
+  [   4] GetGlobal value_feedback:0, dst:reg6, `console`
+  [   c] GetById dst:reg7, base:reg6, `log`
+  [  13] GetGlobal value_feedback:1, dst:reg8, `throwInCatch`
+  [  1b] Call call_feedback:0, dst:reg8, callee:reg8, this_value:Undefined
+  [  22] Call call_feedback:1, dst:reg5, callee:reg7, this_value:reg6, arguments:[reg8]
+  [  2a] GetGlobal value_feedback:2, dst:reg6, `console`
+  [  32] GetById dst:reg7, base:reg6, `log`
+  [  39] GetGlobal value_feedback:3, dst:reg8, `throwInCatchWithLocals`
+  [  41] Call call_feedback:2, dst:reg8, callee:reg8, this_value:Undefined
+  [  48] Call call_feedback:3, dst:reg5, callee:reg7, this_value:reg6, arguments:[reg8]
+  [  50] End value:reg5
 
 
-throwInCatch$94c0d746 catch-scope-boundary.js:2:5
-  Registers: 7
-  Blocks:    6
-  Locals:    e2~0, e~1, result~2
+throwInCatch$1fd4a2a1 catch-scope-boundary.js:2:9
+  Registers: 6
+  Blocks:    7
+  Locals:    result~0, e~1, e2~2
   Constants:
     [0] = String("bad")
-    [1] = String("good")
-    [2] = Int32(2)
-    [3] = Int32(1)
+    [1] = Int32(1)
+    [2] = <Empty>
+    [3] = Int32(2)
+    [4] = String("good")
 
 block0:
-  [   0] GetLexicalEnvironment dst:reg4
-  [   8] Mov dst:result~2, src:String("bad")
-  [  18] Jump target:block5
+  [   0] Enter
+  [   1] Mov dst:result~0, src:String("bad")
 
 block1:
-  [  20] Catch dst:reg5
-  [  28] SetLexicalEnvironment environment:reg4
-  [  30] Mov dst:e~1, src:reg5
-  [  40] Jump target:block3
+  [   4] Throw src:Int32(1)
 
 block2:
-  [  48] Catch dst:reg6
-  [  50] SetLexicalEnvironment environment:reg4
-  [  58] Mov2 c0_dst:e2~0, c0_src:reg6, c1_dst:result~2, c1_src:String("good")
-  [  70] Return value:result~2
+  [   6] Catch value_feedback:0, dst:reg5
+  [   a] Mov dst:e~1, src:<Empty>
+  [   d] Mov dst:e~1, src:reg5
 
 block3:
-  [  78] Throw src:Int32(2)
+  [  10] Throw src:Int32(2)
 
 block4:
-  [  80] Return value:result~2
+  [  12] Catch value_feedback:1, dst:reg5
+  [  16] Mov dst:e2~2, src:<Empty>
+  [  19] Mov dst:e2~2, src:reg5
+  [  1c] Mov dst:result~0, src:String("good")
+  [  1f] Jump target:block5
 
 block5:
-  [  88] Throw src:Int32(1)
+  [  24] Jump target:block6
+
+block6:
+  [  29] Return value:result~0
 
 Exception handlers:
-  [  78 ..   80] => handler block2
-  [  88 ..   90] => handler block1
+  [   4 ..    6] => handler block2
+  [  10 ..   12] => handler block4
 
 
-throwInCatchWithLocals$35b0d9e9 catch-scope-boundary.js:17:5
-  Registers: 9
+throwInCatchWithLocals$11740009 catch-scope-boundary.js:17:9
+  Registers: 6
   Blocks:    5
-  Locals:    inner~0, catchLocal~1, e~2, outerVar~3
+  Locals:    outerVar~0, e~1, catchLocal~2, inner~3
   Constants:
     [0] = String("outer")
-    [1] = String("local:")
-    [2] = String(",")
-    [3] = String("second")
-    [4] = String("first")
+    [1] = String("first")
+    [2] = <Empty>
+    [3] = String("local:")
+    [4] = String("second")
+    [5] = String(",")
 
 block0:
-  [   0] GetLexicalEnvironment dst:reg4
-  [   8] Mov dst:outerVar~3, src:String("outer")
-  [  18] Jump target:block4
+  [   0] Enter
+  [   1] Mov dst:outerVar~0, src:String("outer")
 
 block1:
-  [  20] Catch dst:reg5
-  [  28] SetLexicalEnvironment environment:reg4
-  [  30] Mov dst:e~2, src:reg5
-  [  40] Add dst:catchLocal~1, lhs:String("local:"), rhs:e~2
-  [  50] Jump target:block3
+  [   4] Throw src:String("first")
 
 block2:
-  [  58] Catch dst:reg6
-  [  60] SetLexicalEnvironment environment:reg4
-  [  68] Mov dst:inner~0, src:reg6
-  [  78] Add dst:reg7, lhs:outerVar~3, rhs:String(",")
-  [  88] Add dst:reg8, lhs:reg7, rhs:catchLocal~1
-  [  98] Add dst:reg7, lhs:reg8, rhs:String(",")
-  [  a8] Add dst:reg8, lhs:reg7, rhs:inner~0
-  [  b8] Return value:reg8
+  [   6] Catch value_feedback:0, dst:reg5
+  [   a] Mov dst:e~1, src:<Empty>
+  [   d] Mov dst:e~1, src:reg5
+  [  10] Add arith_feedback:0, dst:catchLocal~2, lhs:String("local:"), rhs:e~1
 
 block3:
-  [  c0] Throw src:String("second")
+  [  16] Throw src:String("second")
 
 block4:
-  [  c8] Throw src:String("first")
+  [  18] Catch value_feedback:1, dst:reg5
+  [  1c] Mov dst:inner~3, src:<Empty>
+  [  1f] Mov dst:inner~3, src:reg5
+  [  22] Add arith_feedback:1, dst:reg5, lhs:outerVar~0, rhs:String(",")
+  [  28] Add arith_feedback:2, dst:reg5, lhs:reg5, rhs:catchLocal~2
+  [  2e] Add arith_feedback:3, dst:reg5, lhs:reg5, rhs:String(",")
+  [  34] Add arith_feedback:4, dst:reg5, lhs:reg5, rhs:inner~3
+  [  3a] Return value:reg5
 
 Exception handlers:
-  [  c0 ..   c8] => handler block2
-  [  c8 ..   d0] => handler block1
+  [   4 ..    6] => handler block2
+  [  16 ..   18] => handler block4
 
 
 "good"

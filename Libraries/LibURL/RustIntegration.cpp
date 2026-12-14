@@ -11,6 +11,7 @@
 #include <AK/StringUtils.h>
 #include <AK/Utf8View.h>
 #include <AK/Vector.h>
+#include <LibURL/Origin.h>
 #include <LibURL/Parser.h>
 #include <LibURL/RustFFI.h>
 #include <LibURL/RustIntegration.h>
@@ -140,55 +141,23 @@ static String take_error(unsigned char const* error_ptr, size_t error_len)
     return error;
 }
 
-static FFI::FfiUrlHost host_to_ffi(Optional<Host> const& host)
+Optional<Host> host_from_ffi(FFI::FfiUrlHost const& ffi)
 {
-    FFI::FfiUrlHost result {};
-    if (!host.has_value()) {
-        result.has_host = false;
-        return result;
-    }
-    result.has_host = true;
-    host->value().visit(
-        [&](IPv4Address const& addr) {
-            result.kind = FFI::RustUrlHostKind::Ipv4;
-            u32 const n = addr.to_u32();
-            result.ipv4[0] = static_cast<u8>(n >> 24);
-            result.ipv4[1] = static_cast<u8>(n >> 16);
-            result.ipv4[2] = static_cast<u8>(n >> 8);
-            result.ipv4[3] = static_cast<u8>(n);
-        },
-        [&](IPv6Address const& addr) {
-            result.kind = FFI::RustUrlHostKind::Ipv6;
-            for (size_t i = 0; i < 8; i++) {
-                u16 piece = addr[i];
-                result.ipv6[i * 2] = static_cast<u8>(piece >> 8);
-                result.ipv6[(i * 2) + 1] = static_cast<u8>(piece & 0xff);
-            }
-        },
-        [&](String const& str) {
-            result.kind = FFI::RustUrlHostKind::String;
-            result.string_data = reinterpret_cast<u8 const*>(str.bytes().data());
-            result.string_length = str.bytes().size();
-        });
-    return result;
-}
-
-static Optional<Host> host_from_ffi(FFI::FfiUrlHost const& ffi)
-{
-    if (!ffi.has_host)
-        return {};
-
     switch (ffi.kind) {
-    case FFI::RustUrlHostKind::String:
+    case FFI::HostKind::Null:
+        return {};
+    case FFI::HostKind::Domain:
         return Host(string_from_ffi({ ffi.string_data, ffi.string_length }));
-    case FFI::RustUrlHostKind::Ipv4: {
+    case FFI::HostKind::Opaque:
+        return Host(OpaqueHost { string_from_ffi({ ffi.string_data, ffi.string_length }) });
+    case FFI::HostKind::Ipv4: {
         u32 const n = (static_cast<u32>(ffi.ipv4[0]) << 24)
             | (static_cast<u32>(ffi.ipv4[1]) << 16)
             | (static_cast<u32>(ffi.ipv4[2]) << 8)
             | static_cast<u32>(ffi.ipv4[3]);
         return Host(IPv4Address(NetworkOrdered<u32>(n)));
     }
-    case FFI::RustUrlHostKind::Ipv6: {
+    case FFI::HostKind::Ipv6: {
         Array<u16, 8> pieces;
         for (size_t i = 0; i < 8; i++)
             pieces[i] = (static_cast<u16>(ffi.ipv6[i * 2]) << 8) | ffi.ipv6[(i * 2) + 1];
@@ -199,41 +168,61 @@ static Optional<Host> host_from_ffi(FFI::FfiUrlHost const& ffi)
     VERIFY_NOT_REACHED();
 }
 
-static Optional<URL> url_from_ffi(FFI::RustFfiUrl const& ffi)
+Origin origin_from_ffi(FFI::FfiOrigin const& ffi)
 {
-    URL url;
-    url.set_scheme(string_from_ffi(ffi.scheme));
-    url.set_username(string_from_ffi(ffi.username));
-    url.set_password(string_from_ffi(ffi.password));
-
-    if (auto host = host_from_ffi(ffi.host); host.has_value())
-        url.set_host(host.release_value());
-
-    if (ffi.has_port)
-        url.set_port(ffi.port);
-    else
-        url.set_port({});
-
-    url.set_has_an_opaque_path(ffi.has_opaque_path);
-    Vector<String> paths;
-    if (ffi.path_segments) {
-        paths.ensure_capacity(ffi.path_segment_count);
-        for (size_t i = 0; i < ffi.path_segment_count; i++)
-            paths.unchecked_append(string_from_ffi(ffi.path_segments[i]));
+    if (ffi.is_opaque) {
+        Origin::OpaqueData::Nonce nonce;
+        static_assert(sizeof(nonce) == sizeof(ffi.nonce));
+        __builtin_memcpy(nonce.data(), ffi.nonce, sizeof(ffi.nonce));
+        return Origin { Origin::OpaqueData { nonce, static_cast<Origin::OpaqueData::Type>(ffi.opaque_kind) } };
     }
-    url.set_raw_paths(move(paths));
 
-    if (ffi.has_query)
-        url.set_query(string_from_ffi(ffi.query));
-    else
-        url.set_query({});
+    Optional<u16> port;
+    if (ffi.has_port)
+        port = ffi.port;
+    return Origin { string_from_ffi(ffi.scheme), host_from_ffi(ffi.host).release_value(), port, host_from_ffi(ffi.domain) };
+}
 
-    if (ffi.has_fragment)
-        url.set_fragment(string_from_ffi(ffi.fragment));
-    else
-        url.set_fragment({});
+static FFI::FfiUrlHost host_to_ffi(Optional<Host> const& host, String const& serialization)
+{
+    auto kind = FFI::HostKind::Null;
+    if (host.has_value()) {
+        kind = host->value().visit(
+            [](IPv4Address const&) { return FFI::HostKind::Ipv4; },
+            [](IPv6Address const&) { return FFI::HostKind::Ipv6; },
+            [](String const&) { return FFI::HostKind::Domain; },
+            [](OpaqueHost const&) { return FFI::HostKind::Opaque; });
+    }
+    return {
+        .kind = kind,
+        .ipv4 = {},
+        .ipv6 = {},
+        .string_data = serialization.bytes().data(),
+        .string_length = serialization.bytes().size(),
+    };
+}
 
-    return url;
+void lend_origin_to_ffi(Origin const& origin, Function<void(FFI::FfiOrigin const&)> const& callback)
+{
+    if (origin.is_opaque()) {
+        FFI::FfiOrigin ffi_origin {};
+        ffi_origin.is_opaque = true;
+        ffi_origin.opaque_kind = static_cast<FFI::OpaqueOriginKind>(origin.opaque_data().type);
+        __builtin_memcpy(ffi_origin.nonce, origin.opaque_data().nonce.data(), sizeof(ffi_origin.nonce));
+        callback(ffi_origin);
+        return;
+    }
+
+    auto scheme = origin.scheme().value_or(String {});
+    auto host = origin.host().serialize();
+    auto domain = origin.domain().map([](Host const& domain) { return domain.serialize(); }).value_or(String {});
+    FFI::FfiOrigin ffi_origin {};
+    ffi_origin.scheme = string_to_ffi(scheme);
+    ffi_origin.host = host_to_ffi(origin.host(), host);
+    ffi_origin.has_port = origin.port().has_value();
+    ffi_origin.port = origin.port().value_or(0);
+    ffi_origin.domain = host_to_ffi(origin.domain(), domain);
+    callback(ffi_origin);
 }
 
 URLPattern::Impl::~Impl()
@@ -347,65 +336,9 @@ bool URLPattern::has_regexp_groups() const
     return m_has_regexp_groups;
 }
 
-struct UrlFfiStorage {
-    Vector<FFI::RustUrlByteSlice> path_segments;
-    FFI::RustFfiUrl ffi_url {};
-};
-
-static UrlFfiStorage url_to_ffi(URL const& url)
-{
-    UrlFfiStorage storage;
-
-    storage.ffi_url.scheme = { reinterpret_cast<u8 const*>(url.scheme().bytes().data()), url.scheme().bytes().size() };
-    storage.ffi_url.username = { reinterpret_cast<u8 const*>(url.username().bytes().data()), url.username().bytes().size() };
-    storage.ffi_url.password = { reinterpret_cast<u8 const*>(url.password().bytes().data()), url.password().bytes().size() };
-
-    storage.ffi_url.host = host_to_ffi(url.host());
-
-    storage.ffi_url.has_port = url.port().has_value();
-    storage.ffi_url.port = url.port().value_or(0);
-
-    storage.path_segments.ensure_capacity(url.paths().size());
-    for (auto const& segment : url.paths()) {
-        storage.path_segments.unchecked_append({
-            reinterpret_cast<u8 const*>(segment.bytes().data()),
-            segment.bytes().size(),
-        });
-    }
-    storage.ffi_url.path_segments = storage.path_segments.data();
-    storage.ffi_url.path_segment_count = storage.path_segments.size();
-
-    storage.ffi_url.has_opaque_path = url.has_an_opaque_path();
-
-    storage.ffi_url.has_query = url.query().has_value();
-    if (url.query().has_value())
-        storage.ffi_url.query = { reinterpret_cast<u8 const*>(url.query()->bytes().data()), url.query()->bytes().size() };
-
-    storage.ffi_url.has_fragment = url.fragment().has_value();
-    if (url.fragment().has_value())
-        storage.ffi_url.fragment = { reinterpret_cast<u8 const*>(url.fragment()->bytes().data()), url.fragment()->bytes().size() };
-
-    return storage;
-}
-
-struct ParseCallbackCtx {
-    Optional<URL>* result;
-    URL* url_inout;
-};
-
 struct HostParseCallbackCtx {
     Optional<Host>* result;
 };
-
-static void on_basic_parse_complete(void* ctx_ptr, FFI::RustFfiUrl const* ffi_result)
-{
-    auto* ctx = static_cast<ParseCallbackCtx*>(ctx_ptr);
-    if (!ffi_result)
-        return;
-    *ctx->result = url_from_ffi(*ffi_result);
-    if (ctx->url_inout && ctx->result->has_value())
-        *ctx->url_inout = **ctx->result;
-}
 
 static void on_parse_host_complete(void* ctx_ptr, FFI::FfiUrlHost const* ffi_result)
 {
@@ -415,17 +348,21 @@ static void on_parse_host_complete(void* ctx_ptr, FFI::FfiUrlHost const* ffi_res
     *ctx->result = host_from_ffi(*ffi_result);
 }
 
-Optional<Host> parse_host(StringView input, bool is_opaque)
+FFI::RustUrlInput rust_url_input(Utf16View input)
 {
-    // URL parsing expects a scalar-value UTF-8 string, but WTF-8 can be provided.
-    auto processed_input = String::from_utf8_with_replacement_character(input, String::WithBOMHandling::No);
-    auto processed_input_view = processed_input.bytes_as_string_view();
+    if (input.has_ascii_storage())
+        return { input.ascii_bytes().data(), nullptr, nullptr, input.length_in_code_units() };
+    if (input.has_latin1_storage())
+        return { nullptr, input.latin1_span().data(), nullptr, input.length_in_code_units() };
+    return { nullptr, nullptr, reinterpret_cast<u16 const*>(input.utf16_span().data()), input.length_in_code_units() };
+}
 
+static Optional<Host> parse_host_impl(FFI::RustUrlInput input, bool is_opaque)
+{
     Optional<Host> result;
     HostParseCallbackCtx ctx { .result = &result };
     bool const did_succeed = FFI::rust_url_parse_host(
-        reinterpret_cast<u8 const*>(processed_input_view.characters_without_null_termination()),
-        processed_input_view.length(),
+        input,
         is_opaque,
         &ctx,
         on_parse_host_complete);
@@ -434,48 +371,15 @@ Optional<Host> parse_host(StringView input, bool is_opaque)
     return result;
 }
 
-Optional<URL> parse_basic_url(StringView input, Optional<URL const&> base_url, URL* url, Optional<Parser::State> state_override, Optional<StringView> encoding)
+Optional<Host> parse_host(StringView input, bool is_opaque)
 {
-    auto const state_override_from_cpp = [](Parser::State state) {
-        return static_cast<FFI::State>(to_underlying(state));
-    };
+    auto processed_input = String::from_wtf8_with_replacement_character(input);
+    return parse_host_impl({ processed_input.bytes().data(), nullptr, nullptr, processed_input.bytes().size() }, is_opaque);
+}
 
-    // URL parsing expects a scalar-value UTF-8 string, but WTF-8 can be provided.
-    auto processed_input = String::from_utf8_with_replacement_character(input, String::WithBOMHandling::No);
-
-    Optional<UrlFfiStorage> base_storage;
-    if (base_url.has_value())
-        base_storage = url_to_ffi(*base_url);
-
-    Optional<UrlFfiStorage> url_storage;
-    if (url)
-        url_storage = url_to_ffi(*url);
-
-    FFI::RustBasicParseOptions options {
-        .has_base_url = base_url.has_value(),
-        .has_url = url != nullptr,
-        .base_url = base_storage.has_value() ? base_storage->ffi_url : FFI::RustFfiUrl {},
-        .url = url_storage.has_value() ? url_storage->ffi_url : FFI::RustFfiUrl {},
-        .has_state_override = state_override.has_value(),
-        .state_override = state_override.map(state_override_from_cpp).value_or(FFI::State::SchemeStart),
-        .encoding = {
-            reinterpret_cast<u8 const*>(encoding.has_value() ? encoding->characters_without_null_termination() : nullptr),
-            encoding.value_or(""sv).length(),
-        },
-    };
-
-    Optional<URL> result;
-    ParseCallbackCtx ctx { .result = &result, .url_inout = url };
-    auto processed_input_view = processed_input.bytes_as_string_view();
-    bool const did_succeed = rust_url_basic_parse(
-        reinterpret_cast<u8 const*>(processed_input_view.characters_without_null_termination()),
-        processed_input_view.length(),
-        &options,
-        &ctx,
-        on_basic_parse_complete);
-    if (!did_succeed)
-        return {};
-    return result;
+Optional<Host> parse_host(Utf16View input, bool is_opaque)
+{
+    return parse_host_impl(rust_url_input(input), is_opaque);
 }
 
 }

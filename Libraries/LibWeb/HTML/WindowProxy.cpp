@@ -4,296 +4,107 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Optional.h>
-#include <LibGC/RootVector.h>
-#include <LibJS/Runtime/Completion.h>
-#include <LibJS/Runtime/GlobalObject.h>
-#include <LibJS/Runtime/PropertyDescriptor.h>
-#include <LibJS/Runtime/PropertyKey.h>
-#include <LibWeb/Bindings/Window.h>
+#include <LibJS/HostClassBuilder.h>
+#include <LibWeb/Bindings/PlatformObject.h>
 #include <LibWeb/Bindings/Wrappable.h>
+#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/CrossOrigin/AbstractOperations.h>
-#include <LibWeb/HTML/CrossOrigin/Reporting.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/HTML/Scripting/Environments.h>
+#include <LibWeb/HTML/RemoteNavigable.h>
+#include <LibWeb/HTML/RemoteWindow.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
-#include <LibWeb/WebIDL/DOMException.h>
 
 namespace Web::HTML {
 
 GC_DEFINE_ALLOCATOR(WindowProxy);
 
+// The internal methods of the exotic object, which the Rust bindings define in
+// Libraries/LibWeb/Bindings/Rust/src/html/window_proxy.rs.
+extern "C" JSHostObjectHooks const web_html_window_proxy_hooks;
+
+constexpr JSHostClass window_proxy_host_class = JS::make_host_class(JS_HOST_CLASS_OBJECT, "WindowProxy"sv, nullptr, &web_html_window_proxy_hooks, nullptr,
+    Bindings::platform_object_host_class_flags
+        | JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS
+        | JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE
+        | JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS);
+
+// NB: Direct getters read the wrappable slot of any platform object without checking what it holds, so it stays null
+//     here. [[Window]] is not an implementation object that this proxy wraps.
 GC::Ref<WindowProxy> WindowProxy::create(JS::Realm& realm)
 {
-    return realm.create<WindowProxy>(realm);
+    auto object = JS::HostObject::create(realm, window_proxy_host_class, nullptr);
+    auto window_proxy = realm.create<WindowProxy>(object);
+    object->set_host_data(window_proxy);
+    return window_proxy;
 }
 
-// 7.4 The WindowProxy exotic object, https://html.spec.whatwg.org/multipage/window-object.html#the-windowproxy-exotic-object
-WindowProxy::WindowProxy(JS::Realm& realm)
-    : PlatformObject(realm, MayInterfereWithIndexedPropertyAccess::Yes)
+WindowProxy::WindowProxy(GC::Ref<JS::HostObject> object)
+    : m_object(object)
 {
 }
 
-// 7.4.1 [[GetPrototypeOf]] ( ), https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-getprototypeof
-JS::ThrowCompletionOr<JS::Object*> WindowProxy::internal_get_prototype_of() const
+JS::Realm& WindowProxy::realm() const
 {
-    // 1. Let W be the value of the [[Window]] internal slot of this.
-
-    // 2. If IsPlatformObjectSameOrigin(W) is true, then return ! OrdinaryGetPrototypeOf(W).
-    if (is_platform_object_same_origin(*m_window))
-        return MUST(Bindings::platform_object_for_window(*m_window, realm()).internal_get_prototype_of());
-
-    // 3. Return null.
-    return nullptr;
-}
-
-// 7.4.2 [[SetPrototypeOf]] ( V ), https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-setprototypeof
-JS::ThrowCompletionOr<bool> WindowProxy::internal_set_prototype_of(Object* prototype)
-{
-    // 1. Return ! SetImmutablePrototype(this, V).
-    return MUST(set_immutable_prototype(prototype));
-}
-
-// 7.4.3 [[IsExtensible]] ( ), https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-isextensible
-JS::ThrowCompletionOr<bool> WindowProxy::internal_is_extensible() const
-{
-    // 1. Return true.
-    return true;
-}
-
-// 7.4.4 [[PreventExtensions]] ( ), https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-preventextensions
-JS::ThrowCompletionOr<bool> WindowProxy::internal_prevent_extensions()
-{
-    // 1. Return false.
-    return false;
-}
-
-// 7.4.5 [[GetOwnProperty]] ( P ), https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-getownproperty
-JS::ThrowCompletionOr<Optional<JS::PropertyDescriptor>> WindowProxy::internal_get_own_property(JS::PropertyKey const& property_key) const
-{
-    auto& vm = this->vm();
-
-    // 1. Let W be the value of the [[Window]] internal slot of this.
-
-    // 2. If P is an array index property name, then:
-    if (property_key.is_number()) {
-        // 1. Let index be ! ToUint32(P).
-        auto index = property_key.as_number();
-
-        // 2. Let children be the document-tree child navigables of W's associated Document.
-        auto children = m_window->associated_document().document_tree_child_navigables();
-
-        // 3. Let value be undefined.
-        Optional<JS::Value> value;
-
-        // 4. If index is less than children's size, then:
-        if (index < children.size()) {
-            // 1. Sort children in ascending order, with navigableA being less than navigableB if navigableA's container was inserted into W's associated Document earlier than navigableB's container was.
-            // NOTE: children are coming sorted in required order from document_tree_child_navigables()
-
-            // 2. Set value to children[index]'s active WindowProxy.
-            value = children[index]->active_window_proxy();
-        }
-
-        // 5. If value is undefined, then:
-        if (!value.has_value()) {
-            // 1. If IsPlatformObjectSameOrigin(W) is true, then return undefined.
-            if (is_platform_object_same_origin(*m_window))
-                return Optional<JS::PropertyDescriptor> {};
-
-            // 2. Throw a "SecurityError" DOMException.
-            return throw_completion(m_window->principal_realm(), WebIDL::SecurityError::create(Utf16String::formatted("Can't access property '{}' on cross-origin object", property_key)));
-        }
-
-        // 6. Return PropertyDescriptor { [[Value]]: value, [[Writable]]: false, [[Enumerable]]: true, [[Configurable]]: true }.
-        return JS::PropertyDescriptor { .value = move(value), .writable = false, .enumerable = true, .configurable = true };
-    }
-
-    // 3. If IsPlatformObjectSameOrigin(W) is true, then return ! OrdinaryGetOwnProperty(W, P).
-    // NOTE: This is a willful violation of the JavaScript specification's invariants of the essential internal methods to maintain compatibility with existing web content. See tc39/ecma262 issue #672 for more information.
-    if (is_platform_object_same_origin(*m_window))
-        return Bindings::platform_object_for_window(*m_window, realm()).internal_get_own_property(property_key);
-
-    // 4. Let property be CrossOriginGetOwnPropertyHelper(W, P).
-    auto& window_wrapper = static_cast<Bindings::WindowWrapper&>(cross_origin_window_wrapper());
-    auto property = cross_origin_get_own_property_helper(window_wrapper, *const_cast<Window*>(m_window.ptr()), window_wrapper.cross_origin_property_descriptor_map(), property_key);
-
-    // 5. If property is not undefined, then return property.
-    if (property.has_value())
-        return property;
-
-    // 6. If property is undefined and P is in W's document-tree child navigable target name property set, then:
-    auto navigable_property_set = m_window->document_tree_child_navigable_target_name_property_set();
-    if (property_key.is_string()) {
-        auto navigable = navigable_property_set.get(property_key.as_string());
-        if (!navigable.has_value())
-            return TRY(cross_origin_property_fallback(vm, property_key));
-
-        // 1. Let value be the active WindowProxy of the named object of W with the name P.
-        auto value = navigable.value()->active_window_proxy();
-
-        // 2. Return PropertyDescriptor { [[Value]]: value, [[Enumerable]]: false, [[Writable]]: false, [[Configurable]]: true }.
-        // NOTE: The reason the property descriptors are non-enumerable, despite this mismatching the same-origin behavior, is for compatibility with existing web content. See issue #3183 for details.
-        return JS::PropertyDescriptor { .value = value, .writable = false, .enumerable = false, .configurable = true };
-    }
-
-    // 7. Return ? CrossOriginPropertyFallback(P).
-    return TRY(cross_origin_property_fallback(vm, property_key));
-}
-
-// 7.4.6 [[DefineOwnProperty]] ( P, Desc ), https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-defineownproperty
-JS::ThrowCompletionOr<bool> WindowProxy::internal_define_own_property(JS::PropertyKey const& property_key, JS::PropertyDescriptor& descriptor, Optional<JS::PropertyDescriptor>*)
-{
-    // 1. Let W be the value of the [[Window]] internal slot of this.
-
-    // 2. If IsPlatformObjectSameOrigin(W) is true, then:
-    if (is_platform_object_same_origin(*m_window)) {
-        // 1. If P is an array index property name, return false.
-        if (property_key.is_number())
-            return false;
-
-        // 2. Return ? OrdinaryDefineOwnProperty(W, P, Desc).
-        // NOTE: This is a willful violation of the JavaScript specification's invariants of the essential internal methods to maintain compatibility with existing web content. See tc39/ecma262 issue #672 for more information.
-        return Bindings::platform_object_for_window(*m_window, realm()).internal_define_own_property(property_key, descriptor);
-    }
-
-    // 3. Throw a "SecurityError" DOMException.
-    return throw_completion(m_window->principal_realm(), WebIDL::SecurityError::create(Utf16String::formatted("Can't define property '{}' on cross-origin object", property_key)));
-}
-
-// 7.4.7 [[Get]] ( P, Receiver ), https://html.spec.whatwg.org/multipage/nav-history-apis.html#windowproxy-get
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#windowproxy-get
-JS::ThrowCompletionOr<JS::Value> WindowProxy::internal_get(JS::PropertyKey const& property_key, JS::Value receiver, JS::CacheableGetPropertyMetadata*, PropertyLookupPhase) const
-{
-    auto& vm = this->vm();
-
-    // 1. Let W be the value of the [[Window]] internal slot of this.
-
-    // 2. Check if an access between two browsing contexts should be reported, given the current global object's browsing context, W's browsing context, P, and the current settings object.
-    check_if_access_between_two_browsing_contexts_should_be_reported(current_window().browsing_context(), m_window->browsing_context(), property_key, current_settings_object());
-
-    // 3. If IsPlatformObjectSameOrigin(W) is true, then return ? OrdinaryGet(this, P, Receiver).
-    // NOTE: this is passed rather than W as OrdinaryGet and CrossOriginGet will invoke the [[GetOwnProperty]] internal method.
-    if (is_platform_object_same_origin(*m_window))
-        return JS::Object::internal_get(property_key, receiver);
-
-    // 4. Return ? CrossOriginGet(this, P, Receiver).
-    // NOTE: this is passed rather than W as OrdinaryGet and CrossOriginGet will invoke the [[GetOwnProperty]] internal method.
-    return cross_origin_get(vm, *this, property_key, receiver);
-}
-
-// 7.4.8 [[Set]] ( P, V, Receiver ), https://html.spec.whatwg.org/multipage/nav-history-apis.html#windowproxy-set
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#windowproxy-set
-JS::ThrowCompletionOr<bool> WindowProxy::internal_set(JS::PropertyKey const& property_key, JS::Value value, JS::Value receiver, JS::CacheableSetPropertyMetadata*, PropertyLookupPhase)
-{
-    auto& vm = this->vm();
-
-    // 1. Let W be the value of the [[Window]] internal slot of this.
-
-    // 2. Check if an access between two browsing contexts should be reported, given the current global object's browsing context, W's browsing context, P, and the current settings object.
-    check_if_access_between_two_browsing_contexts_should_be_reported(current_window().browsing_context(), m_window->browsing_context(), property_key, current_settings_object());
-
-    // 3. If IsPlatformObjectSameOrigin(W) is true, then:
-    if (is_platform_object_same_origin(*m_window)) {
-        // 1. If P is an array index property name, then return false.
-        if (property_key.is_number())
-            return false;
-
-        // 2. Return ? OrdinarySet(W, P, V, Receiver).
-        return Bindings::platform_object_for_window(*m_window, realm()).internal_set(property_key, value, receiver);
-    }
-
-    // 4. Return ? CrossOriginSet(this, P, V, Receiver).
-    // NOTE: this is passed rather than W as CrossOriginSet will invoke the [[GetOwnProperty]] internal method.
-    return cross_origin_set(vm, *this, property_key, value, receiver);
-}
-
-// 7.4.9 [[Delete]] ( P ), https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-delete
-JS::ThrowCompletionOr<bool> WindowProxy::internal_delete(JS::PropertyKey const& property_key)
-{
-    // 1. Let W be the value of the [[Window]] internal slot of this.
-
-    // 2. If IsPlatformObjectSameOrigin(W) is true, then:
-    if (is_platform_object_same_origin(*m_window)) {
-        // 1. If P is an array index property name, then:
-        if (property_key.is_number()) {
-            // 2. Let desc be ! this.[[GetOwnProperty]](P).
-            auto descriptor = MUST(internal_get_own_property(property_key));
-
-            // 2. If desc is undefined, then return true.
-            if (!descriptor.has_value())
-                return true;
-
-            // 3. Return false.
-            return false;
-        }
-
-        // 2. Return ? OrdinaryDelete(W, P).
-        return Bindings::platform_object_for_window(*m_window, realm()).internal_delete(property_key);
-    }
-
-    // 3. Throw a "SecurityError" DOMException.
-    return throw_completion(m_window->principal_realm(), WebIDL::SecurityError::create(Utf16String::formatted("Can't delete property '{}' on cross-origin object", property_key)));
-}
-
-// 7.4.10 [[OwnPropertyKeys]] ( ), https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-ownpropertykeys
-JS::ThrowCompletionOr<GC::RootVector<JS::Value>> WindowProxy::internal_own_property_keys() const
-{
-    auto& event_loop = main_thread_event_loop();
-    auto& vm = event_loop.vm();
-
-    // 1. Let W be the value of the [[Window]] internal slot of this.
-
-    // 2. Let keys be a new empty List.
-    GC::RootVector<JS::Value> keys;
-
-    // 3. Let maxProperties be W's associated Document's document-tree child navigables's size.
-    auto max_properties = m_window->associated_document().document_tree_child_navigables().size();
-
-    // 4. Let index be 0.
-    // 5. Repeat while index < maxProperties,
-    for (size_t i = 0; i < max_properties; ++i) {
-        // 1. Add ! ToString(index) as the last element of keys.
-        keys.append(JS::PrimitiveString::create_from_unsigned_integer(vm, i));
-
-        // 2. Increment index by 1.
-    }
-
-    // 6. If IsPlatformObjectSameOrigin(W) is true, then return the concatenation of keys and OrdinaryOwnPropertyKeys(W).
-    if (is_platform_object_same_origin(*m_window)) {
-        keys.extend(MUST(Bindings::platform_object_for_window(*m_window, realm()).internal_own_property_keys()));
-        return keys;
-    }
-
-    // 7. Return the concatenation of keys and ! CrossOriginOwnPropertyKeys(W).
-    keys.extend(cross_origin_own_property_keys(*m_window));
-    return keys;
+    return m_object->shape().realm();
 }
 
 void WindowProxy::visit_edges(JS::Cell::Visitor& visitor)
 {
     Base::visit_edges(visitor);
+    visitor.visit(m_object);
     visitor.visit(m_window);
-    visitor.visit(m_cross_origin_window_wrapper);
+    visitor.visit(m_remote_window);
 }
 
 void WindowProxy::set_window(GC::Ref<Window> window)
 {
     m_window = move(window);
-    m_cross_origin_window_wrapper = nullptr;
+    m_remote_window = nullptr;
+
+    if (!is_of_main_world()) {
+        m_object->set_prototype(nullptr);
+        return;
+    }
+
+    // OPTIMIZATION: Model the current Window wrapper as an engine-internal
+    // prototype of the stable WindowProxy. WindowProxy's [[GetPrototypeOf]]
+    // still exposes Window's public prototype, while ordinary property caches
+    // can guard and load through this hidden link. Retargeting the proxy after
+    // navigation changes its shape and invalidates those caches naturally.
+
+    // The proxy's shape keeps its realm alive, so it follows the Window instead of pinning the realm it was created in.
+    auto& window_realm = m_window->principal_realm();
+    m_object->set_realm_and_prototype(window_realm, Bindings::web_bindings_wrap(&window_realm, m_window.ptr()));
 }
 
-Bindings::PlatformObject& WindowProxy::cross_origin_window_wrapper() const
+void WindowProxy::set_window(GC::Ref<RemoteWindow> window)
 {
-    if (m_cross_origin_window_wrapper)
-        return *m_cross_origin_window_wrapper;
+    m_window = nullptr;
+    set_remote_window_over_provisional_window(window);
+}
 
-    auto& window_wrapper = Bindings::platform_object_for_window(*const_cast<Window*>(m_window.ptr()), realm());
-    Bindings::preserve_wrapper(*const_cast<Window*>(m_window.ptr()), window_wrapper);
-    m_cross_origin_window_wrapper = window_wrapper;
-    return window_wrapper;
+void WindowProxy::set_remote_window_over_provisional_window(GC::Ref<RemoteWindow> window)
+{
+    m_remote_window = window;
+
+    if (!is_of_main_world()) {
+        m_object->set_prototype(nullptr);
+        return;
+    }
+
+    // A Window of another process has no realm here, so the proxy belongs to none instead of pinning the realm of the
+    // Window it followed.
+    m_object->set_realm_and_prototype(vm().empty_realm(), nullptr);
+}
+
+// Only a proxy of the main world stands for a Window of another process, in the empty realm.
+bool WindowProxy::is_of_main_world() const
+{
+    if (&realm() == &vm().empty_realm())
+        return true;
+    return realm().host_defined() && Bindings::host_defined_wrapper_world(realm()).is_main_world();
 }
 
 GC::Ptr<BrowsingContext> WindowProxy::associated_browsing_context() const
@@ -301,6 +112,110 @@ GC::Ptr<BrowsingContext> WindowProxy::associated_browsing_context() const
     if (!m_window)
         return nullptr;
     return m_window->browsing_context();
+}
+
+GC::Ptr<Navigable> WindowProxy::navigable() const
+{
+    if (m_remote_window)
+        return m_remote_window->navigable();
+    if (m_window)
+        return m_window->navigable();
+    return nullptr;
+}
+
+// The state of a WindowProxy that the internal methods of its exotic object, which the Rust bindings define, read.
+extern "C" {
+JSObject* web_html_window_proxy_object(WindowProxy* window_proxy);
+JSObject* web_html_window_proxy_same_origin_window_wrapper(WindowProxy* window_proxy, bool* is_of_main_world);
+bool web_html_window_proxy_is_same_origin(WindowProxy* window_proxy);
+u32 web_html_window_proxy_document_tree_child_navigable_count(WindowProxy* window_proxy);
+bool web_html_window_proxy_document_tree_child_navigable(WindowProxy* window_proxy, u32 index, WindowProxy** active_window_proxy);
+bool web_html_window_proxy_document_tree_child_navigable_target_named(WindowProxy* window_proxy, FlatPtr name, WindowProxy** active_window_proxy);
+JSObject* web_html_window_proxy_cross_origin_window_wrapper(WindowProxy* window_proxy);
+}
+
+// The exotic object of the WindowProxy, which the Rust bindings convert a WindowProxy that C++ hands them to.
+JSObject* web_html_window_proxy_object(WindowProxy* window_proxy)
+{
+    return JS::HostABI::object_to_abi(&window_proxy->object());
+}
+
+static bool is_platform_object_same_origin(WindowProxy const& window_proxy)
+{
+    if (auto remote_window = window_proxy.remote_window())
+        return is_platform_object_same_origin(*remote_window);
+    return is_platform_object_same_origin(*window_proxy.window());
+}
+
+// W's wrapper in the realm of the WindowProxy, if IsPlatformObjectSameOrigin(W) is true, where W is the value of the
+// [[Window]] internal slot of the WindowProxy, and null otherwise.
+JSObject* web_html_window_proxy_same_origin_window_wrapper(WindowProxy* window_proxy, bool* is_of_main_world)
+{
+    if (!is_platform_object_same_origin(*window_proxy))
+        return nullptr;
+    auto& realm = window_proxy->realm();
+    *is_of_main_world = Bindings::host_defined_wrapper_world(realm).is_main_world();
+    return JS::HostABI::object_to_abi(Bindings::web_bindings_wrap(&realm, window_proxy->window().ptr()));
+}
+
+// IsPlatformObjectSameOrigin(W).
+bool web_html_window_proxy_is_same_origin(WindowProxy* window_proxy)
+{
+    return is_platform_object_same_origin(*window_proxy);
+}
+
+static Vector<GC::Root<Navigable>> document_tree_child_navigables(WindowProxy const& window_proxy)
+{
+    if (auto remote_window = window_proxy.remote_window())
+        return remote_window->document_tree_child_navigables();
+    return window_proxy.window()->associated_document().document_tree_child_navigables();
+}
+
+// The size of the document-tree child navigables of W's associated Document.
+u32 web_html_window_proxy_document_tree_child_navigable_count(WindowProxy* window_proxy)
+{
+    return document_tree_child_navigables(*window_proxy).size();
+}
+
+// The active WindowProxy of the document-tree child navigable of W's associated Document at the index, sorted in
+// ascending order, with navigableA being less than navigableB if navigableA's container was inserted into W's
+// associated Document earlier than navigableB's container was, or null if it has none, if there is one at the index.
+bool web_html_window_proxy_document_tree_child_navigable(WindowProxy* window_proxy, u32 index, WindowProxy** active_window_proxy)
+{
+    // NOTE: children are coming sorted in required order from document_tree_child_navigables()
+    auto children = document_tree_child_navigables(*window_proxy);
+    if (index >= children.size())
+        return false;
+    *active_window_proxy = children[index]->active_window_proxy().ptr();
+    return true;
+}
+
+// The active WindowProxy of the named object of W with the name, if the name is in W's document-tree child navigable
+// target name property set.
+bool web_html_window_proxy_document_tree_child_navigable_target_named(WindowProxy* window_proxy, FlatPtr name, WindowProxy** active_window_proxy)
+{
+    auto navigable_property_set = window_proxy->remote_window()
+        ? window_proxy->remote_window()->document_tree_child_navigable_target_name_property_set()
+        : window_proxy->window()->document_tree_child_navigable_target_name_property_set();
+    auto navigable = navigable_property_set.get(Utf16FlyString::from_raw(name));
+    if (!navigable.has_value())
+        return false;
+    *active_window_proxy = navigable.value()->active_window_proxy().ptr();
+    return true;
+}
+
+// W's wrapper in the realm of the WindowProxy, whose [[CrossOriginPropertyDescriptorMap]]
+// CrossOriginGetOwnPropertyHelper(W, P) uses, or null for a Window hosted by another process, which uses that of the
+// WindowProxy object.
+JSObject* web_html_window_proxy_cross_origin_window_wrapper(WindowProxy* window_proxy)
+{
+    if (window_proxy->remote_window())
+        return nullptr;
+    // NB: The map holds the cross-origin property descriptors that the WindowProxy hands out, so the wrapper lives as
+    //     long as W does from now on, and later accesses through the WindowProxy reuse them.
+    auto* window_wrapper = JS::HostABI::object_to_abi(Bindings::web_bindings_wrap(&window_proxy->realm(), window_proxy->window().ptr()));
+    Bindings::web_bindings_preserve_identity_of_platform_object(window_wrapper);
+    return window_wrapper;
 }
 
 }

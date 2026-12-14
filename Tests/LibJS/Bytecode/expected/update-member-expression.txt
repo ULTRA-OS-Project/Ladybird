@@ -1,40 +1,44 @@
-$1ffda051 update-member-expression.js:13:1
-  Registers: 9
+$1f727667 update-member-expression.js:13:1
+  Registers: 8
   Blocks:    1
   Constants:
     [0] = Undefined
 
 block0:
-  [   0] GetGlobal dst:reg6, `postfix_increment`
-  [  10] NewObject dst:reg7
-  [  20] Call dst:reg5, callee:reg6, this_value:Undefined, postfix_increment, arguments:[reg7]
-  [  48] GetGlobal dst:reg7, `prefix_decrement`
-  [  58] NewObject dst:reg8
-  [  68] Call dst:reg6, callee:reg7, this_value:Undefined, prefix_decrement, arguments:[reg8]
-  [  90] End value:reg6
+  [   0] Enter
+  [   1] Mov dst:reg5, src:Undefined
+  [   4] GetGlobal value_feedback:0, dst:reg6, `postfix_increment`
+  [   c] NewObject dst:reg7
+  [  10] Call call_feedback:0, dst:reg5, callee:reg6, this_value:Undefined, arguments:[reg7]
+  [  18] GetGlobal value_feedback:1, dst:reg6, `prefix_decrement`
+  [  20] NewObject dst:reg7
+  [  24] Call call_feedback:1, dst:reg5, callee:reg6, this_value:Undefined, arguments:[reg7]
+  [  2c] End value:reg5
 
 
-postfix_increment$4c3d5f7c update-member-expression.js:6:14
-  Registers: 7
-  Blocks:    1
-  Constants:
-    [0] = Undefined
-
-block0:
-  [   0] GetById dst:reg5, base:arg0, `count` (obj.count)
-  [  18] PostfixIncrement dst:reg6, src:reg5
-  [  28] PutById base:arg0, `count`, src:reg5, kind:Normal
-  [  48] End value:Undefined
-
-
-prefix_decrement$f7e6cd12 update-member-expression.js:10:5
+postfix_increment$b6f4a59a update-member-expression.js:6:14
   Registers: 6
   Blocks:    1
   Constants:
     [0] = Undefined
 
 block0:
-  [   0] GetById dst:reg5, base:arg0, `count` (obj.count)
-  [  18] Decrement dst:reg5
-  [  20] PutById base:arg0, `count`, src:reg5, kind:Normal
-  [  40] End value:Undefined
+  [   0] Enter
+  [   1] GetById dst:reg5, base:arg0, `count`
+  [   8] Increment arith_feedback:0, dst:reg5
+  [   c] PutById base:arg0, `count`, src:reg5, kind:Normal
+  [  14] End value:Undefined
+
+
+prefix_decrement$0bcd8e6c update-member-expression.js:10:5
+  Registers: 6
+  Blocks:    1
+  Constants:
+    [0] = Undefined
+
+block0:
+  [   0] Enter
+  [   1] GetById dst:reg5, base:arg0, `count`
+  [   8] Decrement arith_feedback:0, dst:reg5
+  [   c] PutById base:arg0, `count`, src:reg5, kind:Normal
+  [  14] End value:Undefined

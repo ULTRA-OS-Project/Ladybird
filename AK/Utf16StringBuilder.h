@@ -81,12 +81,15 @@ public:
     void append(Utf16View const&);
     void append_ascii(char);
     void append_ascii(StringView);
+    void append_ascii_without_validation(ReadonlyBytes);
     void append_code_unit(char16_t);
     void append_code_point(u32);
     void append_repeated_ascii(char, size_t);
     void append_repeated(Utf16View const&, size_t);
     void append_escaped_for_json(StringView);
     void append_escaped_for_json(Utf16View const&);
+    void append_quoted_escaped_for_json(StringView);
+    void append_quoted_escaped_for_json(Utf16View const&);
 
     ErrorOr<void> try_append(char);
     ErrorOr<void> try_append(StringView);
@@ -125,6 +128,7 @@ private:
     void initialize_buffer(size_t capacity_in_code_units);
     void will_append(size_t size_in_bytes);
     void ensure_storage_is_utf16();
+    bool try_append_as_latin1(ReadonlySpan<char16_t>);
 
     Optional<Buffer::OutlineBuffer> leak_buffer_for_string_construction();
 
@@ -133,7 +137,9 @@ private:
     [[nodiscard]] size_t length_in_bytes() const;
 
     Buffer m_buffer;
-    bool m_is_ascii { true };
+    bool m_has_latin1_storage { true };
+    // Set once a byte above 0x7F is appended, even if trimming removes it later.
+    bool m_contains_non_ascii { false };
 };
 
 }

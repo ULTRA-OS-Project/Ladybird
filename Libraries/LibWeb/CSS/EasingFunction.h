@@ -10,59 +10,37 @@
 
 namespace Web::CSS {
 
-struct LinearEasingFunction {
-    struct ControlPoint {
-        Optional<double> input;
-        double output;
-
-        bool operator==(ControlPoint const&) const = default;
-    };
-
-    Vector<ControlPoint> control_points;
-    Utf16String stringified;
-
-    double evaluate_at(double input_progress, bool before_flag) const;
-
-    bool operator==(LinearEasingFunction const&) const = default;
-};
-
-struct CubicBezierEasingFunction {
-    double x1;
-    double y1;
-    double x2;
-    double y2;
-    Utf16String stringified;
-
-    double evaluate_at(double input_progress, bool before_flag) const;
-
-    bool operator==(CubicBezierEasingFunction const&) const = default;
-};
-
-struct StepsEasingFunction {
-    i32 interval_count;
-    StepPosition position;
-    Utf16String stringified;
-
-    double evaluate_at(double input_progress, bool before_flag) const;
-
-    bool operator==(StepsEasingFunction const&) const = default;
-};
-
-struct EasingFunction : public Variant<LinearEasingFunction, CubicBezierEasingFunction, StepsEasingFunction> {
-    using Variant::Variant;
+// An easing function, held as the descriptor the Rust animation code evaluates.
+class EasingFunction {
+public:
+    using Descriptor = Compositing::RustFFI::FfiEasingDescriptor;
+    using LinearPoint = Compositing::RustFFI::FfiLinearEasingPoint;
 
     static EasingFunction linear();
-    static EasingFunction ease_in();
-    static EasingFunction ease_out();
-    static EasingFunction ease_in_out();
-    static EasingFunction ease();
 
     static EasingFunction from_style_value(StyleValue const&);
-    NonnullRefPtr<StyleValue const> to_style_value() const;
+    // The easing function the text parses as with the <easing-function> production, as the easing member of
+    // EffectTiming parses it.
+    static Optional<EasingFunction> parse(Utf16View);
 
-    double evaluate_at(double input_progress, bool before_flag) const;
-    String to_string() const;
-    Utf16String const& to_utf16_string() const;
+    // The descriptor borrows this function's control points.
+    Descriptor descriptor() const
+    {
+        auto descriptor = m_descriptor;
+        descriptor.linear_points = m_linear_points.data();
+        descriptor.linear_point_count = m_linear_points.size();
+        return descriptor;
+    }
+
+    Utf16String const& to_utf16_string() const { return m_text; }
+
+    // NB: The serialization is of the value the function was made from, so it tells functions apart.
+    bool operator==(EasingFunction const& other) const { return m_text == other.m_text; }
+
+private:
+    Descriptor m_descriptor {};
+    Vector<LinearPoint> m_linear_points;
+    Utf16String m_text;
 };
 
 }

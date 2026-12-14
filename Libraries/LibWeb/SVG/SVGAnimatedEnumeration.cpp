@@ -4,56 +4,31 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
 #include <LibWeb/SVG/SVGAnimatedEnumeration.h>
-#include <LibWeb/WebIDL/ExceptionOr.h>
+#include <LibWeb/SVG/SVGElement.h>
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGAnimatedEnumeration);
+static_assert(offsetof(SVGAnimatedEnumeration::Keyword, characters) == 0);
+static_assert(offsetof(SVGAnimatedEnumeration::Keyword, length) == sizeof(void*));
+static_assert(offsetof(SVGAnimatedEnumeration::Keyword, value) == 2 * sizeof(void*));
 
-GC::Ref<SVGAnimatedEnumeration> SVGAnimatedEnumeration::create(u16 value)
-{
-    return GC::Heap::the().allocate<SVGAnimatedEnumeration>(value);
+extern "C" {
+// Defined in Bindings/Rust/src/svg/svg_animated_enumeration.rs.
+SVGAnimatedEnumeration* web_rust_svg_animated_enumeration_create(SVGElement*, size_t reflected_attribute, SVGAnimatedEnumeration::Keyword const* keywords, size_t keyword_count, u16 initial_value, bool reflects_orient_type);
+u16 web_rust_svg_animated_enumeration_base_val(SVGAnimatedEnumeration const*);
 }
 
-SVGAnimatedEnumeration::SVGAnimatedEnumeration(u16 value)
-    : m_value(value)
+GC::Ref<SVGAnimatedEnumeration> SVGAnimatedEnumeration::create(SVGElement& element, Utf16FlyString const& reflected_attribute, ReadonlySpan<Keyword> keywords, u16 initial_value, ReflectsOrientType reflects_orient_type)
 {
+    return *web_rust_svg_animated_enumeration_create(&element,
+        reflected_attribute.to_utf16_string().into_raw(), keywords.data(), keywords.size(), initial_value,
+        reflects_orient_type == ReflectsOrientType::Yes);
 }
 
-SVGAnimatedEnumeration::~SVGAnimatedEnumeration() = default;
-
-// https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimatedEnumeration__baseVal
-WebIDL::ExceptionOr<void> SVGAnimatedEnumeration::set_base_val(u16 base_val)
+u16 SVGAnimatedEnumeration::base_val() const
 {
-    // 1. Let value be the value being assigned to baseVal.
-    auto value = base_val;
-
-    // FIXME: 2. If value is 0 or is not the numeric type value for any value of the reflected attribute, then throw a
-    //    TypeError.
-    if (value == 0)
-        return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, "invalid value for baseVal"_utf16 };
-
-    // FIXME: 3. Otherwise, if the reflecting IDL attribute is orientType and value is SVG_MARKER_ORIENT_ANGLE, then set the
-    //    reflected attribute to the string "0".
-
-    // FIXME: 4. Otherwise, value is the numeric type value for a specific, single keyword value for the reflected attribute.
-    //    Set the reflected attribute to that value.
-    m_value = value;
-
-    return {};
-}
-
-// https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimatedEnumeration__baseVal
-u16 SVGAnimatedEnumeration::base_or_anim_value() const
-{
-    // FIXME: 1. Let value be the value of the reflected attribute (using the attribute's initial value if it is not present or
-    //    invalid).
-
-    // FIXME: 2. Return the numeric type value for value, according to the reflecting IDL attribute's definition.
-
-    return m_value;
+    return web_rust_svg_animated_enumeration_base_val(this);
 }
 
 }

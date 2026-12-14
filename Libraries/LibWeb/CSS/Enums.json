@@ -10,6 +10,7 @@
     "xxx-large"
   ],
   "align-content": [
+    "baseline",
     "normal",
     "start",
     "flex-start",
@@ -48,7 +49,8 @@
     "self-start",
     "start",
     "stretch",
-    "unsafe"
+    "unsafe",
+    "anchor-center"
   ],
   "anchor-side": [
     "inside",
@@ -141,6 +143,11 @@
     "hanging",
     "text-top"
   ],
+  "baseline-source": [
+    "auto",
+    "first",
+    "last"
+  ],
   "border-collapse": [
     "separate",
     "collapse"
@@ -151,9 +158,34 @@
     "round",
     "space"
   ],
+  "box-decoration-break": [
+    "slice",
+    "clone"
+  ],
   "box-sizing": [
     "border-box",
     "content-box"
+  ],
+  "break-between": [
+    "auto",
+    "avoid",
+    "avoid-page",
+    "page",
+    "left",
+    "right",
+    "recto",
+    "verso",
+    "avoid-column",
+    "column",
+    "avoid-region",
+    "region"
+  ],
+  "break-inside": [
+    "auto",
+    "avoid",
+    "avoid-page",
+    "avoid-column",
+    "avoid-region"
   ],
   "caption-side": [
     "top",
@@ -187,6 +219,11 @@
     "linearrgb",
     "srgb"
   ],
+  "column-fill": [
+    "auto",
+    "balance",
+    "balance-all"
+  ],
   "column-span": [
     "none",
     "all"
@@ -219,6 +256,12 @@
   "contextual-alt-value": [
     "contextual",
     "no-contextual"
+  ],
+  "continue-value": [
+    "auto",
+    "discard",
+    "collapse",
+    "-webkit-legacy"
   ],
   "coord-box": [
     "content-box",
@@ -485,6 +528,7 @@
     "table",
     "flex",
     "grid",
+    "grid-lanes",
     "ruby",
     "math",
     "-webkit-box"
@@ -508,6 +552,7 @@
     "inline-table",
     "inline-flex",
     "inline-grid",
+    "inline-grid-lanes",
     "-webkit-flex",
     "-webkit-inline-box",
     "-webkit-inline-flex"
@@ -539,6 +584,10 @@
   "empty-cells": [
     "show",
     "hide"
+  ],
+  "field-sizing": [
+    "fixed",
+    "content"
   ],
   "fill-rule": [
     "nonzero",
@@ -577,6 +626,19 @@
   "font-optical-sizing": [
     "auto",
     "none"
+  ],
+  "font-size-adjust-metric": [
+    "ex-height",
+    "cap-height",
+    "ch-width",
+    "ic-width",
+    "ic-height"
+  ],
+  "font-smoothing": [
+    "auto",
+    "none",
+    "antialiased",
+    "subpixel-antialiased"
   ],
   "font-style-keyword": [
     "normal",
@@ -630,6 +692,11 @@
     "extra-expanded",
     "ultra-expanded"
   ],
+  "forced-color-adjust": [
+    "auto",
+    "none",
+    "preserve-parent-color"
+  ],
   "generic-font-family": [
     "serif",
     "sans-serif",
@@ -653,6 +720,11 @@
     "increasing",
     "decreasing"
   ],
+  "hyphens": [
+    "none",
+    "manual",
+    "auto"
+  ],
   "image-rendering": [
     "auto",
     "crisp-edges",
@@ -661,6 +733,10 @@
     "smooth",
     "optimizespeed",
     "optimizequality"
+  ],
+  "interpolate-size": [
+    "numeric-only",
+    "allow-keywords"
   ],
   "isolation": [
     "auto",
@@ -712,7 +788,15 @@
     "stretch",
     "unsafe",
     "left",
-    "right"
+    "right",
+    "anchor-center"
+  ],
+  "line-break": [
+    "anywhere",
+    "auto",
+    "loose",
+    "normal",
+    "strict"
   ],
   "line-style": [
     "none",
@@ -810,6 +894,17 @@
     "scroll",
     "visible"
   ],
+  "overflow-wrap": [
+    "normal",
+    "break-word",
+    "anywhere"
+  ],
+  "overscroll-behavior": [
+    "auto",
+    "chain",
+    "contain",
+    "none"
+  ],
   "page-size": [
     "a5",
     "a4",
@@ -829,6 +924,14 @@
   ],
   "pointer-events": [
     "auto",
+    "bounding-box",
+    "visiblepainted",
+    "visiblefill",
+    "visiblestroke",
+    "visible",
+    "painted",
+    "fill",
+    "stroke",
     "all",
     "none"
   ],
@@ -958,9 +1061,46 @@
     "to-zero",
     "up"
   ],
+  "rule-break": [
+    "none",
+    "normal",
+    "intersection"
+  ],
+  "rule-overlap": [
+    "row-over-column",
+    "column-over-row"
+  ],
+  "rule-visibility-items": [
+    "all",
+    "around",
+    "between",
+    "normal"
+  ],
   "scroll-behavior": [
     "auto",
     "smooth"
+  ],
+  "scroll-snap-align": [
+    "none",
+    "start",
+    "end",
+    "center"
+  ],
+  "scroll-snap-axis": [
+    "x",
+    "y",
+    "block",
+    "inline",
+    "both"
+  ],
+  "scroll-snap-stop": [
+    "normal",
+    "always"
+  ],
+  "scroll-snap-strictness": [
+    "none",
+    "proximity",
+    "mandatory"
   ],
   "scrollbar-gutter": [
     "auto",
@@ -1026,15 +1166,45 @@
     "left",
     "right",
     "match-parent",
-    "-libweb-center",
+    "-webkit-center",
     "-libweb-inherit-or-center",
-    "-libweb-left",
-    "-libweb-right"
+    "-webkit-left",
+    "-webkit-right"
+  ],
+  "text-align-last": [
+    "auto",
+    "start",
+    "end",
+    "left",
+    "right",
+    "center",
+    "justify"
   ],
   "text-anchor": [
     "start",
     "middle",
     "end"
+  ],
+  "text-box-edge-over": [
+    "auto",
+    "text",
+    "ideographic",
+    "ideographic-ink",
+    "cap",
+    "ex"
+  ],
+  "text-box-edge-under": [
+    "auto",
+    "text",
+    "ideographic",
+    "ideographic-ink",
+    "alphabetic"
+  ],
+  "text-box-trim": [
+    "none",
+    "trim-start",
+    "trim-end",
+    "trim-both"
   ],
   "text-decoration-line": [
     "none",
@@ -1063,6 +1233,11 @@
     "inter-word",
     "inter-character"
   ],
+  "text-orientation": [
+    "mixed",
+    "upright",
+    "sideways"
+  ],
   "text-overflow": [
     "clip",
     "ellipsis"
@@ -1072,6 +1247,12 @@
     "optimizespeed",
     "optimizelegibility",
     "geometricprecision"
+  ],
+  "text-security": [
+    "none",
+    "disc",
+    "circle",
+    "square"
   ],
   "text-transform": [
     "capitalize",
@@ -1138,7 +1319,9 @@
   "try-tactic": [
     "flip-block",
     "flip-inline",
-    "flip-start"
+    "flip-start",
+    "flip-x",
+    "flip-y"
   ],
   "unicode-bidi": [
     "bidi-override",
@@ -1167,12 +1350,30 @@
     "super",
     "text-bottom",
     "text-top",
-    "top"
+    "top",
+    "-libweb-baseline-middle"
   ],
   "visibility": [
     "collapse",
     "hidden",
     "visible"
+  ],
+  "webkit-box-align": [
+    "stretch",
+    "start",
+    "end",
+    "center",
+    "baseline"
+  ],
+  "webkit-box-orient": [
+    "horizontal",
+    "vertical"
+  ],
+  "webkit-box-pack": [
+    "start",
+    "end",
+    "center",
+    "justify"
   ],
   "white-space": [
     "normal",
@@ -1182,7 +1383,6 @@
   ],
   "white-space-collapse": [
     "collapse",
-    "discard",
     "preserve",
     "preserve-breaks",
     "preserve-spaces",

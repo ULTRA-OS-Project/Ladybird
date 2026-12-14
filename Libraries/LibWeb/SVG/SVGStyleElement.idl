@@ -1,12 +1,12 @@
 // https://svgwg.org/svg2-draft/single-page.html#styling-InterfaceSVGStyleElement
-[Exposed=Window]
+[Exposed=Window, RustBindings]
 interface SVGStyleElement : SVGElement {
-    [Reflect] attribute Utf16DOMString media;
-    [Reflect] attribute Utf16DOMString title;
-    attribute boolean disabled;
+    [Reflect] attribute DOMString media;
+    [Reflect] attribute DOMString title;
+    [ImplementedIn=Rust] attribute boolean disabled;
 
     // obsolete members
-    [Reflect] attribute Utf16DOMString type;
+    [Reflect] attribute DOMString type;
 };
 
 SVGStyleElement includes LinkStyle;

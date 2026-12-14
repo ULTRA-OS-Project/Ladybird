@@ -9,17 +9,18 @@
 #include <AK/JsonObject.h>
 #include <LibDevTools/Actors/NetworkEventActor.h>
 #include <LibDevTools/DevToolsServer.h>
+#include <LibTextCodec/Decoder.h>
 
 namespace DevTools {
 
-static i32 to_firefox_request_priority(Web::Fetch::Infrastructure::Request::Priority priority)
+static i32 to_firefox_request_priority(Web::Fetch::Infrastructure::RequestPriority priority)
 {
     switch (priority) {
-    case Web::Fetch::Infrastructure::Request::Priority::High:
+    case Web::Fetch::Infrastructure::RequestPriority::High:
         return -10;
-    case Web::Fetch::Infrastructure::Request::Priority::Low:
+    case Web::Fetch::Infrastructure::RequestPriority::Low:
         return 10;
-    case Web::Fetch::Infrastructure::Request::Priority::Auto:
+    case Web::Fetch::Infrastructure::RequestPriority::Auto:
         return 0;
     }
     VERIFY_NOT_REACHED();
@@ -80,7 +81,7 @@ void NetworkEventActor::set_is_navigation_request(bool is_navigation_request)
     m_is_navigation_request = is_navigation_request;
 }
 
-void NetworkEventActor::set_priority(Web::Fetch::Infrastructure::Request::Priority priority)
+void NetworkEventActor::set_priority(Web::Fetch::Infrastructure::RequestPriority priority)
 {
     m_priority = priority;
 }
@@ -233,8 +234,14 @@ void NetworkEventActor::get_request_cookies(Message const& message)
 
 void NetworkEventActor::get_request_post_data(Message const& message)
 {
+    // The client shows the body as text. A body that isn't valid UTF-8 is sent byte for byte instead, each byte as the
+    // code point of the same value.
+    auto body = StringView { m_request_body };
+    auto text = String::from_utf8(body);
+
     JsonObject post_data;
-    post_data.set("text"sv, MUST(String::from_utf8(m_request_body)));
+    post_data.set("text"sv, text.is_error() ? TextCodec::isomorphic_decode(body) : text.release_value());
+    post_data.set("size"sv, static_cast<i64>(m_request_body.size()));
 
     JsonObject response;
     response.set("postData"sv, move(post_data));
@@ -250,7 +257,7 @@ void NetworkEventActor::get_response_headers(Message const& message)
     for (auto const& header : m_response_headers) {
         JsonObject header_obj;
         header_obj.set("name"sv, MUST(String::from_byte_string(header.name)));
-        header_obj.set("value"sv, MUST(String::from_byte_string(header.value)));
+        header_obj.set("value"sv, TextCodec::isomorphic_decode(header.value));
         headers.must_append(move(header_obj));
         header_size += static_cast<i64>(header.name.bytes().size() + header.value.bytes().size() + 4);
     }
@@ -279,7 +286,7 @@ void NetworkEventActor::get_response_content(Message const& message)
             // Extract just the MIME type, ignoring charset etc.
             if (auto semicolon = content_type.find(';'); semicolon.has_value())
                 content_type = content_type.substring_view(0, *semicolon);
-            mime_type = MUST(String::from_utf8(content_type.trim_whitespace()));
+            mime_type = TextCodec::isomorphic_decode(content_type.trim_whitespace());
             break;
         }
     }

@@ -36,14 +36,16 @@ WebIDL::ExceptionOr<GC::Root<DOM::Document>> DOMParser::parse_from_string(JS::Re
     //    TrustedHTML, this's relevant global object, string, "DOMParser parseFromString", and "script".
     auto const compliant_string = TRY(TrustedTypes::get_trusted_type_compliant_string(
         TrustedTypes::TrustedTypeName::TrustedHTML,
-        realm.global_object(),
+        principal_realm_settings_object(realm),
         move(string),
         TrustedTypes::InjectionSink::DOMParser_parseFromString,
         TrustedTypes::Script.view()));
 
     // 2. Let document be a new Document, whose content type is type and url is this's relevant global object's associated Document's URL.
     GC::Ptr<DOM::Document> document;
-    auto& associated_document = HTML::relevant_window(realm.global_object()).associated_document();
+    auto* window = Bindings::window_from_global_object(realm.global_object());
+    VERIFY(window);
+    auto& associated_document = window->associated_document();
 
     // 3. Switch on type:
     if (type == Bindings::DOMParserSupportedType::Text_Html) {
@@ -53,7 +55,7 @@ WebIDL::ExceptionOr<GC::Root<DOM::Document>> DOMParser::parse_from_string(JS::Re
         document->set_document_type(DOM::Document::Type::HTML);
 
         // 1. Parse HTML from a string given document and compliantString.
-        [[maybe_unused]] auto wrapper = Bindings::wrap(Bindings::host_defined_wrapper_world(realm), realm, GC::Ref { *document });
+        Bindings::web_bindings_wrap(&realm, document.ptr());
         document->parse_html_from_a_string(compliant_string.utf16_view());
     } else {
         // -> Otherwise
@@ -63,7 +65,7 @@ WebIDL::ExceptionOr<GC::Root<DOM::Document>> DOMParser::parse_from_string(JS::Re
 
         // 1. Create an XML parser parse, associated with document, and with XML scripting support disabled.
         auto const utf8_complaint_string = compliant_string.to_utf8_but_should_be_ported_to_utf16();
-        XML::Parser parser(utf8_complaint_string, { .resolve_named_html_entity = resolve_named_html_entity });
+        XML::Parser parser(utf8_complaint_string, { .preserve_comments = true, .resolve_named_html_entity = resolve_named_html_entity });
         XMLDocumentBuilder builder { *document, XMLScriptingSupport::Disabled };
         // 2. Parse compliantString using parser.
         auto result = parser.parse_with_listener(builder);
@@ -87,6 +89,21 @@ WebIDL::ExceptionOr<GC::Root<DOM::Document>> DOMParser::parse_from_string(JS::Re
 
     // 3. Return document.
     return document;
+}
+
+}
+
+namespace Web::HTML {
+
+extern "C" {
+
+// Called by the Rust bindings of DOMParser, see Bindings/Rust/src/html/dom_parser.rs.
+WEB_API DOMParser* web_html_dom_parser_create_for_constructor();
+
+DOMParser* web_html_dom_parser_create_for_constructor()
+{
+    return DOMParser::create().ptr();
+}
 }
 
 }

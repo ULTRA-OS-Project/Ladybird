@@ -6,37 +6,23 @@
 
 #pragma once
 
-#include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/SVG/SVGTransformList.h>
+#include <AK/Utf16FlyString.h>
+#include <LibWeb/Bindings/RustInterface.h>
+#include <LibWeb/Bindings/SVGAnimatedTransformList.h>
+#include <LibWeb/Forward.h>
 
 namespace Web::SVG {
 
-// https://svgwg.org/svg2-draft/single-page.html#coords-InterfaceSVGTransformList
-class SVGAnimatedTransformList final : public Bindings::GCAllocatedWrappable {
-    WEB_WRAPPABLE(SVGAnimatedTransformList, Bindings::GCAllocatedWrappable);
-    GC_DECLARE_ALLOCATOR(SVGAnimatedTransformList);
+// https://svgwg.org/svg2-draft/coords.html#InterfaceSVGAnimatedTransformList
+// SVGAnimatedTransformList is implemented in Bindings/Rust/src/svg/svg_animated_transform_list.rs.
+class SVGAnimatedTransformList final : public Bindings::RustInterfaceCell {
+    WEB_RUST_INTERFACE(SVGAnimatedTransformList, svg_animated_transform_list)
 
 public:
-    [[nodiscard]] static GC::Ref<SVGAnimatedTransformList> create(GC::Ref<SVGTransformList> base_val, GC::Ref<SVGTransformList> anim_val);
-    virtual ~SVGAnimatedTransformList() override = default;
+    [[nodiscard]] static GC::Ref<SVGAnimatedTransformList> create(SVGElement&, Utf16FlyString const& reflected_attribute);
 
-    GC::Ref<SVGTransformList> base_val() const
-    {
-        return m_base_val;
-    }
-
-    GC::Ref<SVGTransformList> anim_val() const
-    {
-        return m_anim_val;
-    }
-
-private:
-    SVGAnimatedTransformList(GC::Ref<SVGTransformList> base_val, GC::Ref<SVGTransformList> anim_val);
-
-    virtual void visit_edges(Cell::Visitor& visitor) override;
-
-    GC::Ref<SVGTransformList> m_base_val;
-    GC::Ref<SVGTransformList> m_anim_val;
+    // https://svgwg.org/svg2-draft/types.html#SynchronizingReflectedValues
+    void synchronize();
 };
 
 }

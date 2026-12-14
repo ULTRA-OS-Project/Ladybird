@@ -1,0 +1,313 @@
+PRESERVED: ::before change display block on none in inline | fixture ancestor
+PRESERVED: ::before change display block on none in inline | distant sibling
+PRESERVED: ::before change display block on none in inline | distant sibling descendant
+PRESERVED: ::before change display block on none in inline | DOM parent
+PRESERVED: ::before change display block on none in inline | preceding sibling
+PRESERVED: ::before change display block on none in inline | preceding sibling descendant
+ABSENT: ::before change display block on none in inline | target
+ABSENT: ::before change display block on none in inline | target descendant
+PRESERVED: ::before change display block on none in inline | following sibling
+PRESERVED: ::before change display block on none in inline | following sibling descendant
+STATS: ::before change display block on none in inline | no layout tree build
+PASS: ::before change display block on none in inline | incremental tree matches full rebuild
+PRESERVED: ::after change clear inline-table on contents in -webkit-inline-box | fixture ancestor
+PRESERVED: ::after change clear inline-table on contents in -webkit-inline-box | distant sibling
+PRESERVED: ::after change clear inline-table on contents in -webkit-inline-box | distant sibling descendant
+PRESERVED: ::after change clear inline-table on contents in -webkit-inline-box | DOM parent
+PRESERVED: ::after change clear inline-table on contents in -webkit-inline-box | preceding sibling
+PRESERVED: ::after change clear inline-table on contents in -webkit-inline-box | preceding sibling descendant
+ABSENT: ::after change clear inline-table on contents in -webkit-inline-box | target
+PRESERVED: ::after change clear inline-table on contents in -webkit-inline-box | target descendant
+PRESERVED: ::after change clear inline-table on contents in -webkit-inline-box | following sibling
+PRESERVED: ::after change clear inline-table on contents in -webkit-inline-box | following sibling descendant
+STATS: ::after change clear inline-table on contents in -webkit-inline-box | no layout tree build
+PASS: ::after change clear inline-table on contents in -webkit-inline-box | incremental tree matches full rebuild
+PRESERVED: ::before change position block flow on inline in block flex | fixture ancestor
+PRESERVED: ::before change position block flow on inline in block flex | distant sibling
+PRESERVED: ::before change position block flow on inline in block flex | distant sibling descendant
+PRESERVED: ::before change position block flow on inline in block flex | DOM parent
+PRESERVED: ::before change position block flow on inline in block flex | preceding sibling
+PRESERVED: ::before change position block flow on inline in block flex | preceding sibling descendant
+PRESERVED: ::before change position block flow on inline in block flex | target
+PRESERVED: ::before change position block flow on inline in block flex | target descendant
+PRESERVED: ::before change position block flow on inline in block flex | following sibling
+PRESERVED: ::before change position block flow on inline in block flex | following sibling descendant
+STATS: ::before change position block flow on inline in block flex | rebuilt [BlockContainer<DIV>#scope-pseudo-target]
+PASS: ::before change position block flow on inline in block flex | incremental tree matches full rebuild
+PRESERVED: ::after change position none on flow-root in run-in | fixture ancestor
+PRESERVED: ::after change position none on flow-root in run-in | distant sibling
+PRESERVED: ::after change position none on flow-root in run-in | distant sibling descendant
+PRESERVED: ::after change position none on flow-root in run-in | DOM parent
+PRESERVED: ::after change position none on flow-root in run-in | preceding sibling
+PRESERVED: ::after change position none on flow-root in run-in | preceding sibling descendant
+PRESERVED: ::after change position none on flow-root in run-in | target
+PRESERVED: ::after change position none on flow-root in run-in | target descendant
+PRESERVED: ::after change position none on flow-root in run-in | following sibling
+PRESERVED: ::after change position none on flow-root in run-in | following sibling descendant
+STATS: ::after change position none on flow-root in run-in | rebuilt []
+PASS: ::after change position none on flow-root in run-in | incremental tree matches full rebuild
+PRESERVED: ::before create inline-grid on run-in in table-header-group | fixture ancestor
+PRESERVED: ::before create inline-grid on run-in in table-header-group | distant sibling
+PRESERVED: ::before create inline-grid on run-in in table-header-group | distant sibling descendant
+PRESERVED: ::before create inline-grid on run-in in table-header-group | DOM parent
+PRESERVED: ::before create inline-grid on run-in in table-header-group | preceding sibling
+PRESERVED: ::before create inline-grid on run-in in table-header-group | preceding sibling descendant
+PRESERVED: ::before create inline-grid on run-in in table-header-group | target
+PRESERVED: ::before create inline-grid on run-in in table-header-group | target descendant
+PRESERVED: ::before create inline-grid on run-in in table-header-group | following sibling
+PRESERVED: ::before create inline-grid on run-in in table-header-group | following sibling descendant
+STATS: ::before create inline-grid on run-in in table-header-group | rebuilt [Box(anonymous)]
+PASS: ::before create inline-grid on run-in in table-header-group | incremental tree matches full rebuild
+PRESERVED: ::after change display table-column on list-item in inline grid | fixture ancestor
+PRESERVED: ::after change display table-column on list-item in inline grid | distant sibling
+PRESERVED: ::after change display table-column on list-item in inline grid | distant sibling descendant
+PRESERVED: ::after change display table-column on list-item in inline grid | DOM parent
+PRESERVED: ::after change display table-column on list-item in inline grid | preceding sibling
+PRESERVED: ::after change display table-column on list-item in inline grid | preceding sibling descendant
+PRESERVED: ::after change display table-column on list-item in inline grid | target
+PRESERVED: ::after change display table-column on list-item in inline grid | target descendant
+PRESERVED: ::after change display table-column on list-item in inline grid | following sibling
+PRESERVED: ::after change display table-column on list-item in inline grid | following sibling descendant
+STATS: ::after change display table-column on list-item in inline grid | rebuilt [ListItemBox<DIV>#scope-pseudo-target]
+PASS: ::after change display table-column on list-item in inline grid | incremental tree matches full rebuild
+PRESERVED: ::before change float block flow list-item on flex in flex | fixture ancestor
+PRESERVED: ::before change float block flow list-item on flex in flex | distant sibling
+PRESERVED: ::before change float block flow list-item on flex in flex | distant sibling descendant
+PRESERVED: ::before change float block flow list-item on flex in flex | DOM parent
+PRESERVED: ::before change float block flow list-item on flex in flex | preceding sibling
+PRESERVED: ::before change float block flow list-item on flex in flex | preceding sibling descendant
+PRESERVED: ::before change float block flow list-item on flex in flex | target
+PRESERVED: ::before change float block flow list-item on flex in flex | target descendant
+PRESERVED: ::before change float block flow list-item on flex in flex | following sibling
+PRESERVED: ::before change float block flow list-item on flex in flex | following sibling descendant
+STATS: ::before change float block flow list-item on flex in flex | rebuilt [Box<DIV>#scope-pseudo-target]
+PASS: ::before change float block flow list-item on flex in flex | incremental tree matches full rebuild
+PRESERVED: ::after change float inline-flex on inline-flex in table-cell | fixture ancestor
+PRESERVED: ::after change float inline-flex on inline-flex in table-cell | distant sibling
+PRESERVED: ::after change float inline-flex on inline-flex in table-cell | distant sibling descendant
+PRESERVED: ::after change float inline-flex on inline-flex in table-cell | DOM parent
+PRESERVED: ::after change float inline-flex on inline-flex in table-cell | preceding sibling
+PRESERVED: ::after change float inline-flex on inline-flex in table-cell | preceding sibling descendant
+PRESERVED: ::after change float inline-flex on inline-flex in table-cell | target
+PRESERVED: ::after change float inline-flex on inline-flex in table-cell | target descendant
+PRESERVED: ::after change float inline-flex on inline-flex in table-cell | following sibling
+PRESERVED: ::after change float inline-flex on inline-flex in table-cell | following sibling descendant
+STATS: ::after change float inline-flex on inline-flex in table-cell | rebuilt [Box<DIV>#scope-pseudo-target]
+PASS: ::after change float inline-flex on inline-flex in table-cell | incremental tree matches full rebuild
+PRESERVED: ::before change clear table-cell on inline-grid in inline table | fixture ancestor
+PRESERVED: ::before change clear table-cell on inline-grid in inline table | distant sibling
+PRESERVED: ::before change clear table-cell on inline-grid in inline table | distant sibling descendant
+PRESERVED: ::before change clear table-cell on inline-grid in inline table | DOM parent
+PRESERVED: ::before change clear table-cell on inline-grid in inline table | preceding sibling
+PRESERVED: ::before change clear table-cell on inline-grid in inline table | preceding sibling descendant
+PRESERVED: ::before change clear table-cell on inline-grid in inline table | target
+PRESERVED: ::before change clear table-cell on inline-grid in inline table | target descendant
+PRESERVED: ::before change clear table-cell on inline-grid in inline table | following sibling
+PRESERVED: ::before change clear table-cell on inline-grid in inline table | following sibling descendant
+STATS: ::before change clear table-cell on inline-grid in inline table | no layout tree build
+PASS: ::before change clear table-cell on inline-grid in inline table | incremental tree matches full rebuild
+PRESERVED: ::after create block table on table in inline-grid | fixture ancestor
+PRESERVED: ::after create block table on table in inline-grid | distant sibling
+PRESERVED: ::after create block table on table in inline-grid | distant sibling descendant
+PRESERVED: ::after create block table on table in inline-grid | DOM parent
+PRESERVED: ::after create block table on table in inline-grid | preceding sibling
+PRESERVED: ::after create block table on table in inline-grid | preceding sibling descendant
+PRESERVED: ::after create block table on table in inline-grid | target
+PRESERVED: ::after create block table on table in inline-grid | target descendant
+PRESERVED: ::after create block table on table in inline-grid | following sibling
+PRESERVED: ::after create block table on table in inline-grid | following sibling descendant
+STATS: ::after create block table on table in inline-grid | rebuilt [Box<DIV>#scope-pseudo-target]
+PASS: ::after create block table on table in inline-grid | incremental tree matches full rebuild
+PRESERVED: ::before change position inline list-item on math in table-column | fixture ancestor
+PRESERVED: ::before change position inline list-item on math in table-column | distant sibling
+PRESERVED: ::before change position inline list-item on math in table-column | distant sibling descendant
+PRESERVED: ::before change position inline list-item on math in table-column | DOM parent
+ABSENT: ::before change position inline list-item on math in table-column | preceding sibling
+ABSENT: ::before change position inline list-item on math in table-column | preceding sibling descendant
+ABSENT: ::before change position inline list-item on math in table-column | target
+ABSENT: ::before change position inline list-item on math in table-column | target descendant
+ABSENT: ::before change position inline list-item on math in table-column | following sibling
+ABSENT: ::before change position inline list-item on math in table-column | following sibling descendant
+STATS: ::before change position inline list-item on math in table-column | rebuilt []
+PASS: ::before change position inline list-item on math in table-column | incremental tree matches full rebuild
+PRESERVED: ::after remove table-footer-group on -webkit-box in contents | fixture ancestor
+PRESERVED: ::after remove table-footer-group on -webkit-box in contents | distant sibling
+PRESERVED: ::after remove table-footer-group on -webkit-box in contents | distant sibling descendant
+ABSENT: ::after remove table-footer-group on -webkit-box in contents | DOM parent
+PRESERVED: ::after remove table-footer-group on -webkit-box in contents | preceding sibling
+PRESERVED: ::after remove table-footer-group on -webkit-box in contents | preceding sibling descendant
+PRESERVED: ::after remove table-footer-group on -webkit-box in contents | target
+PRESERVED: ::after remove table-footer-group on -webkit-box in contents | target descendant
+PRESERVED: ::after remove table-footer-group on -webkit-box in contents | following sibling
+PRESERVED: ::after remove table-footer-group on -webkit-box in contents | following sibling descendant
+STATS: ::after remove table-footer-group on -webkit-box in contents | rebuilt [Box<DIV>#scope-pseudo-target]
+PASS: ::after remove table-footer-group on -webkit-box in contents | incremental tree matches full rebuild
+PRESERVED: ::before change display block grid on table-row-group in inline-table | fixture ancestor
+PRESERVED: ::before change display block grid on table-row-group in inline-table | distant sibling
+PRESERVED: ::before change display block grid on table-row-group in inline-table | distant sibling descendant
+PRESERVED: ::before change display block grid on table-row-group in inline-table | DOM parent
+PRESERVED: ::before change display block grid on table-row-group in inline-table | preceding sibling
+PRESERVED: ::before change display block grid on table-row-group in inline-table | preceding sibling descendant
+PRESERVED: ::before change display block grid on table-row-group in inline-table | target
+PRESERVED: ::before change display block grid on table-row-group in inline-table | target descendant
+PRESERVED: ::before change display block grid on table-row-group in inline-table | following sibling
+PRESERVED: ::before change display block grid on table-row-group in inline-table | following sibling descendant
+STATS: ::before change display block grid on table-row-group in inline-table | rebuilt [Box<SECTION>#DOM-parent, Box<DIV>#scope-pseudo-target]
+PASS: ::before change display block grid on table-row-group in inline-table | incremental tree matches full rebuild
+PRESERVED: ::after change display run-in on table-header-group in inline flow | fixture ancestor
+PRESERVED: ::after change display run-in on table-header-group in inline flow | distant sibling
+PRESERVED: ::after change display run-in on table-header-group in inline flow | distant sibling descendant
+PRESERVED: ::after change display run-in on table-header-group in inline flow | DOM parent
+PRESERVED: ::after change display run-in on table-header-group in inline flow | preceding sibling
+PRESERVED: ::after change display run-in on table-header-group in inline flow | preceding sibling descendant
+RECREATED: ::after change display run-in on table-header-group in inline flow | target
+RECREATED: ::after change display run-in on table-header-group in inline flow | target descendant
+PRESERVED: ::after change display run-in on table-header-group in inline flow | following sibling
+PRESERVED: ::after change display run-in on table-header-group in inline flow | following sibling descendant
+STATS: ::after change display run-in on table-header-group in inline flow | rebuilt [InlineNode<SECTION>#DOM-parent]
+PASS: ::after change display run-in on table-header-group in inline flow | incremental tree matches full rebuild
+PRESERVED: ::before change float table-row-group on table-row in inline | fixture ancestor
+PRESERVED: ::before change float table-row-group on table-row in inline | distant sibling
+PRESERVED: ::before change float table-row-group on table-row in inline | distant sibling descendant
+PRESERVED: ::before change float table-row-group on table-row in inline | DOM parent
+PRESERVED: ::before change float table-row-group on table-row in inline | preceding sibling
+PRESERVED: ::before change float table-row-group on table-row in inline | preceding sibling descendant
+PRESERVED: ::before change float table-row-group on table-row in inline | target
+PRESERVED: ::before change float table-row-group on table-row in inline | target descendant
+PRESERVED: ::before change float table-row-group on table-row in inline | following sibling
+PRESERVED: ::before change float table-row-group on table-row in inline | following sibling descendant
+STATS: ::before change float table-row-group on table-row in inline | rebuilt [InlineNode<SECTION>#DOM-parent, Box<DIV>#scope-pseudo-target]
+PASS: ::before change float table-row-group on table-row in inline | incremental tree matches full rebuild
+PRESERVED: ::after change position block flex on table-cell in -webkit-inline-box | fixture ancestor
+PRESERVED: ::after change position block flex on table-cell in -webkit-inline-box | distant sibling
+PRESERVED: ::after change position block flex on table-cell in -webkit-inline-box | distant sibling descendant
+PRESERVED: ::after change position block flex on table-cell in -webkit-inline-box | DOM parent
+PRESERVED: ::after change position block flex on table-cell in -webkit-inline-box | preceding sibling
+PRESERVED: ::after change position block flex on table-cell in -webkit-inline-box | preceding sibling descendant
+PRESERVED: ::after change position block flex on table-cell in -webkit-inline-box | target
+PRESERVED: ::after change position block flex on table-cell in -webkit-inline-box | target descendant
+PRESERVED: ::after change position block flex on table-cell in -webkit-inline-box | following sibling
+PRESERVED: ::after change position block flex on table-cell in -webkit-inline-box | following sibling descendant
+STATS: ::after change position block flex on table-cell in -webkit-inline-box | rebuilt [Box<SECTION>#DOM-parent, BlockContainer<DIV>#scope-pseudo-target]
+PASS: ::after change position block flex on table-cell in -webkit-inline-box | incremental tree matches full rebuild
+PRESERVED: ::before change clear flow-root on table-column in inline flow-root | fixture ancestor
+PRESERVED: ::before change clear flow-root on table-column in inline flow-root | distant sibling
+PRESERVED: ::before change clear flow-root on table-column in inline flow-root | distant sibling descendant
+PRESERVED: ::before change clear flow-root on table-column in inline flow-root | DOM parent
+PRESERVED: ::before change clear flow-root on table-column in inline flow-root | preceding sibling
+PRESERVED: ::before change clear flow-root on table-column in inline flow-root | preceding sibling descendant
+PRESERVED: ::before change clear flow-root on table-column in inline flow-root | target
+ABSENT: ::before change clear flow-root on table-column in inline flow-root | target descendant
+PRESERVED: ::before change clear flow-root on table-column in inline flow-root | following sibling
+PRESERVED: ::before change clear flow-root on table-column in inline flow-root | following sibling descendant
+STATS: ::before change clear flow-root on table-column in inline flow-root | no layout tree build
+PASS: ::before change clear flow-root on table-column in inline flow-root | incremental tree matches full rebuild
+PRESERVED: ::after create -webkit-box on table-caption in run-in | fixture ancestor
+PRESERVED: ::after create -webkit-box on table-caption in run-in | distant sibling
+PRESERVED: ::after create -webkit-box on table-caption in run-in | distant sibling descendant
+PRESERVED: ::after create -webkit-box on table-caption in run-in | DOM parent
+PRESERVED: ::after create -webkit-box on table-caption in run-in | preceding sibling
+PRESERVED: ::after create -webkit-box on table-caption in run-in | preceding sibling descendant
+PRESERVED: ::after create -webkit-box on table-caption in run-in | target
+PRESERVED: ::after create -webkit-box on table-caption in run-in | target descendant
+PRESERVED: ::after create -webkit-box on table-caption in run-in | following sibling
+PRESERVED: ::after create -webkit-box on table-caption in run-in | following sibling descendant
+STATS: ::after create -webkit-box on table-caption in run-in | rebuilt [BlockContainer<DIV>#scope-pseudo-target]
+PASS: ::after create -webkit-box on table-caption in run-in | incremental tree matches full rebuild
+PRESERVED: ::before remove block flow-root on inline flow in table-header-group | fixture ancestor
+PRESERVED: ::before remove block flow-root on inline flow in table-header-group | distant sibling
+PRESERVED: ::before remove block flow-root on inline flow in table-header-group | distant sibling descendant
+PRESERVED: ::before remove block flow-root on inline flow in table-header-group | DOM parent
+PRESERVED: ::before remove block flow-root on inline flow in table-header-group | preceding sibling
+PRESERVED: ::before remove block flow-root on inline flow in table-header-group | preceding sibling descendant
+RECREATED: ::before remove block flow-root on inline flow in table-header-group | target
+RECREATED: ::before remove block flow-root on inline flow in table-header-group | target descendant
+PRESERVED: ::before remove block flow-root on inline flow in table-header-group | following sibling
+PRESERVED: ::before remove block flow-root on inline flow in table-header-group | following sibling descendant
+STATS: ::before remove block flow-root on inline flow in table-header-group | rebuilt [Box<SECTION>#DOM-parent]
+PASS: ::before remove block flow-root on inline flow in table-header-group | incremental tree matches full rebuild
+PRESERVED: ::after remove block on block flow-root in block grid | fixture ancestor
+PRESERVED: ::after remove block on block flow-root in block grid | distant sibling
+PRESERVED: ::after remove block on block flow-root in block grid | distant sibling descendant
+PRESERVED: ::after remove block on block flow-root in block grid | DOM parent
+PRESERVED: ::after remove block on block flow-root in block grid | preceding sibling
+PRESERVED: ::after remove block on block flow-root in block grid | preceding sibling descendant
+PRESERVED: ::after remove block on block flow-root in block grid | target
+PRESERVED: ::after remove block on block flow-root in block grid | target descendant
+PRESERVED: ::after remove block on block flow-root in block grid | following sibling
+PRESERVED: ::after remove block on block flow-root in block grid | following sibling descendant
+STATS: ::after remove block on block flow-root in block grid | rebuilt [BlockContainer<DIV>#scope-pseudo-target]
+PASS: ::after remove block on block flow-root in block grid | incremental tree matches full rebuild
+PRESERVED: ::before change display inline-table on block flex in inline list-item | fixture ancestor
+PRESERVED: ::before change display inline-table on block flex in inline list-item | distant sibling
+PRESERVED: ::before change display inline-table on block flex in inline list-item | distant sibling descendant
+PRESERVED: ::before change display inline-table on block flex in inline list-item | DOM parent
+PRESERVED: ::before change display inline-table on block flex in inline list-item | preceding sibling
+PRESERVED: ::before change display inline-table on block flex in inline list-item | preceding sibling descendant
+PRESERVED: ::before change display inline-table on block flex in inline list-item | target
+PRESERVED: ::before change display inline-table on block flex in inline list-item | target descendant
+PRESERVED: ::before change display inline-table on block flex in inline list-item | following sibling
+PRESERVED: ::before change display inline-table on block flex in inline list-item | following sibling descendant
+STATS: ::before change display inline-table on block flex in inline list-item | rebuilt [Box<DIV>#scope-pseudo-target]
+PASS: ::before change display inline-table on block flex in inline list-item | incremental tree matches full rebuild
+PRESERVED: ::after change clear block flow on inline flex in table-cell | fixture ancestor
+PRESERVED: ::after change clear block flow on inline flex in table-cell | distant sibling
+PRESERVED: ::after change clear block flow on inline flex in table-cell | distant sibling descendant
+PRESERVED: ::after change clear block flow on inline flex in table-cell | DOM parent
+PRESERVED: ::after change clear block flow on inline flex in table-cell | preceding sibling
+PRESERVED: ::after change clear block flow on inline flex in table-cell | preceding sibling descendant
+PRESERVED: ::after change clear block flow on inline flex in table-cell | target
+PRESERVED: ::after change clear block flow on inline flex in table-cell | target descendant
+PRESERVED: ::after change clear block flow on inline flex in table-cell | following sibling
+PRESERVED: ::after change clear block flow on inline flex in table-cell | following sibling descendant
+STATS: ::after change clear block flow on inline flex in table-cell | no layout tree build
+PASS: ::after change clear block flow on inline flex in table-cell | incremental tree matches full rebuild
+PRESERVED: ::before change float none on inline grid in block table | fixture ancestor
+PRESERVED: ::before change float none on inline grid in block table | distant sibling
+PRESERVED: ::before change float none on inline grid in block table | distant sibling descendant
+PRESERVED: ::before change float none on inline grid in block table | DOM parent
+PRESERVED: ::before change float none on inline grid in block table | preceding sibling
+PRESERVED: ::before change float none on inline grid in block table | preceding sibling descendant
+PRESERVED: ::before change float none on inline grid in block table | target
+PRESERVED: ::before change float none on inline grid in block table | target descendant
+PRESERVED: ::before change float none on inline grid in block table | following sibling
+PRESERVED: ::before change float none on inline grid in block table | following sibling descendant
+STATS: ::before change float none on inline grid in block table | rebuilt [Box<SECTION>#DOM-parent]
+PASS: ::before change float none on inline grid in block table | incremental tree matches full rebuild
+PRESERVED: ::after change position inline-grid on block table in grid | fixture ancestor
+PRESERVED: ::after change position inline-grid on block table in grid | distant sibling
+PRESERVED: ::after change position inline-grid on block table in grid | distant sibling descendant
+PRESERVED: ::after change position inline-grid on block table in grid | DOM parent
+PRESERVED: ::after change position inline-grid on block table in grid | preceding sibling
+PRESERVED: ::after change position inline-grid on block table in grid | preceding sibling descendant
+RECREATED: ::after change position inline-grid on block table in grid | target
+RECREATED: ::after change position inline-grid on block table in grid | target descendant
+PRESERVED: ::after change position inline-grid on block table in grid | following sibling
+PRESERVED: ::after change position inline-grid on block table in grid | following sibling descendant
+STATS: ::after change position inline-grid on block table in grid | rebuilt [Box<SECTION>#DOM-parent]
+PASS: ::after change position inline-grid on block table in grid | incremental tree matches full rebuild
+PRESERVED: ::before create table-column on block flow list-item in table-column | fixture ancestor
+PRESERVED: ::before create table-column on block flow list-item in table-column | distant sibling
+PRESERVED: ::before create table-column on block flow list-item in table-column | distant sibling descendant
+PRESERVED: ::before create table-column on block flow list-item in table-column | DOM parent
+ABSENT: ::before create table-column on block flow list-item in table-column | preceding sibling
+ABSENT: ::before create table-column on block flow list-item in table-column | preceding sibling descendant
+ABSENT: ::before create table-column on block flow list-item in table-column | target
+ABSENT: ::before create table-column on block flow list-item in table-column | target descendant
+ABSENT: ::before create table-column on block flow list-item in table-column | following sibling
+ABSENT: ::before create table-column on block flow list-item in table-column | following sibling descendant
+STATS: ::before create table-column on block flow list-item in table-column | rebuilt []
+PASS: ::before create table-column on block flow list-item in table-column | incremental tree matches full rebuild
+PRESERVED: ::after change display block flow list-item on inline flow list-item in contents | fixture ancestor
+PRESERVED: ::after change display block flow list-item on inline flow list-item in contents | distant sibling
+PRESERVED: ::after change display block flow list-item on inline flow list-item in contents | distant sibling descendant
+ABSENT: ::after change display block flow list-item on inline flow list-item in contents | DOM parent
+PRESERVED: ::after change display block flow list-item on inline flow list-item in contents | preceding sibling
+PRESERVED: ::after change display block flow list-item on inline flow list-item in contents | preceding sibling descendant
+PRESERVED: ::after change display block flow list-item on inline flow list-item in contents | target
+PRESERVED: ::after change display block flow list-item on inline flow list-item in contents | target descendant
+PRESERVED: ::after change display block flow list-item on inline flow list-item in contents | following sibling
+PRESERVED: ::after change display block flow list-item on inline flow list-item in contents | following sibling descendant
+STATS: ::after change display block flow list-item on inline flow list-item in contents | rebuilt [ListItemBox<DIV>#scope-pseudo-target]
+PASS: ::after change display block flow list-item on inline flow list-item in contents | incremental tree matches full rebuild
+26 cases; 26 matched; 0 mismatched

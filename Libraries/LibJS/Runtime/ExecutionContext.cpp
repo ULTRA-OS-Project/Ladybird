@@ -1,142 +1,95 @@
 /*
- * Copyright (c) 2020-2026, Andreas Kling <andreas@ladybird.org>
- * Copyright (c) 2020-2021, Linus Groh <linusg@serenityos.org>
- * Copyright (c) 2022, Luke Wilde <lukew@serenityos.org>
- * Copyright (c) 2024-2025, Aliaksandr Kalenik <kalenik.aliaksandr@gmail.com>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
-#include <LibJS/Bytecode/Executable.h>
-#include <LibJS/Runtime/DeclarativeEnvironment.h>
+#include <LibGC/CompressedPointer.h>
+#include <LibJS/EmbeddingABIConversions.h>
 #include <LibJS/Runtime/ExecutionContext.h>
 #include <LibJS/Runtime/FunctionObject.h>
+#include <LibJS/Runtime/Shape.h>
 
 namespace JS {
 
-class ExecutionContextAllocator {
-public:
-    NonnullOwnPtr<ExecutionContext> allocate(u32 registers_and_locals_count, ReadonlySpan<Value> constants, u32 arguments_count)
-    {
-        auto tail_size = registers_and_locals_count + constants.size() + arguments_count;
+using namespace EmbeddingABI;
 
-        void* slot = nullptr;
-        if (tail_size <= 4 && !m_execution_contexts_with_4_tail.is_empty()) {
-            slot = m_execution_contexts_with_4_tail.take_last();
-        } else if (tail_size <= 16 && !m_execution_contexts_with_16_tail.is_empty()) {
-            slot = m_execution_contexts_with_16_tail.take_last();
-        } else if (tail_size <= 64 && !m_execution_contexts_with_64_tail.is_empty()) {
-            slot = m_execution_contexts_with_64_tail.take_last();
-        } else if (tail_size <= 128 && !m_execution_contexts_with_128_tail.is_empty()) {
-            slot = m_execution_contexts_with_128_tail.take_last();
-        } else if (tail_size <= 256 && !m_execution_contexts_with_256_tail.is_empty()) {
-            slot = m_execution_contexts_with_256_tail.take_last();
-        } else if (tail_size <= 512 && !m_execution_contexts_with_512_tail.is_empty()) {
-            slot = m_execution_contexts_with_512_tail.take_last();
-        }
+static JSExecutionContext const* execution_context_to_abi(ExecutionContext const& execution_context)
+{
+    return reinterpret_cast<JSExecutionContext const*>(&execution_context);
+}
 
-        if (slot) {
-            return adopt_own(*new (slot) ExecutionContext(registers_and_locals_count, constants, arguments_count));
-        }
-
-        auto tail_allocation_size = [tail_size] -> u32 {
-            if (tail_size <= 4)
-                return 4;
-            if (tail_size <= 16)
-                return 16;
-            if (tail_size <= 64)
-                return 64;
-            if (tail_size <= 128)
-                return 128;
-            if (tail_size <= 256)
-                return 256;
-            if (tail_size <= 512)
-                return 512;
-            return tail_size;
-        };
-
-        auto* memory = ::operator new(sizeof(ExecutionContext) + tail_allocation_size() * sizeof(Value));
-        return adopt_own(*::new (memory) ExecutionContext(registers_and_locals_count, constants, arguments_count));
-    }
-    void deallocate(void* ptr, u32 tail_size)
-    {
-        if (tail_size <= 4) {
-            m_execution_contexts_with_4_tail.append(ptr);
-        } else if (tail_size <= 16) {
-            m_execution_contexts_with_16_tail.append(ptr);
-        } else if (tail_size <= 64) {
-            m_execution_contexts_with_64_tail.append(ptr);
-        } else if (tail_size <= 128) {
-            m_execution_contexts_with_128_tail.append(ptr);
-        } else if (tail_size <= 256) {
-            m_execution_contexts_with_256_tail.append(ptr);
-        } else if (tail_size <= 512) {
-            m_execution_contexts_with_512_tail.append(ptr);
-        } else {
-            ::operator delete(ptr);
-        }
-    }
-
-private:
-    Vector<void*> m_execution_contexts_with_4_tail;
-    Vector<void*> m_execution_contexts_with_16_tail;
-    Vector<void*> m_execution_contexts_with_64_tail;
-    Vector<void*> m_execution_contexts_with_128_tail;
-    Vector<void*> m_execution_contexts_with_256_tail;
-    Vector<void*> m_execution_contexts_with_512_tail;
-};
-
-static NeverDestroyed<ExecutionContextAllocator> s_execution_context_allocator;
+static NonnullOwnPtr<ExecutionContext> adopt_execution_context_from_abi(JSExecutionContext* execution_context)
+{
+    VERIFY(execution_context);
+    return adopt_own(*reinterpret_cast<ExecutionContext*>(execution_context));
+}
 
 NonnullOwnPtr<ExecutionContext> ExecutionContext::create(u32 registers_and_locals_count, ReadonlySpan<Value> constants, u32 arguments_count)
 {
-    return s_execution_context_allocator->allocate(registers_and_locals_count, constants, arguments_count);
-}
-
-void ExecutionContext::operator delete(void* ptr)
-{
-    auto const* execution_context = static_cast<ExecutionContext const*>(ptr);
-    s_execution_context_allocator->deallocate(ptr, execution_context->registers_and_constants_and_locals_and_arguments_count);
+    return adopt_execution_context_from_abi(js_execution_context_create(registers_and_locals_count, constants.size(), arguments_count));
 }
 
 NonnullOwnPtr<ExecutionContext> ExecutionContext::copy() const
 {
-    // NB: We pass the entire non-argument count as registers_and_locals_count with 0 constants.
-    //     This means all slots get initialized to empty, but we immediately overwrite them below.
-    auto copy = create(registers_and_constants_and_locals_and_arguments_count - argument_count, ReadonlySpan<Value> {}, argument_count);
-    copy->function = function;
-    copy->realm = realm;
-    copy->script_or_module = script_or_module;
-    copy->lexical_environment = lexical_environment;
-    copy->variable_environment = variable_environment;
-    copy->private_environment = private_environment;
-    copy->program_counter = program_counter;
-    copy->yield_continuation = yield_continuation;
-    copy->yield_is_await = yield_is_await;
-    copy->yield_value_is_iterator_result = yield_value_is_iterator_result;
-    copy->caller_is_construct = caller_is_construct;
-    copy->this_value = this_value;
-    copy->executable = executable;
-    copy->passed_argument_count = passed_argument_count;
-    copy->registers_and_constants_and_locals_and_arguments_count = registers_and_constants_and_locals_and_arguments_count;
-    for (size_t i = 0; i < registers_and_constants_and_locals_and_arguments_count; ++i)
-        copy->registers_and_constants_and_locals_and_arguments()[i] = registers_and_constants_and_locals_and_arguments()[i];
-    copy->argument_count = argument_count;
-    return copy;
+    return adopt_execution_context_from_abi(js_execution_context_copy(execution_context_to_abi(*this)));
 }
 
-void ExecutionContext::visit_edges(Cell::Visitor& visitor)
+void ExecutionContext::operator delete(void* execution_context)
 {
-    visitor.visit(function);
-    visitor.visit(realm);
-    visitor.visit(variable_environment);
-    visitor.visit(lexical_environment);
-    visitor.visit(private_environment);
-    visitor.visit(this_value);
-    visitor.visit(executable);
-    visitor.visit(registers_and_constants_and_locals_and_arguments_span());
-    visitor.visit(script_or_module);
+    js_execution_context_destroy(static_cast<JSExecutionContext*>(execution_context));
+}
+
+void ExecutionContext::visit_edges(GC::Cell::Visitor& visitor)
+{
+    js_execution_context_visit(execution_context_to_abi(*this), reinterpret_cast<GCVisitor*>(&visitor));
+}
+
+SourceCode const* ExecutionContext::source_code() const
+{
+    return reinterpret_cast<SourceCode const*>(js_source_code_of_execution_context(execution_context_to_abi(*this)));
+}
+
+GC::Ptr<Realm> ExecutionContext::realm_of_function() const
+{
+    // NB: An ECMAScript function runs in the realm of its shape.
+    if (function->is_ecmascript_function_object())
+        return &function->shape().realm();
+    return cell_from_abi<Realm>(js_execution_context_realm(execution_context_to_abi(*this)));
+}
+
+void ExecutionContext::set_realm(GC::Ptr<Realm> realm)
+{
+    // NB: The VM reads the realm of a context when it starts running.
+    VERIFY(!function);
+    realm_without_function = realm;
+}
+
+ScriptOrModule ExecutionContext::script_or_module_of_function() const
+{
+    // NB: Only ECMAScript functions have a [[ScriptOrModule]], which their shared data holds.
+    if (!function->is_ecmascript_function_object())
+        return Empty {};
+    auto const* function_bytes = reinterpret_cast<u8 const*>(function.ptr());
+    static_assert(JS_LAYOUT_ECMASCRIPT_FUNCTION_OBJECT_SHARED_DATA_SIZE == sizeof(u32));
+    u32 compressed_shared_data;
+    __builtin_memcpy(&compressed_shared_data, function_bytes + JS_LAYOUT_ECMASCRIPT_FUNCTION_OBJECT_SHARED_DATA_OFFSET, sizeof(compressed_shared_data));
+    auto const* shared_data_bytes = reinterpret_cast<u8 const*>(GC::decompress_nonnull(compressed_shared_data));
+    static_assert(JS_LAYOUT_SHARED_FUNCTION_INSTANCE_DATA_SCRIPT_OR_MODULE_SIZE == sizeof(ScriptOrModule));
+    ScriptOrModule script_or_module;
+    __builtin_memcpy(&script_or_module, shared_data_bytes + JS_LAYOUT_SHARED_FUNCTION_INSTANCE_DATA_SCRIPT_OR_MODULE_OFFSET, sizeof(script_or_module));
+    return script_or_module;
+}
+
+void ExecutionContext::set_script_or_module(ScriptOrModule script_or_module)
+{
+    VERIFY(!function);
+    script_or_module_without_function = script_or_module;
+}
+
+Utf16FlyString ExecutionContext::function_name() const
+{
+    return owned_utf16_string_from_abi(js_execution_context_function_name(execution_context_to_abi(*this)));
 }
 
 }

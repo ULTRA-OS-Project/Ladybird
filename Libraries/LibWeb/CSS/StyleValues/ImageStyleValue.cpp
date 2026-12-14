@@ -7,77 +7,87 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/AnyOf.h>
+#include <AK/Diagnostics.h>
 #include <LibGC/Weak.h>
-#include <LibGfx/DecodedImageFrame.h>
-#include <LibWeb/CSS/CSSStyleSheet.h>
 #include <LibWeb/CSS/Fetch.h>
+#include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/CSS/StyleValues/ImageStyleValue.h>
 #include <LibWeb/CSS/StyleValues/URLStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOMURL/DOMURL.h>
-#include <LibWeb/HTML/AnimatedBitmapDecodedImageData.h>
-#include <LibWeb/HTML/BitmapDecodedImageData.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/PotentialCORSRequest.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
-#include <LibWeb/Painting/DisplayListRecorder.h>
-#include <LibWeb/Painting/DisplayListRecordingContext.h>
 
 namespace Web::CSS {
 
-StyleValueFFI::StyleValueData const* ImageStyleValue::make_image_url_data(URL const& url)
+StyleValueFFI::StyleValueData const* ImageStyleValue::make_image_url_data(URL const& url, Optional<::URL::URL> const& style_resource_base_url)
 {
-    // The Rust allocation takes ownership of one leaked reference to each retained string.
+    // Rust copies the borrowed URL text and takes ownership of each modifier string.
     auto modifiers = retain_url_modifiers_for_rust(url);
-    auto url_string = url.url();
-    auto url_bytes = url_string.bytes();
-    return StyleValueFFI::rust_style_value_create_image(url_string.to_raw_leaked(), url_bytes.data(), url_bytes.size(), to_underlying(url.type()), modifiers.data(), modifiers.size());
+    Utf16View url_string = url.url();
+    auto resource_base_url = style_resource_base_url.has_value() ? style_resource_base_url->to_string() : String {};
+    auto resource_base_url_bytes = resource_base_url.bytes();
+    return StyleValueFFI::rust_style_value_create_image(
+        { url_string.has_latin1_storage() ? url_string.latin1_span().data() : nullptr,
+            url_string.has_latin1_storage() ? nullptr : reinterpret_cast<u16 const*>(url_string.utf16_span().data()), url_string.length_in_code_units() },
+        to_underlying(url.type()), modifiers.data(), modifiers.size(),
+        { resource_base_url_bytes.data(), nullptr, resource_base_url_bytes.size() }, style_resource_base_url.has_value());
 }
 
 URL ImageStyleValue::url_value() const
 {
-    auto const& data = m_value->image;
+    auto const& data = *m_value->image._0;
     return url_from_rust_data(data.url, data.url_type, data.url_modifiers);
 }
 
-ImageStyleValueResource::ImageStyleValueResource(GC::Ref<HTML::SharedResourceRequest> request, GC::Ref<DOM::Document> const& document)
-    : m_resource_request(move(request))
+ImageStyleValueResource::ImageStyleValueResource(ImageStyleValueResourceKey key, GC::Ref<HTML::SharedResourceRequest> request, GC::Ref<DOM::Document> const& document)
+    : m_key(move(key))
+    , m_resource_request(move(request))
 {
     m_resource_request->add_callbacks(
-        [weak_document = GC::Weak(document), url = m_resource_request->url()] {
+        GC::create_function(GC::Heap::the(), GC::captures(GC::Weak(document), m_key), [](auto& weak_document, auto& key) {
             // FIXME: Can we directly access the resource (i.e. this) here instead of looking it up in the document?
             if (auto document = weak_document.ptr()) {
-                if (auto* resource = document->css_image_resource(url))
+                if (auto* resource = document->css_image_resource(key))
                     resource->on_decoded_image_data_loaded();
             }
-        },
+        }),
         nullptr);
 }
 
 ImageStyleValueResource::~ImageStyleValueResource()
 {
-    VERIFY(m_image_style_values.is_empty());
+    // Registrations are only left behind by clients that were collected along with our document, which then destroys
+    // us. See ImageStyleValue::unregister_client().
     unregister_with_decoded_image_data_if_needed();
 }
 
-void ImageStyleValueResource::visit_edges(JS::Cell::Visitor& visitor)
+void ImageStyleValueResource::visit_edges(GC::Cell::Visitor& visitor)
 {
     visitor.visit(m_resource_request);
 }
 
 void ImageStyleValueResource::register_image_style_value(ImageStyleValue const& image_style_value)
 {
-    m_image_style_values.set(&image_style_value);
+    ++m_registration_counts_by_image_style_value.ensure(&image_style_value);
     register_with_decoded_image_data_if_needed();
 }
 
 void ImageStyleValueResource::unregister_image_style_value(ImageStyleValue const& image_style_value)
 {
-    m_image_style_values.remove(&image_style_value);
-    if (m_image_style_values.is_empty())
+    auto it = m_registration_counts_by_image_style_value.find(&image_style_value);
+    VERIFY(it != m_registration_counts_by_image_style_value.end());
+    if (--it->value == 0)
+        m_registration_counts_by_image_style_value.remove(it);
+    if (m_registration_counts_by_image_style_value.is_empty())
         unregister_with_decoded_image_data_if_needed();
+}
+
+bool ImageStyleValueResource::fetch_was_stopped() const
+{
+    return m_resource_request->is_stopped();
 }
 
 GC::Ptr<HTML::DecodedImageData> ImageStyleValueResource::decoded_image_data() const
@@ -88,14 +98,37 @@ GC::Ptr<HTML::DecodedImageData> ImageStyleValueResource::decoded_image_data() co
 void ImageStyleValueResource::on_decoded_image_data_loaded()
 {
     notify_image_style_values_did_update();
-    if (!m_image_style_values.is_empty())
+    if (!m_registration_counts_by_image_style_value.is_empty())
         register_with_decoded_image_data_if_needed();
 }
 
 void ImageStyleValueResource::notify_image_style_values_did_update()
 {
-    for (auto const* image_style_value : m_image_style_values)
-        image_style_value->notify_clients_did_update();
+    for (auto const& registration : m_registration_counts_by_image_style_value)
+        registration.key->notify_clients_did_update();
+}
+
+static HashMap<StyleValueFFI::StyleValueData const*, ImageStyleValue const*>& facades_by_rust_style_value_data()
+{
+    // NB: A facade is not thread safe, so each thread has its own. Two agents that see the same data get a facade each.
+    using Facades = HashMap<StyleValueFFI::StyleValueData const*, ImageStyleValue const*>;
+    // NB: Free what this thread kept when it exits.
+#ifdef AK_COMPILER_CLANG
+    AK_IGNORE_DIAGNOSTIC("-Wexit-time-destructors", static thread_local Facades facades)
+#else
+    static thread_local Facades facades;
+#endif
+    return facades;
+}
+
+ValueComparingNonnullRefPtr<ImageStyleValue const> ImageStyleValue::adopt_rust_style_value_data(StyleValueFFI::StyleValueData const* data)
+{
+    if (auto facade = facades_by_rust_style_value_data().get(data); facade.has_value()) {
+        // The transferred reference duplicates the one the shared facade already holds.
+        StyleValueFFI::rust_style_value_release(data);
+        return **facade;
+    }
+    return adopt_ref(*new (nothrow) ImageStyleValue(data));
 }
 
 ValueComparingNonnullRefPtr<ImageStyleValue const> ImageStyleValue::create(URL const& url)
@@ -114,20 +147,40 @@ ValueComparingNonnullRefPtr<ImageStyleValue const> ImageStyleValue::create(::URL
 }
 
 ImageStyleValue::ImageStyleValue(URL const& url, Optional<::URL::URL> style_resource_base_url)
-    : AbstractImageStyleValue(Type::Image, make_image_url_data(url))
+    : AbstractImageStyleValue(Type::Image, make_image_url_data(url, style_resource_base_url))
     , m_style_resource_base_url(move(style_resource_base_url))
 {
+    facades_by_rust_style_value_data().set(m_value.data(), this);
 }
 
 ImageStyleValue::ImageStyleValue(StyleValueFFI::StyleValueData const* data)
     : AbstractImageStyleValue(Type::Image, data)
 {
+    auto const& context = data->image._0->resource_context;
+    if (context.has_base_url)
+        m_style_resource_base_url = DOMURL::parse(url_text_from_rust_data(context.base_url));
+    if (context.has_parent_style_sheet_origin_clean)
+        m_parent_style_sheet_origin_clean = context.parent_style_sheet_origin_clean;
+    m_should_absolutize_url_for_computed_value = context.should_absolutize_url_for_computed_value;
+    facades_by_rust_style_value_data().set(m_value.data(), this);
 }
 
-ImageStyleValue::~ImageStyleValue() = default;
+ImageStyleValue::~ImageStyleValue()
+{
+    auto& facades = facades_by_rust_style_value_data();
+    if (auto it = facades.find(m_value.data()); it != facades.end() && it->value == this)
+        facades.remove(it);
+}
 
 GC::Ptr<HTML::SharedResourceRequest> ImageStyleValue::fetch_image(DOM::Document& document) const
 {
+    auto resolved_url = this->resolved_url(document);
+    if (!resolved_url.has_value())
+        return {};
+    // NB: Match the resource key while preserving URL modifiers and the stylesheet's referrer context.
+    auto original_url = url_value();
+    URL request_url { resolved_url->to_string(), original_url.type(), original_url.request_url_modifiers() };
+
     RuleOrDeclaration rule_or_declaration {
         .environment_settings_object = document.relevant_settings_object(),
         .value = RuleOrDeclaration::Rule {},
@@ -135,179 +188,49 @@ GC::Ptr<HTML::SharedResourceRequest> ImageStyleValue::fetch_image(DOM::Document&
         .parent_style_sheet_origin_clean = m_parent_style_sheet_origin_clean,
     };
 
-    return fetch_an_external_image_for_a_stylesheet(url_value(), rule_or_declaration, document);
+    return fetch_an_external_image_for_a_stylesheet(request_url, rule_or_declaration, document);
 }
 
 void ImageStyleValue::load_any_resources(DOM::Document& document)
 {
+    // NB: Prefetching for inactive documents would load images merely from parsing or cloning declarations. If these
+    //     declarations are later rendered in an active document, register_client() will fetch their images then.
+    if (!document.is_fully_active())
+        return;
+
+    if (resource_registered_by_clients(document))
+        return;
+    if (auto key = resource_key(document); key.has_value() && document.css_image_resource_for_new_user(*key))
+        return;
     fetch_image(document);
 }
 
-void ImageStyleValue::serialize(StringBuilder& builder, SerializationMode) const
+ImageStyleValueResource* ImageStyleValue::resource_registered_by_clients(DOM::Document const& document) const
 {
-    builder.append(url_value().to_string());
+    for (auto const* client : m_clients) {
+        if (client->m_resource && client->document().ptr() == &document)
+            return client->m_resource;
+    }
+    return nullptr;
 }
 
-bool ImageStyleValue::equals(StyleValue const& other) const
+void ImageStyleValue::set_style_sheet(StyleSheetState* style_sheet)
 {
-    if (type() != other.type())
-        return false;
-    return url_value() == other.as_image().url_value();
-}
-
-Optional<CSSPixels> ImageStyleValue::natural_width(DOM::Document const& document) const
-{
-    if (auto image_data = this->image_data(document))
-        return image_data->intrinsic_width();
-    return {};
-}
-
-Optional<CSSPixels> ImageStyleValue::natural_height(DOM::Document const& document) const
-{
-    if (auto image_data = this->image_data(document))
-        return image_data->intrinsic_height();
-    return {};
-}
-
-Optional<CSSPixelFraction> ImageStyleValue::natural_aspect_ratio(DOM::Document const& document) const
-{
-    if (auto image_data = this->image_data(document))
-        return image_data->intrinsic_aspect_ratio();
-    return {};
-}
-
-bool ImageStyleValue::is_paintable(DOM::Document const& document) const
-{
-    return image_data(document);
-}
-
-void ImageStyleValue::paint(DisplayListRecordingContext& context, DOM::Document const& document, DevicePixelRect const& dest_rect, CSS::ImageRendering image_rendering, PreferredColorScheme color_scheme) const
-{
-    auto image_data = this->image_data(document);
-    if (!image_data)
-        return;
-
-    auto dest_int_rect = dest_rect.to_type<int>();
-    image_data->paint(context, dest_int_rect, image_rendering, color_scheme);
-}
-
-Optional<Painting::DisplayListResource> ImageStyleValue::record_display_list(DisplayListRecordingContext& context, DOM::Document const& document, DevicePixelRect const& dest_rect, PreferredColorScheme color_scheme) const
-{
-    auto image_data = this->image_data(document);
-    if (!image_data)
-        return {};
-
-    return image_data->record_display_list(dest_rect.size().to_type<int>(), color_scheme, context.display_list_recorder().resource_storage());
-}
-
-Optional<Gfx::DecodedImageFrame> ImageStyleValue::current_frame(DOM::Document const& document, DevicePixelRect const& dest_rect) const
-{
-    if (auto image_data = this->image_data(document))
-        return image_data->current_frame(dest_rect.size().to_type<int>());
-    return {};
-}
-
-GC::Ptr<HTML::DecodedImageData> ImageStyleValue::image_data(DOM::Document const& document) const
-{
-    auto resolved_url = this->resolved_url(document);
-    if (!resolved_url.has_value())
-        return nullptr;
-
-    auto const* resource = document.css_image_resource(*resolved_url);
-
-    // NB: We should have registered a client for this before now which ensures a resource exists if we have a valid
-    //     resolved URL.
-    VERIFY(resource);
-
-    return resource->decoded_image_data();
-}
-
-Optional<Gfx::Color> ImageStyleValue::color_if_single_pixel_bitmap(DOM::Document const& document) const
-{
-    auto image_data = this->image_data(document);
-    if (!image_data)
-        return {};
-
-    if (!is<HTML::BitmapDecodedImageData>(*image_data) && !is<HTML::AnimatedBitmapDecodedImageData>(*image_data))
-        return {};
-
-    auto decoded_frame = image_data->current_frame();
-    if (!decoded_frame.has_value())
-        return {};
-
-    auto const& bitmap = decoded_frame->bitmap();
-    if (bitmap.width() == 1 && bitmap.height() == 1)
-        return bitmap.get_pixel(0, 0);
-
-    return {};
-}
-
-void ImageStyleValue::set_style_sheet(GC::Ptr<CSSStyleSheet> style_sheet)
-{
-
     m_style_resource_base_url.clear();
+    m_resolved_url.clear();
     m_parent_style_sheet_origin_clean.clear();
     m_should_absolutize_url_for_computed_value = false;
 
-    if (style_sheet) {
+    if (style_sheet)
         update_style_sheet_resource_context(*style_sheet);
-        style_sheet->register_pending_image_value(*this);
-    }
 }
 
-void ImageStyleValue::update_style_sheet_resource_context(CSSStyleSheet const& style_sheet)
+void ImageStyleValue::update_style_sheet_resource_context(StyleSheetState const& style_sheet)
 {
-    m_style_resource_base_url = style_sheet.base_url()
-                                    .value_or_lazy_evaluated_optional([&]() { return style_sheet.location(); })
-                                    .value_or_lazy_evaluated_optional([&]() -> Optional<::URL::URL> {
-                                        if (auto document = style_sheet.owning_document())
-                                            return HTML::relevant_settings_object(*document).api_base_url();
-                                        return {};
-                                    });
+    m_style_resource_base_url = style_sheet.style_resource_base_url();
+    m_resolved_url.clear();
     m_parent_style_sheet_origin_clean = style_sheet.is_origin_clean();
     m_should_absolutize_url_for_computed_value = true;
-}
-
-ValueComparingNonnullRefPtr<StyleValue const> ImageStyleValue::absolutized(ComputationContext const& context) const
-{
-    // NB: Materialize the URL once; rebuilding it per use re-marshals the string and modifier list each time.
-    auto url_value = this->url_value();
-
-    if (url_value.url().is_empty())
-        return *this;
-
-    // FIXME: The spec has been updated to handle this better. The computation of the base URL here is roughly based on:
-    //        https://drafts.csswg.org/css-values-4/#style-resource-base-url
-    //        https://github.com/w3c/csswg-drafts/pull/12261
-    auto base_url = m_style_resource_base_url;
-    if (!base_url.has_value() && context.abstract_element.has_value())
-        base_url = context.abstract_element->document().base_url();
-
-    if (base_url.has_value()) {
-        if (m_should_absolutize_url_for_computed_value) {
-            if (DOMURL::parse_from_byte_string(url_value.url().bytes_as_string_view()).has_value()) {
-                auto absolutized_image = adopt_ref(*new (nothrow) ImageStyleValue(url_value, *base_url));
-                absolutized_image->m_parent_style_sheet_origin_clean = m_parent_style_sheet_origin_clean;
-                absolutized_image->m_should_absolutize_url_for_computed_value = true;
-                return absolutized_image;
-            }
-
-            if (auto resolved_url = DOMURL::parse_from_byte_string(url_value.url().bytes_as_string_view(), *base_url); resolved_url.has_value()) {
-                auto absolutized_image = adopt_ref(*new (nothrow) ImageStyleValue(URL { resolved_url->to_string(), url_value.type(), url_value.request_url_modifiers() }, *base_url));
-                absolutized_image->m_parent_style_sheet_origin_clean = m_parent_style_sheet_origin_clean;
-                absolutized_image->m_should_absolutize_url_for_computed_value = true;
-                return absolutized_image;
-            }
-
-            return *this;
-        }
-
-        auto absolutized_image = adopt_ref(*new (nothrow) ImageStyleValue(url_value, *base_url));
-        absolutized_image->m_parent_style_sheet_origin_clean = m_parent_style_sheet_origin_clean;
-        return absolutized_image;
-    }
-
-    return *this;
 }
 
 void ImageStyleValue::register_client(Client& client) const
@@ -318,53 +241,46 @@ void ImageStyleValue::register_client(Client& client) const
     if (!document)
         return;
 
-    auto resolved_url = this->resolved_url(*document);
-    if (!resolved_url.has_value())
-        return;
+    auto* resource = resource_registered_by_clients(*document);
+    if (!resource) {
+        auto key = resource_key(*document);
+        if (!key.has_value())
+            return;
 
-    // NB: Store the resolved URL so that we can unregister from the resource later even if the document's base URL
-    //     changes in the interim.
-    client.m_registered_url = *resolved_url;
+        resource = document->css_image_resource_for_new_user(*key);
+        if (!resource) {
+            auto resource_request = fetch_image(*document);
 
-    GC::Ptr<CSS::ImageStyleValueResource> resource;
+            // NB: This can only fail if the URL is invalid or ResourceLoader is not initialized, neither of which should be
+            //     the case here.
+            VERIFY(resource_request);
 
-    if (auto* existing_resource = document->css_image_resource(*resolved_url)) {
-        resource = existing_resource;
-    } else {
-        auto resource_request = fetch_image(*document);
-
-        // NB: This can only fail if the URL is invalid or ResourceLoader is not initialized, neither of which should be
-        //     the case here.
-        VERIFY(resource_request);
-
-        resource = document->create_css_image_resource(*resource_request);
+            resource = &document->create_css_image_resource(key.release_value(), *resource_request);
+        }
     }
 
     resource->register_image_style_value(*this);
+    client.m_resource = resource;
 }
 
 void ImageStyleValue::unregister_client(Client& client) const
 {
-    auto document = client.document();
-    auto registered_url = move(client.m_registered_url);
-    client.m_registered_url.clear();
-
     auto did_remove = m_clients.remove(&client);
     VERIFY(did_remove);
 
-    if (!document || !registered_url.has_value())
+    auto* resource = exchange(client.m_resource, nullptr);
+    if (!resource)
         return;
 
-    if (any_of(m_clients, [&](auto const* remaining_client) {
-            return remaining_client->document() == document
-                && remaining_client->m_registered_url.has_value()
-                && *remaining_client->m_registered_url == *registered_url;
-        }))
+    // The document owns the resource. A client only loses its document when the document is collected, which destroys
+    // the resource along with any registrations that are left.
+    auto document = client.document();
+    if (!document)
         return;
 
-    if (auto* resource = document->css_image_resource(*registered_url))
-        resource->unregister_image_style_value(*this);
-    document->remove_css_image_resource_if_unused(*registered_url);
+    resource->unregister_image_style_value(*this);
+    if (resource->can_be_removed())
+        document->note_css_image_resource_unused(resource->key());
 }
 
 void ImageStyleValue::notify_clients_did_update() const
@@ -375,11 +291,34 @@ void ImageStyleValue::notify_clients_did_update() const
 
 Optional<::URL::URL> ImageStyleValue::resolved_url(DOM::Document const& document) const
 {
-    auto url = url_value().url();
+    if (m_resolved_url.has_value())
+        return m_resolved_url;
+
+    auto url = url_text_from_rust_data(m_value->image._0->url);
     if (url.is_empty())
         return {};
 
-    return DOMURL::parse_from_byte_string(url.bytes_as_string_view(), style_resource_base_url(document));
+    // https://drafts.csswg.org/css-values-4/#local-urls
+    // NB: A fragment-only image reference follows the document URL rather than a stylesheet or base element.
+    if (url.starts_with(u'#'))
+        return DOMURL::parse(url, document.url());
+    auto resolved_url = DOMURL::parse(url, style_resource_base_url(document));
+    // A value without a base URL of its own follows the document's base URL as that changes.
+    if (m_style_resource_base_url.has_value())
+        m_resolved_url = resolved_url;
+    return resolved_url;
+}
+
+Optional<ImageStyleValueResourceKey> ImageStyleValue::resource_key(DOM::Document const& document) const
+{
+    auto resolved_url = this->resolved_url(document);
+    if (!resolved_url.has_value())
+        return {};
+
+    // OPTIMIZATION: Most url() values have no request modifiers, so don't rebuild the URL value for those.
+    if (m_value->image._0->url_modifiers.length == 0)
+        return ImageStyleValueResourceKey { .url = resolved_url.release_value(), .cross_origin = {}, .integrity = {}, .referrer_policy = {} };
+    return ImageStyleValueResourceKey::create(resolved_url.release_value(), url_value());
 }
 
 ::URL::URL ImageStyleValue::style_resource_base_url(DOM::Document const& document) const
@@ -403,6 +342,13 @@ ImageStyleValue::Client::~Client()
 void ImageStyleValue::Client::image_style_value_finalize()
 {
     m_image_style_value.unregister_client(*this);
+}
+
+GC::Ptr<HTML::DecodedImageData> ImageStyleValue::Client::decoded_image_data() const
+{
+    if (!m_resource)
+        return nullptr;
+    return m_resource->decoded_image_data();
 }
 
 }

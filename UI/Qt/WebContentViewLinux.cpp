@@ -8,11 +8,22 @@
 #include <vulkan/vulkan.h>
 // clang-format on
 
+#include <AK/AnyOf.h>
 #include <AK/Math.h>
+#include <AK/NeverDestroyed.h>
 #include <AK/Optional.h>
+#include <AK/Vector.h>
+#include <AK/kmalloc.h>
 #include <LibGfx/SharedImageBuffer.h>
+#include <LibGfx/VulkanContext.h>
+#include <LibGfx/VulkanImage.h>
+#include <LibWebView/Application.h>
 #include <UI/Qt/NativeWindowContainer.h>
 #include <UI/Qt/WebContentView.h>
+#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
+#    include <UI/Qt/WaylandGpu.h>
+#    include <UI/Qt/WaylandPageSurface.h>
+#endif
 
 #include <QByteArrayList>
 #include <QCursor>
@@ -23,8 +34,10 @@
 #include <QVulkanInstance>
 #include <QVulkanWindow>
 #include <QWidget>
+#include <fcntl.h>
 #include <libdrm/drm_fourcc.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 namespace Ladybird {
@@ -65,21 +78,161 @@ static QVulkanInstance* vulkan_instance()
     return instance;
 }
 
-#include <WebContentViewLinuxFragShader.h>
-#include <WebContentViewLinuxVertShader.h>
+struct PresentationGpu {
+    int physical_device_index { 0 };
+    Gfx::GpuDeviceIdentity identity;
+    // The layouts the window system can import frames in, or empty if it does not say.
+    Vector<u64> drm_format_modifiers;
+};
 
-static Optional<u32> find_memory_type_index(VkPhysicalDevice physical_device, u32 memory_type_bits)
+struct PresentationDrmDevice {
+    dev_t device { 0 };
+    Vector<u64> drm_format_modifiers;
+};
+
+static bool device_has_extension(VkPhysicalDevice physical_device, char const* extension_name)
 {
-    VkPhysicalDeviceMemoryProperties memory_properties;
-    vkGetPhysicalDeviceMemoryProperties(physical_device, &memory_properties);
+    u32 extension_count = 0;
+    vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &extension_count, nullptr);
+    Vector<VkExtensionProperties> extensions;
+    extensions.resize(extension_count);
+    vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &extension_count, extensions.data());
+    return any_of(extensions, [&](auto const& extension) {
+        return strcmp(extension.extensionName, extension_name) == 0;
+    });
+}
 
-    for (u32 i = 0; i < memory_properties.memoryTypeCount; ++i) {
-        if (memory_type_bits & (1u << i))
-            return i;
+// The DRM device that the window system presents on. When it does not say, as on X11, LADYBIRD_RENDER_DEVICE can name
+// one. A device that the window system does not present on would have to copy every frame over to it, which not
+// every driver can do, so the window system's own answer always wins.
+static Optional<PresentationDrmDevice> presentation_drm_device()
+{
+#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
+    if (auto device = wayland_compositor_main_device(); device.has_value())
+        return PresentationDrmDevice { .device = device->device, .drm_format_modifiers = move(device->xrgb8888_modifiers) };
+#endif
+    if (auto const* path = getenv("LADYBIRD_RENDER_DEVICE"); path && *path) {
+        struct stat device_stat;
+        if (stat(path, &device_stat) < 0 || !S_ISCHR(device_stat.st_mode)) {
+            warnln("LADYBIRD_RENDER_DEVICE does not name a device: {}", path);
+            return {};
+        }
+        return PresentationDrmDevice { .device = device_stat.st_rdev, .drm_format_modifiers = {} };
     }
-
     return {};
 }
+
+// The GPU that the window system presents on. Painting there too spares each frame a copy from one GPU to another, and
+// a hybrid laptop its discrete GPU's power while that GPU has nothing else to do.
+static Optional<PresentationGpu> const& presentation_gpu()
+{
+    static NeverDestroyed<Optional<PresentationGpu>> presentation_gpu = []() -> Optional<PresentationGpu> {
+        auto main_device = presentation_drm_device();
+        if (!main_device.has_value())
+            return {};
+
+        auto* instance = vulkan_instance();
+        if (!instance || instance->apiVersion() < QVersionNumber(1, 1))
+            return {};
+
+        u32 physical_device_count = 0;
+        vkEnumeratePhysicalDevices(instance->vkInstance(), &physical_device_count, nullptr);
+        Vector<VkPhysicalDevice> physical_devices;
+        physical_devices.resize(physical_device_count);
+        vkEnumeratePhysicalDevices(instance->vkInstance(), &physical_device_count, physical_devices.data());
+
+        for (size_t i = 0; i < physical_devices.size(); ++i) {
+            auto* physical_device = physical_devices[i];
+            if (!device_has_extension(physical_device, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME))
+                continue;
+
+            VkPhysicalDeviceDrmPropertiesEXT drm_properties {};
+            drm_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 properties {};
+            properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            properties.pNext = &drm_properties;
+            vkGetPhysicalDeviceProperties2(physical_device, &properties);
+
+            // The device may be named by either of its nodes.
+            auto is_primary_node = drm_properties.hasPrimary && makedev(drm_properties.primaryMajor, drm_properties.primaryMinor) == main_device->device;
+            auto is_render_node = drm_properties.hasRender && makedev(drm_properties.renderMajor, drm_properties.renderMinor) == main_device->device;
+            if (is_primary_node || is_render_node) {
+                return PresentationGpu {
+                    .physical_device_index = static_cast<int>(i),
+                    .identity = Gfx::gpu_device_identity_of(physical_device),
+                    .drm_format_modifiers = main_device->drm_format_modifiers,
+                };
+            }
+        }
+        return {};
+    }();
+    return presentation_gpu.get();
+}
+
+Optional<Gfx::GpuDeviceIdentity> WebContentView::presentation_gpu_device()
+{
+    if (auto const& gpu = presentation_gpu(); gpu.has_value())
+        return gpu->identity;
+    return {};
+}
+
+Vector<u64> WebContentView::presentation_drm_format_modifiers()
+{
+    if (auto const& gpu = presentation_gpu(); gpu.has_value())
+        return gpu->drm_format_modifiers;
+    return {};
+}
+
+// A device of our own to read frames back from GPU memory with, since a view's window has no device while it is hidden.
+static Gfx::VulkanContext const* readback_vulkan_context()
+{
+    static NeverDestroyed<Optional<Gfx::VulkanContext>> context = []() -> Optional<Gfx::VulkanContext> {
+        auto context = Gfx::create_vulkan_context(WebContentView::presentation_gpu_device());
+        if (context.is_error()) {
+            dbgln("Unable to create a Vulkan context to read frames back with: {}", context.error());
+            return {};
+        }
+        return context.release_value();
+    }();
+    return context->has_value() ? &context->value() : nullptr;
+}
+
+RefPtr<Gfx::Bitmap const> WebContentView::cpu_bitmap_to_paint(Paintable const& paintable) const
+{
+    // NB: Qt repaints this widget at every step of a resize. While the page's window covers the widget, nobody sees
+    //     what it paints, and painting the frame there would be slow: from GPU memory it has to be read back, and a
+    //     linear frame is mapped from memory that is slow to read.
+    QRect visible_frame { 0, 0, paintable.bitmap_size.width(), paintable.bitmap_size.height() };
+    visible_frame &= QRect { QPoint { 0, 0 }, size() * device_pixel_ratio() };
+    if (visible_frame.isEmpty() || rect_covered_by_page_window().contains(visible_frame))
+        return {};
+    return cpu_bitmap_of(paintable);
+}
+
+RefPtr<Gfx::Bitmap const> WebContentView::cpu_bitmap_of(Paintable const& paintable) const
+{
+    if (auto bitmap = paintable.shared_image_buffer->bitmap_if_present())
+        return bitmap;
+
+    auto const* dmabuf = paintable.shared_image_buffer->linux_dmabuf_handle();
+    if (!dmabuf)
+        return {};
+    if (m_frame_read_from_gpu.shared_image_buffer == paintable.shared_image_buffer)
+        return m_frame_read_from_gpu.bitmap;
+
+    RefPtr<Gfx::Bitmap const> bitmap;
+    if (auto const* context = readback_vulkan_context()) {
+        if (auto result = Gfx::read_linux_dmabuf_into_bitmap(*context, *dmabuf); result.is_error())
+            dbgln("Unable to read a frame back from GPU memory: {}", result.error());
+        else
+            bitmap = result.release_value();
+    }
+    m_frame_read_from_gpu = { paintable.shared_image_buffer, bitmap };
+    return bitmap;
+}
+
+#include <WebContentViewLinuxFragShader.h>
+#include <WebContentViewLinuxVertShader.h>
 
 static VkFormat vk_format_from_drm_format(u32 drm_format)
 {
@@ -104,6 +257,8 @@ struct WebContentView::VulkanRenderer {
     };
 
     struct ImportedTexture {
+        AK_ALLOC_WITH_KMALLOC;
+
         VkDevice device { VK_NULL_HANDLE };
         VkDescriptorPool descriptor_pool { VK_NULL_HANDLE };
         DmaBufIdentity dmabuf_identity;
@@ -482,8 +637,11 @@ struct WebContentView::VulkanRenderer {
 
     static Optional<DmaBufIdentity> dmabuf_identity_for(Gfx::LinuxDmaBufHandle const& dmabuf)
     {
+        if (dmabuf.objects.size() != 1 || dmabuf.planes.size() != 1 || dmabuf.planes.first().offset != 0)
+            return {};
+
         struct stat statbuf {};
-        if (fstat(dmabuf.file.fd(), &statbuf) < 0)
+        if (fstat(dmabuf.objects.first().fd(), &statbuf) < 0)
             return {};
 
         return DmaBufIdentity {
@@ -491,7 +649,7 @@ struct WebContentView::VulkanRenderer {
             .inode = static_cast<u64>(statbuf.st_ino),
             .size = dmabuf.size,
             .drm_format = dmabuf.drm_format,
-            .pitch = dmabuf.pitch,
+            .pitch = dmabuf.planes.first().pitch,
             .modifier = dmabuf.modifier,
         };
     }
@@ -526,113 +684,26 @@ struct WebContentView::VulkanRenderer {
         return imported_texture_for(shared_image_buffer);
     }
 
+    // Whether the device can never import frames like this one, as opposed to failing to now.
+    bool cannot_import_frames_like(Gfx::SharedImageBuffer const& shared_image_buffer) const
+    {
+        auto const* dmabuf = shared_image_buffer.linux_dmabuf_handle();
+        if (!dmabuf)
+            return false;
+        auto vk_format = vk_format_from_drm_format(dmabuf->drm_format);
+        return vk_format == VK_FORMAT_UNDEFINED || !Gfx::can_import_dmabuf_image(physical_device, vk_format, dmabuf->modifier, VK_IMAGE_USAGE_SAMPLED_BIT);
+    }
+
     OwnPtr<ImportedTexture> import_texture(Gfx::LinuxDmaBufHandle const& dmabuf, DmaBufIdentity const& dmabuf_identity)
     {
         auto vk_format = vk_format_from_drm_format(dmabuf.drm_format);
-        if (vk_format == VK_FORMAT_UNDEFINED || dmabuf.modifier != DRM_FORMAT_MOD_LINEAR)
+        if (vk_format == VK_FORMAT_UNDEFINED)
             return {};
-
-        VkImageDrmFormatModifierListCreateInfoEXT modifier_list {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
-            .pNext = nullptr,
-            .drmFormatModifierCount = 1,
-            .pDrmFormatModifiers = &dmabuf.modifier,
-        };
-        VkExternalMemoryImageCreateInfo external_memory_image_info {
-            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
-            .pNext = &modifier_list,
-            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-        };
-        VkImageCreateInfo image_info {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-            .pNext = &external_memory_image_info,
-            .flags = 0,
-            .imageType = VK_IMAGE_TYPE_2D,
-            .format = vk_format,
-            .extent = {
-                .width = static_cast<u32>(dmabuf.size.width()),
-                .height = static_cast<u32>(dmabuf.size.height()),
-                .depth = 1,
-            },
-            .mipLevels = 1,
-            .arrayLayers = 1,
-            .samples = VK_SAMPLE_COUNT_1_BIT,
-            .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-            .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
-            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-            .queueFamilyIndexCount = 0,
-            .pQueueFamilyIndices = nullptr,
-            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        };
-
-        VkImage image { VK_NULL_HANDLE };
-        if (vkCreateImage(device, &image_info, nullptr, &image) != VK_SUCCESS)
+        auto imported = Gfx::import_linux_dmabuf_image(physical_device, device, get_memory_fd_properties, dmabuf, vk_format, VK_IMAGE_USAGE_SAMPLED_BIT);
+        if (imported.is_error())
             return {};
-
-        VkImageSubresource subresource { VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0 };
-        VkSubresourceLayout subresource_layout {};
-        vkGetImageSubresourceLayout(device, image, &subresource, &subresource_layout);
-        if (subresource_layout.rowPitch != dmabuf.pitch) {
-            vkDestroyImage(device, image, nullptr);
-            return {};
-        }
-
-        VkMemoryRequirements memory_requirements;
-        vkGetImageMemoryRequirements(device, image, &memory_requirements);
-
-        VkMemoryFdPropertiesKHR memory_fd_properties {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
-            .pNext = nullptr,
-            .memoryTypeBits = 0,
-        };
-        if (get_memory_fd_properties(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dmabuf.file.fd(), &memory_fd_properties) != VK_SUCCESS) {
-            vkDestroyImage(device, image, nullptr);
-            return {};
-        }
-
-        auto memory_type_index = find_memory_type_index(physical_device, memory_requirements.memoryTypeBits & memory_fd_properties.memoryTypeBits);
-        if (!memory_type_index.has_value()) {
-            vkDestroyImage(device, image, nullptr);
-            return {};
-        }
-
-        int imported_fd = dup(dmabuf.file.fd());
-        if (imported_fd < 0) {
-            vkDestroyImage(device, image, nullptr);
-            return {};
-        }
-
-        VkMemoryDedicatedAllocateInfo dedicated_allocate_info {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-            .pNext = nullptr,
-            .image = image,
-            .buffer = VK_NULL_HANDLE,
-        };
-        VkImportMemoryFdInfoKHR import_memory_fd_info {
-            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-            .pNext = &dedicated_allocate_info,
-            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-            .fd = imported_fd,
-        };
-        VkMemoryAllocateInfo memory_allocate_info {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .pNext = &import_memory_fd_info,
-            .allocationSize = memory_requirements.size,
-            .memoryTypeIndex = *memory_type_index,
-        };
-
-        VkDeviceMemory memory { VK_NULL_HANDLE };
-        if (vkAllocateMemory(device, &memory_allocate_info, nullptr, &memory) != VK_SUCCESS) {
-            ::close(imported_fd);
-            vkDestroyImage(device, image, nullptr);
-            return {};
-        }
-
-        if (vkBindImageMemory(device, image, memory, 0) != VK_SUCCESS) {
-            vkFreeMemory(device, memory, nullptr);
-            vkDestroyImage(device, image, nullptr);
-            return {};
-        }
+        auto image = imported.value().image;
+        auto memory = imported.value().memory;
 
         VkImageViewCreateInfo image_view_info {
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -708,7 +779,7 @@ struct WebContentView::VulkanRenderer {
         return imported_texture;
     }
 
-    bool render(VkCommandBuffer command_buffer, Gfx::SharedImageBuffer const& shared_image_buffer, Gfx::IntSize bitmap_size, QSize target_size)
+    bool render(VkCommandBuffer command_buffer, Gfx::SharedImageBuffer const& shared_image_buffer, Gfx::IntSize bitmap_size, QSize target_size, bool scale_to_fit)
     {
         auto* imported_texture = imported_texture_for(shared_image_buffer);
         if (!imported_texture)
@@ -717,22 +788,30 @@ struct WebContentView::VulkanRenderer {
         if (command_buffer == VK_NULL_HANDLE)
             return false;
 
-        auto content_width = min(bitmap_size.width(), target_size.width());
-        auto content_height = min(bitmap_size.height(), target_size.height());
+        auto content_limit = scale_to_fit ? imported_texture->size : Gfx::IntSize { target_size.width(), target_size.height() };
+        auto content_width = min(bitmap_size.width(), content_limit.width());
+        auto content_height = min(bitmap_size.height(), content_limit.height());
         if (content_width <= 0 || content_height <= 0)
             return false;
 
+        // The shader maps content pixels one-to-one onto the viewport, so scaling to fit shrinks the viewport to the
+        // fitted rect and makes the content its whole extent.
+        Gfx::IntRect viewport_rect { 0, 0, target_size.width(), target_size.height() };
+        if (scale_to_fit)
+            viewport_rect = rect_fitting_frame({ content_width, content_height }, viewport_rect.size());
+        auto quad_target_size = scale_to_fit ? Gfx::IntSize { content_width, content_height } : viewport_rect.size();
+
         PushConstants push_constants {
-            { static_cast<float>(target_size.width()), static_cast<float>(target_size.height()) },
+            { static_cast<float>(quad_target_size.width()), static_cast<float>(quad_target_size.height()) },
             { static_cast<float>(content_width), static_cast<float>(content_height) },
             { static_cast<float>(imported_texture->size.width()), static_cast<float>(imported_texture->size.height()) },
         };
 
         VkViewport viewport {
-            .x = 0.0f,
-            .y = 0.0f,
-            .width = static_cast<float>(target_size.width()),
-            .height = static_cast<float>(target_size.height()),
+            .x = static_cast<float>(viewport_rect.x()),
+            .y = static_cast<float>(viewport_rect.y()),
+            .width = static_cast<float>(viewport_rect.width()),
+            .height = static_cast<float>(viewport_rect.height()),
             .minDepth = 0.0f,
             .maxDepth = 1.0f,
         };
@@ -764,20 +843,46 @@ struct WebContentView::VulkanRenderer {
     size_t next_imported_texture_slot { 0 };
 };
 
+// Whether one of the queue families of the window's device can present to it.
+static bool can_present_to(QVulkanWindow& window)
+{
+    auto* physical_device = window.physicalDevice();
+    u32 queue_family_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &queue_family_count, nullptr);
+    for (u32 queue_family_index = 0; queue_family_index < queue_family_count; ++queue_family_index) {
+        if (window.vulkanInstance()->supportsPresent(physical_device, queue_family_index, &window))
+            return true;
+    }
+    return false;
+}
+
+// Whether the window system has refused to present the window of a view.
+static bool s_vulkan_windows_cannot_present { false };
+
 struct WebContentView::VulkanWindowRenderer final : public QVulkanWindowRenderer {
+    AK_ALLOC_WITH_KMALLOC;
+
     VulkanWindowRenderer(WebContentView& view, QVulkanWindow& window)
         : m_view(view)
         , m_window(window)
     {
     }
 
+    virtual void preInitResources() override
+    {
+        if (!can_present_to(m_window))
+            m_view.fall_back_from_vulkan_window();
+    }
+
     virtual void releaseSwapChainResources() override
     {
+        m_view.m_vulkan_window_supports_alpha_blending.clear();
         m_renderer.release_pipeline();
     }
 
     virtual void releaseResources() override
     {
+        m_view.m_vulkan_window_supports_alpha_blending.clear();
         m_renderer.release();
     }
 
@@ -794,6 +899,7 @@ struct WebContentView::VulkanWindowRenderer final : public QVulkanWindowRenderer
     virtual void startNextFrame() override
     {
         m_view.update_vulkan_alpha_blending_support();
+        auto content_serial = m_view.m_page_window_content_serial;
 
         auto command_buffer = m_window.currentCommandBuffer();
         auto target_size = m_window.swapChainImageSize();
@@ -808,8 +914,17 @@ struct WebContentView::VulkanWindowRenderer final : public QVulkanWindowRenderer
         auto paintable = m_view.current_paintable();
         bool can_render = paintable.has_value()
             && !paintable->bitmap_size.is_empty()
-            && m_renderer.prepare(m_window)
-            && m_renderer.can_render(*paintable->shared_image_buffer);
+            && m_renderer.prepare(m_window);
+        if (can_render && !m_renderer.can_render(*paintable->shared_image_buffer)) {
+            // NB: Reading every frame back from GPU memory would be slow, so a frame in a format or layout we cannot
+            //     import makes the Compositor share this view's frames as bitmaps instead. A frame kept from backing
+            //     stores that are gone may be from an old allocation, and says nothing about the frames to come.
+            if (!paintable->shared_image_buffer->bitmap_if_present() && paintable->bitmap_id >= 0 && m_renderer.cannot_import_frames_like(*paintable->shared_image_buffer)) {
+                m_view.m_vulkan_window_cannot_import_frames = true;
+                m_view.set_presents_from_cpu_memory(true);
+            }
+            can_render = false;
+        }
         if (!can_render) {
             m_window.frameReady();
             m_view.fall_back_to_bitmap_rendering();
@@ -847,19 +962,15 @@ struct WebContentView::VulkanWindowRenderer final : public QVulkanWindowRenderer
         };
         vkCmdBeginRenderPass(command_buffer, &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
 
-        bool rendered = m_renderer.render(command_buffer, *paintable->shared_image_buffer, paintable->bitmap_size, target_size);
+        bool rendered = m_renderer.render(command_buffer, *paintable->shared_image_buffer, paintable->bitmap_size, target_size, m_view.scales_frames_to_fit());
 
         if (rendered && m_view.m_vulkan_window_supports_alpha_blending.value_or(false)) {
-            // Clear the strips overlaid by hover-expanded vertical tabs to transparent so the tab column painted in the
-            // widget backing store shows through this native window.
+            // Clear the regions covered by hover-expanded browser chrome to transparent so widgets painted in the
+            // backing store show through this native window. Top and side overlays can be visible together.
             auto device_pixel_ratio = m_view.device_pixel_ratio();
 
-            auto punch_transparent_strip = [&](int logical_width, bool from_right) {
-                if (logical_width <= 0)
-                    return;
-
-                auto strip_width = min(qRound(logical_width * device_pixel_ratio), target_size.width());
-                if (strip_width <= 0)
+            auto punch_transparent_rect = [&](QRect const& rect) {
+                if (rect.isEmpty())
                     return;
 
                 VkClearAttachment clear_attachment {
@@ -870,8 +981,8 @@ struct WebContentView::VulkanWindowRenderer final : public QVulkanWindowRenderer
 
                 VkClearRect clear_rect {
                     .rect = {
-                        .offset = { from_right ? target_size.width() - strip_width : 0, 0 },
-                        .extent = { static_cast<u32>(strip_width), static_cast<u32>(target_size.height()) },
+                        .offset = { rect.x(), rect.y() },
+                        .extent = { static_cast<u32>(rect.width()), static_cast<u32>(rect.height()) },
                     },
                     .baseArrayLayer = 0,
                     .layerCount = 1,
@@ -880,14 +991,22 @@ struct WebContentView::VulkanWindowRenderer final : public QVulkanWindowRenderer
                 vkCmdClearAttachments(command_buffer, 1, &clear_attachment, 1, &clear_rect);
             };
 
-            punch_transparent_strip(m_view.m_vertical_tab_overlay_left, false);
-            punch_transparent_strip(m_view.m_vertical_tab_overlay_right, true);
+            auto left_width = clamp(qRound(m_view.m_vertical_tab_overlay_left * device_pixel_ratio), 0, target_size.width());
+            auto right_width = clamp(qRound(m_view.m_vertical_tab_overlay_right * device_pixel_ratio), 0, target_size.width());
+            auto top_height = clamp(qRound(m_view.m_bookmarks_bar_overlay_height * device_pixel_ratio), 0, target_size.height());
+            punch_transparent_rect({ 0, 0, left_width, target_size.height() });
+            punch_transparent_rect({ target_size.width() - right_width, 0, right_width, target_size.height() });
+            punch_transparent_rect({ 0, 0, target_size.width(), top_height });
         }
 
         vkCmdEndRenderPass(command_buffer);
         m_window.frameReady();
-        if (!rendered)
+        if (!rendered) {
             m_view.fall_back_to_bitmap_rendering();
+            return;
+        }
+        m_view.m_presented_page_window_size = target_size;
+        m_view.m_presented_page_window_content_serial = content_serial;
     }
 
     WebContentView& m_view;
@@ -895,7 +1014,36 @@ struct WebContentView::VulkanWindowRenderer final : public QVulkanWindowRenderer
     VulkanRenderer m_renderer;
 };
 
+namespace {
+
+class ExposeWatcher final : public QObject {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    ExposeWatcher(QObject* parent, Function<void()> on_exposed)
+        : QObject(parent)
+        , m_on_exposed(move(on_exposed))
+    {
+    }
+
+private:
+    virtual bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (event->type() == QEvent::Expose && static_cast<QWindow*>(watched)->isExposed()) {
+            watched->removeEventFilter(this);
+            m_on_exposed();
+        }
+        return false;
+    }
+
+    Function<void()> m_on_exposed;
+};
+
+}
+
 struct WebContentView::VulkanWindow final : public QVulkanWindow {
+    AK_ALLOC_WITH_KMALLOC;
+
     explicit VulkanWindow(WebContentView& view)
         : m_view(&view)
     {
@@ -915,9 +1063,15 @@ struct WebContentView::VulkanWindow final : public QVulkanWindow {
 
     virtual bool event(QEvent* event) override
     {
-        if (m_view && m_view->handle_vulkan_window_event(event))
+        // NB: Every step of a resize asks to present again, which recreates the swap chain at the new size only to show
+        //     the same frame in it. Until the page has a frame for the new size, keep the last one on screen. Its
+        //     surface keeps its size until it presents again, and the view paints the edge it leaves bare.
+        if (m_view && event->type() == QEvent::UpdateRequest && m_view->vulkan_window_update_would_only_resize())
             return true;
-        return QVulkanWindow::event(event);
+        auto handled = QVulkanWindow::event(event);
+        if (m_view && event->type() == QEvent::Expose)
+            m_view->vulkan_window_exposure_changed();
+        return handled;
     }
 
     WebContentView* m_view { nullptr };
@@ -926,17 +1080,27 @@ struct WebContentView::VulkanWindow final : public QVulkanWindow {
 void WebContentView::create_vulkan_window()
 {
     auto* instance = vulkan_instance();
-    if (!instance)
+    if (!instance || s_vulkan_windows_cannot_present)
         return;
 
     m_vulkan_window = new VulkanWindow(*this);
     m_vulkan_window->setVulkanInstance(instance);
+    if (auto const& gpu = presentation_gpu(); gpu.has_value())
+        m_vulkan_window->setPhysicalDeviceIndex(gpu->physical_device_index);
     m_vulkan_window->setDeviceExtensions(vulkan_dmabuf_device_extensions());
+    // NB: Without this, QVulkanWindow destroys its device every time the window is unexposed, which on Wayland happens
+    //     whenever the compositor is late with a frame callback, as it often is during a resize.
+    m_vulkan_window->setFlags(QVulkanWindow::PersistentResources);
 
     // Request an alpha channel so QVulkanWindow builds a blending swapchain (pre/post-multiplied composite alpha). This
     // lets us punch transparent holes for hover-expanded vertical tabs, which this native window would otherwise occlude.
     auto surface_format = m_vulkan_window->requestedFormat();
     surface_format.setAlphaBufferSize(8);
+    // NB: With a swap interval, Qt on Wayland blocks the UI thread before every present until the compositor sends a
+    //     frame callback for the previous one, for up to 100 ms. Updates are still paced by frame callbacks without it,
+    //     as QWindow::requestUpdate() waits for them without blocking.
+    if (QGuiApplication::platformName() == "wayland")
+        surface_format.setSwapInterval(0);
     m_vulkan_window->setFormat(surface_format);
 
     m_vulkan_window->setPreferredColorFormats({
@@ -944,25 +1108,86 @@ void WebContentView::create_vulkan_window()
         VK_FORMAT_R8G8B8A8_UNORM,
     });
 
-    m_vulkan_window_container = QWidget::createWindowContainer(m_vulkan_window, this);
-    m_vulkan_window_container->setAcceptDrops(true);
-    m_vulkan_window_container->setFocusPolicy(Qt::FocusPolicy::StrongFocus);
-    m_vulkan_window_container->setMouseTracking(true);
+    m_vulkan_window_container = create_native_window_container(*m_vulkan_window, *this);
     m_vulkan_window_container->setGeometry(rect());
     m_vulkan_window_container->hide();
 
-    install_native_window_container_event_forwarding(*this, *m_vulkan_window, *m_vulkan_window_container);
-}
-
-bool WebContentView::vulkan_window_has_native_focus() const
-{
-    return m_vulkan_window && QGuiApplication::focusWindow() == m_vulkan_window;
+    m_unexposed_vulkan_window_timer.setSingleShot(true);
+    m_unexposed_vulkan_window_timer.setInterval(500);
+    QObject::connect(&m_unexposed_vulkan_window_timer, &QTimer::timeout, this, [this] { remap_unexposed_vulkan_window(); });
 }
 
 void WebContentView::set_vulkan_window_container_visible(bool visible)
 {
+    if (!visible)
+        m_presented_page_window_size = {};
     if (m_vulkan_window_container)
-        set_native_window_container_visible(*this, *m_vulkan_window_container, visible);
+        m_vulkan_window_container->setVisible(visible);
+}
+
+bool WebContentView::vulkan_window_update_would_only_resize() const
+{
+    // NB: Elsewhere, the page's window is opaque wherever it has not presented to, and covers the view's painting.
+    if (!m_vulkan_window || m_presented_page_window_size.isEmpty() || QGuiApplication::platformName() != "wayland")
+        return false;
+    // NB: A frame scaled to fit the view has to be scaled again for its new size.
+    if (scales_frames_to_fit())
+        return false;
+    if (m_presented_page_window_content_serial != m_page_window_content_serial)
+        return false;
+    // NB: The compositor doesn't clip the page's window to the browser window, so a window that shrinks presents again.
+    auto size = m_vulkan_window->size() * m_vulkan_window->devicePixelRatio();
+    return size != m_presented_page_window_size && size.width() >= m_presented_page_window_size.width() && size.height() >= m_presented_page_window_size.height();
+}
+
+QRect WebContentView::rect_covered_by_page_window() const
+{
+#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
+    if (m_page_surface)
+        return m_page_surface_rect;
+#endif
+    // NB: Hover-expanded chrome punches strips out of the page's window, but it covers them itself.
+    if (!m_vulkan_window_container || !m_vulkan_window_container->isVisible())
+        return {};
+    return { QPoint { 0, 0 }, m_presented_page_window_size };
+}
+
+void WebContentView::vulkan_window_exposure_changed()
+{
+    if (!m_vulkan_window)
+        return;
+    if (m_vulkan_window->isExposed()) {
+        m_remapped_unexposed_vulkan_window = false;
+        m_unexposed_vulkan_window_timer.stop();
+        return;
+    }
+    if (!m_remapped_unexposed_vulkan_window)
+        m_unexposed_vulkan_window_timer.start();
+}
+
+void WebContentView::remap_unexposed_vulkan_window()
+{
+    // NB: Qt stops presenting a window on Wayland when the compositor is late with a frame callback, and only presents
+    //     again once one arrives. But a window that does not present is never sent one, which can leave the page
+    //     frozen after a resize. Mapping the window again gets it going, once the window it is in is shown again.
+    if (!m_vulkan_window || m_vulkan_window->isExposed() || !m_vulkan_window_container || !m_vulkan_window_container->isVisible())
+        return;
+    if (m_remapped_unexposed_vulkan_window)
+        return;
+    auto* top_level_window = window()->windowHandle();
+    if (!top_level_window)
+        return;
+    if (!top_level_window->isExposed()) {
+        // NB: A minimized window can stay unexposed for a long time, so wait for it rather than poll.
+        if (!m_top_level_expose_watcher)
+            m_top_level_expose_watcher = new ExposeWatcher(this, [this] { vulkan_window_exposure_changed(); });
+        top_level_window->installEventFilter(m_top_level_expose_watcher);
+        return;
+    }
+    m_remapped_unexposed_vulkan_window = true;
+    set_vulkan_window_container_visible(false);
+    set_vulkan_window_container_visible(true);
+    m_vulkan_window->requestUpdate();
 }
 
 void WebContentView::fall_back_to_bitmap_rendering()
@@ -977,9 +1202,32 @@ void WebContentView::fall_back_to_bitmap_rendering()
     });
 }
 
+void WebContentView::fall_back_from_vulkan_window()
+{
+    if (!s_vulkan_windows_cannot_present) {
+        dbgln("The window system cannot present frames drawn with Vulkan, so Qt shows the pages instead");
+        s_vulkan_windows_cannot_present = true;
+    }
+    // NB: This is invoked while QVulkanWindow initializes, which must finish before the window is destroyed.
+    QTimer::singleShot(0, this, [this] {
+        destroy_vulkan_window();
+        schedule_vulkan_window_update();
+    });
+}
+
+void WebContentView::release_vulkan_window_surface_for_move()
+{
+    if (!m_vulkan_window || !QGuiApplication::platformName().startsWith(QStringLiteral("wayland")))
+        return;
+
+    // Qt can destroy a Wayland surface during reparenting without notifying QVulkanWindow. Destroy the native window
+    // explicitly so QVulkanWindow releases its swapchain before Qt destroys the surface.
+    set_vulkan_window_container_visible(false);
+    m_vulkan_window->destroy();
+}
+
 void WebContentView::destroy_vulkan_window()
 {
-    setFocusProxy(nullptr);
     if (m_vulkan_window)
         m_vulkan_window->clear_view();
 
@@ -1005,8 +1253,35 @@ bool WebContentView::current_paintable_can_use_vulkan_window() const
 
 void WebContentView::schedule_vulkan_window_update()
 {
+#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
+    if (m_page_surface) {
+        // NB: Qt paints the page itself while an overlay covers it, which is fastest from CPU memory. Switching costs
+        //     the page all its backing stores, so a hidden view keeps them, and so does one under a floating surface
+        //     such as a hover card, which comes and goes quickly. Qt reads the frame back from GPU memory then.
+        if (isVisible())
+            set_presents_from_cpu_memory(is_page_covered_by_overlay());
+        update_page_surface(PageSurfaceContent::MayHaveChanged);
+        return;
+    }
+#endif
+
+    // NB: Qt paints the page itself while something covers it. Reading every frame back from GPU memory for that would
+    //     be slow, so the Compositor shares the frames in CPU memory until the page is uncovered.
+    set_presents_from_cpu_memory(!m_vulkan_window || m_vulkan_window_cannot_import_frames || is_page_covered_by_overlay());
+
+    if (is_page_covered_by_overlay()) {
+        QTimer::singleShot(0, this, [this] {
+            if (!is_page_covered_by_overlay())
+                return;
+            set_vulkan_window_container_visible(false);
+            update();
+        });
+        return;
+    }
+
     if (m_vulkan_window) {
-        if (!current_paintable_can_use_vulkan_window()) {
+        // NB: The page is painted by Qt while a card floats over it, so that the card shows above it.
+        if (!current_paintable_can_use_vulkan_window() || has_floating_surface_over_page()) {
             set_vulkan_window_container_visible(false);
             update();
             return;
@@ -1020,31 +1295,319 @@ void WebContentView::schedule_vulkan_window_update()
     update();
 }
 
+void WebContentView::release_backing_store(u64 page_id, i32 bitmap_id)
+{
+#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
+    if (auto index = m_retired_backing_stores.find_first_index_if([&](auto const& store) { return store.page_id == page_id && store.bitmap_id == bitmap_id; }); index.has_value()) {
+        auto& release = *m_retired_backing_stores[*index].release;
+        auto handled = release.view_finished_reading();
+        if (release.is_released())
+            m_retired_backing_stores.remove(*index);
+        if (handled)
+            return;
+    }
+    // NB: The compositor of the desktop may read a frame until it releases its buffer, which it does once another frame
+    //     replaced it on screen. The Compositor must not paint into the backing store until then.
+    if (m_page_surface && m_page_surface->holds_backing_store(page_id, bitmap_id)) {
+        if (!m_backing_stores_waiting_for_release.contains([&](auto const& store) { return store.page_id == page_id && store.bitmap_id == bitmap_id; }))
+            m_backing_stores_waiting_for_release.append({ page_id, bitmap_id });
+        return;
+    }
+#endif
+    RemoteView::release_backing_store(page_id, bitmap_id);
+}
+
+#ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
+bool WebContentView::create_page_surface()
+{
+    m_page_surface = WaylandPageSurface::create();
+    if (!m_page_surface)
+        return false;
+
+    m_page_surface->on_backing_store_released = [this](u64 page_id, i32 bitmap_id) {
+        auto index = m_backing_stores_waiting_for_release.find_first_index_if([&](auto const& store) {
+            return store.page_id == page_id && store.bitmap_id == bitmap_id;
+        });
+        if (!index.has_value())
+            return;
+        auto store = m_backing_stores_waiting_for_release.take(*index);
+        release_backing_store_to_page(store.page_id, store.bitmap_id);
+    };
+    m_page_surface->on_ready_to_present = [this] {
+        schedule_vulkan_window_update();
+    };
+    return true;
+}
+
+bool WebContentView::page_surface_can_show_frames() const
+{
+    if (!m_page_surface || m_page_surface_failed || !isVisible())
+        return false;
+    // NB: Whatever Qt paints over the page has to be under the page surface, so Qt paints the page then.
+    if (is_page_covered_by_overlay() || has_floating_surface_over_page())
+        return false;
+    // NB: The page surface leaves the strips that hover-expanded chrome covers to Qt, except for a frame scaled to fit.
+    auto has_hover_expanded_chrome = m_vertical_tab_overlay_left != 0 || m_vertical_tab_overlay_right != 0 || m_bookmarks_bar_overlay_height != 0;
+    return !scales_frames_to_fit() || !has_hover_expanded_chrome;
+}
+
+void WebContentView::backing_stores_were_retired()
+{
+    // NB: A hidden view presents nothing, which is when the page surface would let go of the buffers of retired backing
+    //     stores, so their dma-bufs would stay with the compositor of the desktop until the view is shown again.
+    if (m_page_surface)
+        m_page_surface->forget_buffers_except(backing_stores().shared_image_buffers());
+}
+
+void WebContentView::hide_page_surface()
+{
+    // NB: Qt paints the page from here on, and shows it once the browser window commits. The page surface stays on
+    //     screen until that commit, as hiding it any sooner would show whatever Qt last painted under it.
+    if (m_page_surface->is_showing())
+        m_page_surface->set_synchronized(true);
+    m_page_surface->hide();
+    if (!m_page_surface_rect.isEmpty()) {
+        m_page_surface_rect = {};
+        update();
+    }
+}
+
+void WebContentView::update_page_surface(PageSurfaceContent content)
+{
+    auto paintable = current_paintable();
+    auto const* dmabuf = paintable.has_value() ? paintable->shared_image_buffer->linux_dmabuf_handle() : nullptr;
+    auto* parent = window()->windowHandle();
+    if (!page_surface_can_show_frames() || !dmabuf || !parent || paintable->bitmap_size.is_empty() || m_viewport_size.is_empty()) {
+        hide_page_surface();
+        update();
+        return;
+    }
+
+    // NB: Some compositors take a dma-buf in a layout that they cannot import, and show garbage.
+    auto const& gpu = presentation_gpu();
+    auto modifier = wayland_modifier_for_layout(dmabuf->modifier, gpu.has_value() ? gpu->drm_format_modifiers.span() : ReadonlySpan<u64> {});
+    if (!modifier.has_value()) {
+        dbgln("WebContentView: The compositor cannot import a page frame with modifier {:#x}", dmabuf->modifier);
+        give_up_on_page_surface();
+        return;
+    }
+
+    // The frame is shown one dma-buf pixel per device pixel from the top left of the view, unless frames are scaled to
+    // fit. A frame can be smaller than the view while it catches up with a resize, and the view paints the rest.
+    // Where the frame goes in the view, in device pixels, and the part of the frame that the page surface shows.
+    auto bitmap_size = paintable->bitmap_size;
+    QRect frame_rect;
+    QRect source;
+    QRect target;
+    if (scales_frames_to_fit()) {
+        auto fitted = rect_fitting_frame(bitmap_size, m_viewport_size);
+        frame_rect = { fitted.x(), fitted.y(), fitted.width(), fitted.height() };
+        source = { 0, 0, bitmap_size.width(), bitmap_size.height() };
+        target = frame_rect;
+    } else {
+        // NB: The view can already be smaller than the viewport the page has, and the compositor doesn't clip the
+        //     page surface to the browser window.
+        auto view_size = size() * device_pixel_ratio();
+        frame_rect = { 0, 0, min(min(bitmap_size.width(), m_viewport_size.width()), view_size.width()), min(min(bitmap_size.height(), m_viewport_size.height()), view_size.height()) };
+        // NB: Hover-expanded chrome paints in the view over strips of the page, which the page surface would cover.
+        auto left = qRound(m_vertical_tab_overlay_left * device_pixel_ratio());
+        auto right = qRound(m_vertical_tab_overlay_right * device_pixel_ratio());
+        auto top = qRound(m_bookmarks_bar_overlay_height * device_pixel_ratio());
+        source = frame_rect.intersected({ left, top, view_size.width() - left - right, view_size.height() - top });
+        // NB: Qt clips the view to the widgets it is in, such as while the page slides along with a toggling sidebar,
+        //     but the compositor clips the page surface to nothing.
+        auto shown = rect_shown_in_window();
+        source &= QRect { qRound(shown.x() * device_pixel_ratio()), qRound(shown.y() * device_pixel_ratio()), qRound(shown.width() * device_pixel_ratio()), qRound(shown.height() * device_pixel_ratio()) };
+        target = source;
+    }
+
+    auto to_logical = [&](int device_pixels) { return max(1, qRound(device_pixels / device_pixel_ratio())); };
+    auto view_position = position_in_surface_of(*parent, QPoint { 0, 0 });
+    WaylandPageSurface::Frame frame {
+        .shared_image_buffer = *paintable->shared_image_buffer,
+        .dmabuf = *dmabuf,
+        .modifier = *modifier,
+        .page_id = paintable->page_id,
+        .bitmap_id = paintable->bitmap_id,
+        .source = source,
+        .position = view_position + QPoint { qRound(target.x() / device_pixel_ratio()), qRound(target.y() / device_pixel_ratio()) },
+        .destination = { to_logical(target.width()), to_logical(target.height()) },
+        .has_new_content = content == PageSurfaceContent::MayHaveChanged,
+    };
+
+    // NB: The layout of the browser window changes on screen when it commits next, and so does the position of the page
+    //     surface. Whatever else changes in where the frame goes waits for that commit too, such as the crop to a
+    //     shrinking window, which would otherwise show before the window has shrunk.
+    // NB: A page surface that comes back covers what Qt painted over the page, such as the address field's suggestions,
+    //     which also come off the rest of the browser window with its next commit.
+    if (!m_page_surface->is_showing() || m_page_surface->would_change_placement(frame))
+        m_page_surface->set_synchronized(true);
+
+    m_page_surface->forget_buffers_except(backing_stores().shared_image_buffers());
+    auto result = m_page_surface->present(*parent, frame);
+    if (result == WaylandPageSurface::PresentResult::Failed) {
+        give_up_on_page_surface();
+        return;
+    }
+
+    // NB: The view paints what the page surface leaves bare, which only grows when the surface shows less. The strips
+    //     that the surface leaves to hover-expanded chrome are covered by that chrome.
+    QRect covered_rect;
+    if (m_page_surface->is_showing())
+        covered_rect = result == WaylandPageSurface::PresentResult::Presented ? frame_rect : m_page_surface_rect;
+    if (!covered_rect.contains(m_page_surface_rect))
+        update();
+    // NB: Nothing else may make the browser window commit, so have Qt repaint a pixel of it. Qt drops updates to any
+    //     part of the view that the widgets it is in clip away.
+    else if (result == WaylandPageSurface::PresentResult::Presented && m_page_surface->needs_parent_commit())
+        update(QRect { rect_shown_in_window().topLeft(), QSize { 1, 1 } });
+    m_page_surface_rect = covered_rect;
+    if (result == WaylandPageSurface::PresentResult::Presented)
+        m_page_surface_position = frame.position;
+}
+
+// The part of the view that the widgets it is in do not clip away, in its coordinates.
+QRect WebContentView::rect_shown_in_window() const
+{
+    auto shown = rect();
+    for (auto* ancestor = parentWidget(); ancestor && !ancestor->isWindow(); ancestor = ancestor->parentWidget())
+        shown &= QRect { mapFrom(ancestor, QPoint { 0, 0 }), ancestor->size() };
+    return shown;
+}
+
+QPoint WebContentView::position_in_surface_of(QWindow const& parent, QPoint position) const
+{
+    auto frame_margins = parent.frameMargins();
+    return mapTo(window(), position) + QPoint { frame_margins.left(), frame_margins.top() };
+}
+
+bool WebContentView::show_image_over_page(QImage const& image, QPoint position)
+{
+    auto* parent = window()->windowHandle();
+    if (!m_page_surface || !parent || !m_page_surface->show_overlay(*parent, image, position_in_surface_of(*parent, position)))
+        return false;
+    // NB: The overlay changes on screen when the browser window commits next, so have Qt repaint a pixel of it.
+    update(0, 0, 1, 1);
+    return true;
+}
+
+void WebContentView::hide_image_over_page()
+{
+    if (!m_page_surface)
+        return;
+    m_page_surface->hide_overlay();
+    update(0, 0, 1, 1);
+}
+
+void WebContentView::destroy_page_surface()
+{
+    m_page_surface->retire_buffers([this](WaylandPageSurface::HeldBackingStore const& held) -> Function<void()> {
+        bool view_finished_reading = false;
+        if (auto index = m_backing_stores_waiting_for_release.find_first_index_if([&](auto const& store) { return store.page_id == held.page_id && store.bitmap_id == held.bitmap_id; }); index.has_value()) {
+            m_backing_stores_waiting_for_release.remove(*index);
+            view_finished_reading = true;
+        }
+        if (held.bitmap_id < 0)
+            return {};
+        auto release = make_ref_counted<BackingStoreRelease>([page_id = held.page_id, bitmap_id = held.bitmap_id] { release_backing_store_to_page(page_id, bitmap_id); });
+        if (view_finished_reading)
+            release->view_finished_reading();
+        else
+            m_retired_backing_stores.append({ held.page_id, held.bitmap_id, static_cast<u64>(held.device), static_cast<u64>(held.inode), release });
+        return [release = AK::move(release)] { release->compositor_finished_reading(); };
+    });
+    m_page_surface = nullptr;
+    m_page_surface_rect = {};
+    // NB: Unheld stores do not need to wait for a Wayland release. Held stores moved their acknowledgements above.
+    for (auto& store : exchange(m_backing_stores_waiting_for_release, {}))
+        release_backing_store_to_page(store.page_id, store.bitmap_id);
+    release_retired_backing_stores_no_longer_painted();
+}
+
+void WebContentView::release_retired_backing_stores_no_longer_painted()
+{
+    // NB: A completed lease must not intercept the release of a later presentation of the same backing store.
+    m_retired_backing_stores.remove_all_matching([](auto const& store) { return store.release->is_released(); });
+    // NB: A backup frame has no page/bitmap IDs in Paintable. Its dma-buf identity still identifies the old page's
+    //     store, which the view may read after it has switched pages and while the Vulkan fallback shows the backup.
+    auto paintable = current_paintable();
+    auto const* dmabuf = paintable.has_value() ? paintable->shared_image_buffer->linux_dmabuf_handle() : nullptr;
+    struct stat object_stat {};
+    bool has_identity = dmabuf && !dmabuf->objects.is_empty() && fstat(dmabuf->objects.first().fd(), &object_stat) == 0;
+    if (dmabuf && !has_identity)
+        return;
+    for (size_t i = m_retired_backing_stores.size(); i-- > 0;) {
+        auto const& store = m_retired_backing_stores[i];
+        if (has_identity && store.device == static_cast<u64>(object_stat.st_dev) && store.inode == static_cast<u64>(object_stat.st_ino))
+            continue;
+        store.release->view_finished_reading();
+        if (store.release->is_released())
+            m_retired_backing_stores.remove(i);
+    }
+}
+
+void WebContentView::release_all_retired_backing_stores()
+{
+    for (auto& store : exchange(m_retired_backing_stores, {}))
+        store.release->view_finished_reading();
+}
+
+void WebContentView::give_up_on_page_surface()
+{
+    m_page_surface_failed = true;
+    hide_page_surface();
+    update();
+    // NB: This may run in a callback of the page surface, which cannot be destroyed until that returns.
+    QTimer::singleShot(0, this, [this] { fall_back_from_page_surface(); });
+}
+
+// The page's window can still show frames that the compositor of the desktop cannot import itself, by drawing them in
+// a swap chain of its own.
+void WebContentView::fall_back_from_page_surface()
+{
+    if (!m_page_surface)
+        return;
+    destroy_page_surface();
+    create_vulkan_window();
+    schedule_vulkan_window_update();
+    update();
+    emit image_overlay_unavailable();
+}
+#endif
+
 void WebContentView::update_vulkan_window_geometry()
 {
     if (m_vulkan_window_container)
         m_vulkan_window_container->setGeometry(rect());
-    update_vulkan_window_input_region();
+    update_vulkan_window_mask();
 }
 
-void WebContentView::update_vulkan_window_input_region()
+void WebContentView::update_vulkan_window_mask()
 {
     if (!m_vulkan_window || !m_vulkan_window_container)
         return;
 
-    // The strips overlaid by hover-expanded vertical tabs are painted transparent, but this native window still captures
-    // the pointer there. Exclude those strips from the input region so clicks fall through to the tab column beneath.
+    // On X11, the native window's bounding shape exposes the regions of hover-expanded chrome, with or without alpha
+    // blending. Wayland instead uses the renderer's alpha output and empties the native window's input region
+    // separately.
     auto size = m_vulkan_window_container->size();
-    QRegion input_region { QRect { QPoint { 0, 0 }, size } };
+    QRegion window_mask { QRect { QPoint { 0, 0 }, size } };
 
-    if (m_vulkan_window_supports_alpha_blending.value_or(false)) {
+    if (QGuiApplication::platformName() == "xcb" || m_vulkan_window_supports_alpha_blending.value_or(false)) {
         if (m_vertical_tab_overlay_left > 0)
-            input_region -= QRect { 0, 0, m_vertical_tab_overlay_left, size.height() };
+            window_mask -= QRect { 0, 0, m_vertical_tab_overlay_left, size.height() };
         if (m_vertical_tab_overlay_right > 0)
-            input_region -= QRect { size.width() - m_vertical_tab_overlay_right, 0, m_vertical_tab_overlay_right, size.height() };
+            window_mask -= QRect { size.width() - m_vertical_tab_overlay_right, 0, m_vertical_tab_overlay_right, size.height() };
+        if (m_bookmarks_bar_overlay_height > 0)
+            window_mask -= QRect { 0, 0, size.width(), m_bookmarks_bar_overlay_height };
     }
 
-    m_vulkan_window->setMask(input_region);
+    // QWindow interprets an empty mask as clearing the mask. Use a non-empty region outside the window to produce an
+    // empty effective bounding shape when the overlay strips cover the entire window.
+    if (window_mask.isEmpty() && !size.isEmpty())
+        window_mask += QRect { size.width(), size.height(), 1, 1 };
+
+    m_vulkan_window->setMask(window_mask);
 }
 
 void WebContentView::update_vulkan_alpha_blending_support()
@@ -1067,23 +1630,20 @@ void WebContentView::update_vulkan_alpha_blending_support()
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, &capabilities) != VK_SUCCESS)
         return;
 
-    // Our transparent tab-column holes only reach the screen if the surface is blended per-pixel. QVulkanWindow (given
-    // our alpha format) picks a pre/post-multiplied mode when offered (the Wayland case), otherwise INHERIT, which
-    // blends against the window's ARGB visual on X11 while a compositor runs. If only OPAQUE is offered there is no
-    // blending at all, so the feature stays disabled.
-    static constexpr auto blending_modes = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR | VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR | VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
-    m_vulkan_window_supports_alpha_blending = (capabilities.supportedCompositeAlpha & blending_modes) != 0;
+    // Our transparent tab-column holes only reach the screen if the resolved swapchain format has alpha and the surface
+    // supports per-pixel blending. QVulkanWindow picks a pre/post-multiplied mode when offered. On X11 it may instead
+    // select INHERIT, where the window's ARGB visual and bounding mask provide the native compositing mechanism.
+    auto color_format = m_vulkan_window->colorFormat();
+    bool color_format_has_alpha = color_format == VK_FORMAT_B8G8R8A8_UNORM || color_format == VK_FORMAT_R8G8B8A8_UNORM;
 
-    // The input mask was computed while support was still unknown; refresh it now that any stored insets can apply.
-    update_vulkan_window_input_region();
-}
+    VkCompositeAlphaFlagsKHR blending_modes = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR | VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
+    if (QGuiApplication::platformName() == "xcb")
+        blending_modes |= VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
 
-void WebContentView::set_vulkan_window_cursor(QCursor const& cursor)
-{
-    if (m_vulkan_window_container)
-        m_vulkan_window_container->setCursor(cursor);
-    if (m_vulkan_window)
-        m_vulkan_window->setCursor(cursor);
+    m_vulkan_window_supports_alpha_blending = color_format_has_alpha && (capabilities.supportedCompositeAlpha & blending_modes) != 0;
+
+    // The window mask was computed while support was still unknown; refresh it now that any stored insets can apply.
+    update_vulkan_window_mask();
 }
 
 }

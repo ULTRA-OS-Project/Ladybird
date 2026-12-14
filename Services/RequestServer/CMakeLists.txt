@@ -1,60 +1,60 @@
-set(SOURCES
-    ConnectionFromClient.cpp
-    CURL.cpp
-    Request.cpp
-    RequestPipe.cpp
-    Resolver.cpp
-    ResourceSubstitutionMap.cpp
-    WebSocketImplCurl.cpp
-)
+# The debug macros of the service turn on the features of the crate that compile its debug output in.
+set(REQUESTSERVER_SERVICE_FEATURES allocator)
+if (CURL_DEBUG)
+    list(APPEND REQUESTSERVER_SERVICE_FEATURES curl-debug)
+endif()
+if (REQUESTSERVER_DEBUG)
+    list(APPEND REQUESTSERVER_SERVICE_FEATURES requestserver-debug)
+endif()
+if (REQUESTSERVER_WIRE_DEBUG)
+    list(APPEND REQUESTSERVER_SERVICE_FEATURES wire-debug)
+endif()
 
-if (LINUX)
-    list(APPEND SOURCES SandboxLinux.cpp)
-elseif (APPLE)
-    list(APPEND SOURCES SandboxMacOS.cpp)
+import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME requestserver_service
+    FEATURES ${REQUESTSERVER_SERVICE_FEATURES}
+    ENVIRONMENT "PYTHON=${Python3_EXECUTABLE}")
+# The crate calls into the C++ that the URL parser of liburl_rust leans on.
+target_link_libraries(requestserver_service INTERFACE LibURL LibUnicode LibRegex CURL::libcurl)
+if (CMAKE_VERSION VERSION_GREATER_EQUAL 4.3.1)
+    target_link_libraries(requestserver_service INTERFACE SQLite3::SQLite3)
 else()
-    list(APPEND SOURCES SandboxUnimplemented.cpp)
+    target_link_libraries(requestserver_service INTERFACE SQLite::SQLite3)
 endif()
 
-set(GENERATED_SOURCES
-    RequestClientEndpoint.h
-    RequestServerEndpoint.h
-)
-
-set(RS_LIB_TYPE STATIC)
-if (ANDROID)
-    list(APPEND SOURCES
-        ${LADYBIRD_SOURCE_DIR}/UI/Android/src/main/cpp/RequestServerService.cpp
-        ${LADYBIRD_SOURCE_DIR}/UI/Android/src/main/cpp/LadybirdServiceBaseJNI.cpp
-    )
-    set(RS_LIB_TYPE SHARED)
+if (APPLE)
+    # The system decides which certificates are trusted.
+    target_link_libraries(requestserver_service INTERFACE "-framework CoreFoundation" "-framework Security")
 endif()
 
-add_library(requestserverservice ${RS_LIB_TYPE} ${SOURCES} ${GENERATED_SOURCES})
-ladybird_generated_sources(requestserverservice)
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME requestserver_service
+    ENVIRONMENT "PYTHON=${Python3_EXECUTABLE}")
+# The unit tests run the whole service, and so link what the executable does.
+add_dependencies(requestserver_service-test AK LibUnicode LibURL)
 
 add_executable(RequestServer main.cpp)
+if (LINUX)
+    target_sources(RequestServer PRIVATE CertificateBundleLinux.cpp SandboxLinux.cpp)
+elseif (APPLE)
+    target_sources(RequestServer PRIVATE SandboxMacOS.cpp)
+endif()
+target_include_directories(RequestServer PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)
 
-target_include_directories(requestserverservice PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/../..)
-target_include_directories(requestserverservice PRIVATE ${LADYBIRD_SOURCE_DIR}/Services/)
-
-target_link_libraries(RequestServer PRIVATE requestserverservice)
-target_link_libraries(requestserverservice PUBLIC LibCore LibDNS LibHTTP LibIPC LibMain LibRequests LibSandbox LibTLS LibWebSocket LibURL LibTextCodec CURL::libcurl)
-target_link_libraries(requestserverservice PRIVATE OpenSSL::Crypto OpenSSL::SSL)
+target_link_libraries(RequestServer PRIVATE LibCore LibMain LibSandbox requestserver_service CURL::libcurl OpenSSL::Crypto OpenSSL::SSL mimalloc)
 
 if (WIN32)
     ladybird_windows_bin(RequestServer CONSOLE)
+    # The crate takes the transport that the UI process hands over from LibIPC.
+    target_link_libraries(RequestServer PRIVATE LibIPC)
 endif()
 
 if (${CMAKE_SYSTEM_NAME} MATCHES "SunOS")
     # Solaris has socket and networking related functions in two extra libraries
-    target_link_libraries(requestserverservice PUBLIC nsl socket)
+    target_link_libraries(RequestServer PRIVATE nsl socket)
 endif()
 if (HAIKU)
     # Haiku has networking related functions in the network library
     target_link_libraries(RequestServer PRIVATE network)
 endif()
-if (ANDROID)
-    # We need s_ladybird_resource_root from LibWebView
-    target_link_libraries(requestserverservice PUBLIC LibWebView)
-endif()
+
+set_target_properties(RequestServer PROPERTIES OUTPUT_NAME ladybird-net)
+ladybird_sign_helper_process(RequestServer)

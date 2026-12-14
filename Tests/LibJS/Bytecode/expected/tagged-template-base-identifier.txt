@@ -1,25 +1,29 @@
-$f5bf1d5d tagged-template-base-identifier.js:1:1
+$f2205694 tagged-template-base-identifier.js:1:5
   Registers: 9
   Blocks:    1
   Constants:
-    [0] = String("")
+    [0] = Undefined
+    [1] = String("")
 
 block0:
-  [   0] NewObject dst:reg5
-  [  10] NewFunction dst:reg6, shared_function_data_index:0 (f)
-  [  28] InitObjectLiteralProperty object:reg5, `f`, src:reg6, shape_cache_index:0, property_slot:0
-  [  40] CacheObjectShape object:reg5
-  [  50] SetGlobal `obj`, src:reg5
-  [  60] GetGlobal dst:reg5, `obj`
-  [  70] GetById dst:reg6, base:reg5, `f` (obj.f)
-  [  88] GetTemplateObject dst:reg7, strings:[String(""), String("")]
-  [  a8] Call dst:reg8, callee:reg6, this_value:reg5, arguments:[reg7]
-  [  d0] End value:reg8
+  [   0] Enter
+  [   1] Mov dst:reg5, src:Undefined
+  [   4] NewObject dst:reg6
+  [   8] NewFunction dst:reg7, shared_function_data_index:0 (f)
+  [   f] InitObjectLiteralProperty object:reg6, `f`, src:reg7, shape_cache_index:0, property_slot:0
+  [  18] CacheObjectShape object:reg6
+  [  1c] SetGlobal `obj`, src:reg6
+  [  22] GetGlobal value_feedback:0, dst:reg6, `obj`
+  [  2a] GetById dst:reg7, base:reg6, `f`
+  [  31] GetTemplateObject dst:reg8, strings_are_in_array:false, strings:[String(""), String("")]
+  [  3b] Call call_feedback:0, dst:reg5, callee:reg7, this_value:reg6, arguments:[reg8]
+  [  43] End value:reg5
 
 
-f$eef94cf9 tagged-template-base-identifier.js:3:9
+f$bdc39382 tagged-template-base-identifier.js:3:9
   Registers: 5
   Blocks:    1
 
 block0:
-  [   0] Return value:this
+  [   0] EnterCoercingThis
+  [   1] Return value:this

@@ -1,5 +1,5 @@
-invalidations after disconnected mutations: 0
-:has() metadata candidates after disconnected mutations: 0
+style passes after disconnected mutations: (no pass)
+restyled after disconnected mutations: []
 .highlight span background: rgb(255, 255, 0)
 div:has(> .flag) outline color: rgb(1, 2, 3)
 .red child color: rgb(255, 0, 0)

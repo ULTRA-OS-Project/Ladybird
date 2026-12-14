@@ -20,7 +20,8 @@ public:
     struct OpaqueData {
         enum class Type : u8 {
             Standard,
-            File
+            File,
+            SandboxedFile,
         };
         using Nonce = Array<u8, 16>;
 
@@ -35,7 +36,7 @@ public:
 
     static Origin create_opaque(OpaqueData::Type = OpaqueData::Type::Standard);
 
-    Origin(Optional<String> const& scheme, Host const&, Optional<u16> port, Optional<String> domain = {});
+    Origin(Optional<String> const& scheme, Host const&, Optional<u16> port, Optional<Host> domain = {});
 
     // https://html.spec.whatwg.org/multipage/origin.html#concept-origin-opaque
     bool is_opaque() const { return m_state.has<OpaqueData>(); }
@@ -43,7 +44,7 @@ public:
     Optional<String> const& scheme() const { return m_state.get<Tuple>().scheme; }
     Host const& host() const { return m_state.get<Tuple>().host; }
     Optional<u16> port() const { return m_state.get<Tuple>().port; }
-    Optional<String> domain() const { return m_state.get<Tuple>().domain; }
+    Optional<Host> domain() const { return m_state.get<Tuple>().domain; }
 
     OpaqueData const& opaque_data() const { return m_state.get<OpaqueData>(); }
 
@@ -56,6 +57,9 @@ public:
     // https://html.spec.whatwg.org/multipage/browsers.html#same-site
     bool is_same_site(Origin const&) const;
 
+    // https://html.spec.whatwg.org/multipage/browsers.html#schemelessly-same-site
+    bool is_schemelessly_same_site(Origin const&) const;
+
     // https://html.spec.whatwg.org/multipage/origin.html#ascii-serialisation-of-an-origin
     String serialize() const;
 
@@ -66,12 +70,19 @@ public:
 
     bool is_opaque_file_origin() const { return is_opaque() && opaque_data().type == OpaqueData::Type::File; }
 
+    bool is_file_origin() const
+    {
+        if (!is_opaque())
+            return scheme() == "file"sv;
+        return opaque_data().type == OpaqueData::Type::File || opaque_data().type == OpaqueData::Type::SandboxedFile;
+    }
+
 private:
     struct Tuple {
         Optional<String> scheme;
         Host host;
         Optional<u16> port;
-        Optional<String> domain;
+        Optional<Host> domain;
     };
 
     Variant<Tuple, OpaqueData> m_state;

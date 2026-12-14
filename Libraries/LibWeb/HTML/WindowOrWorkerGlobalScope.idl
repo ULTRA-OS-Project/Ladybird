@@ -1,37 +1,34 @@
 // https://html.spec.whatwg.org/multipage/webappapis.html#timerhandler
-typedef (Utf16DOMString or Function) TimerHandler;
+typedef (DOMString or Function or TrustedScript) TimerHandler;
+
+// FIXME: Support VoidFunction in the IDL parser
+callback VoidFunction = undefined ();
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#windoworworkerglobalscope
 interface mixin WindowOrWorkerGlobalScope {
-    [Replaceable] readonly attribute Utf16USVString origin;
-    readonly attribute boolean isSecureContext;
-    readonly attribute boolean crossOriginIsolated;
+    [Replaceable, ImplementedIn=Rust] readonly attribute USVString origin;
+    [ImplementedIn=Rust] readonly attribute boolean isSecureContext;
+    [ImplementedIn=Rust] readonly attribute boolean crossOriginIsolated;
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#dom-reporterror
-    undefined reportError(any e);
+    [ImplementedIn=Rust] undefined reportError(any e);
+
+    // base64 utility methods
+    [ImplementedIn=Rust] DOMString btoa(DOMString data);
+    [ImplementedIn=Rust] ByteString atob(DOMString data);
 
     // timers
-    long setTimeout(TimerHandler handler, optional long timeout = 0, any... arguments);
-    undefined clearTimeout(optional long id = 0);
-    long setInterval(TimerHandler handler, optional long timeout = 0, any... arguments);
-    undefined clearInterval(optional long id = 0);
+    [ImplementedIn=Rust] long setTimeout(TimerHandler handler, optional long timeout = 0, any... arguments);
+    [ImplementedIn=Rust] undefined clearTimeout(optional long id = 0);
+    [ImplementedIn=Rust] long setInterval(TimerHandler handler, optional long timeout = 0, any... arguments);
+    [ImplementedIn=Rust] undefined clearInterval(optional long id = 0);
+
+    // microtask queuing
+    [ImplementedIn=Rust] undefined queueMicrotask(VoidFunction callback);
 
     // ImageBitmap
-    [CreatesPromise] Promise<ImageBitmap> createImageBitmap(ImageBitmapSource image, optional ImageBitmapOptions options = {});
-    [CreatesPromise] Promise<ImageBitmap> createImageBitmap(ImageBitmapSource image, long sx, long sy, long sw, long sh, optional ImageBitmapOptions options = {});
+    [CreatesPromise, RustBindings] Promise<ImageBitmap> createImageBitmap(ImageBitmapSource image, optional ImageBitmapOptions options = {});
+    [CreatesPromise, RustBindings] Promise<ImageBitmap> createImageBitmap(ImageBitmapSource image, long sx, long sy, long sw, long sh, optional ImageBitmapOptions options = {});
 
-    // https://fetch.spec.whatwg.org/#fetch-method
-    [ImplementedInBindings, NeedsCallerRealm, NewObject] Promise<Response> fetch(RequestInfo input, optional RequestInit init = {});
-
-    // https://w3c.github.io/hr-time/#the-performance-attribute
-    [Replaceable] readonly attribute Performance performance;
-
-    // https://w3c.github.io/IndexedDB/#factory-interface
-    [SameObject] readonly attribute IDBFactory indexedDB;
-
-    // https://w3c.github.io/webcrypto/#crypto-interface
-    [SameObject] readonly attribute Crypto crypto;
-
-    // https://w3c.github.io/trusted-types/dist/spec/#extensions-to-the-windoworworkerglobalscope-interface
-    readonly attribute TrustedTypePolicyFactory trustedTypes;
+    // structured cloning
+    [ImplementedIn=Rust] any structuredClone(any value, optional StructuredSerializeOptions options = {});
 };

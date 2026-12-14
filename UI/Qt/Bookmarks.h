@@ -1,0 +1,90 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Optional.h>
+#include <AK/String.h>
+#include <AK/Vector.h>
+#include <LibWebCommon/HTML/ActivateTab.h>
+#include <LibWebView/Autocomplete.h>
+#include <LibWebView/Settings.h>
+#include <UI/Qt/BookmarkStore.h>
+
+#include <QObject>
+#include <QPointer>
+
+class QAction;
+class QMenu;
+class QWidget;
+
+namespace Ladybird {
+
+// Everything about bookmarks: they are a feature of this application, of which the Hub knows nothing.
+class Bookmarks final
+    : public BookmarkStoreObserver
+    , public WebView::SettingsObserver {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    explicit Bookmarks(BookmarkStore&);
+    virtual ~Bookmarks() override;
+
+    void add_bookmark(BookmarkItem::Bookmark, Optional<String const&> target_folder_id = {});
+    Vector<WebView::AutocompleteSuggestion> suggestions_for(StringView query, size_t max_suggestions) const;
+
+    QMenu& create_menu(QWidget& parent);
+    QAction& create_bookmark_action(QWidget& parent, BookmarkItem const&, Optional<String const&> parent_folder_id = {});
+    QMenu& create_folder_menu(QWidget& parent, BookmarkItem const&, Optional<String const&> parent_folder_id = {});
+
+    enum class ContextMenuType {
+        Bar,
+        Bookmark,
+        Folder,
+    };
+    QMenu& create_context_menu(QWidget& parent, ContextMenuType, String const& id = {}, Optional<String> target_folder_id = {}, Optional<String> parent_folder_id = {});
+
+    QAction* toggle_bookmark_bar_action() { return m_toggle_bookmark_bar_action; }
+    void update_toggle_bookmark_action();
+    void open_in_new_tab(String const& bookmark_id, Web::HTML::ActivateTab);
+
+private:
+    virtual void bookmarks_changed() override;
+
+    virtual void appearance_changed() override;
+    virtual void tab_settings_changed() override;
+
+    void create_actions();
+    void add_show_bookmarks_bar_menu(QMenu&);
+    void rebuild_menu_items(QMenu&);
+    void update_show_bookmarks_bar_actions();
+
+    void open_url(URL::URL const&) const;
+    void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab) const;
+    void open_url_in_new_window(String const& bookmark_id, WebView::IsPrivate) const;
+    void open_folder_in_new_tabs(String const& folder_id) const;
+
+    void update_autocomplete_bookmarks();
+
+    BookmarkStore& m_store;
+
+    QObject m_action_owner;
+    QAction* m_manage_bookmarks_action { nullptr };
+    QAction* m_toggle_bookmark_action { nullptr };
+    QAction* m_bookmark_all_tabs_action { nullptr };
+    QAction* m_bookmarks_separator { nullptr };
+    QAction* m_toggle_bookmark_bar_action { nullptr };
+    QAction* m_show_bookmarks_bar_always_action { nullptr };
+    QAction* m_show_bookmarks_bar_never_action { nullptr };
+    QAction* m_show_bookmarks_bar_on_hover_action { nullptr };
+    QAction* m_show_bookmarks_bar_on_new_tab_page_action { nullptr };
+    Vector<QPointer<QMenu>> m_menus;
+    Vector<QPointer<QMenu>> m_show_bookmarks_bar_menus;
+
+    Vector<WebView::AutocompleteBookmark> m_autocomplete_bookmarks;
+};
+
+}

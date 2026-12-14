@@ -16,6 +16,7 @@ from Generators.libweb_bindings.cpp_types import interface_like_type_for_idl_typ
 from Generators.libweb_bindings.cpp_types import is_buffer_source_type
 from Generators.libweb_bindings.cpp_types import is_optional_without_default
 from Generators.libweb_bindings.cpp_types import is_string_type
+from Generators.libweb_bindings.cpp_types import static_utf16_fly_string
 from Generators.libweb_bindings.includes import GeneratedIncludes
 from Utils.utils import make_name_acceptable_cpp
 from Utils.utils import string_to_cpp_enum_name
@@ -98,7 +99,7 @@ def write_dictionary_to_javascript_value_conversion(
 
 
 def integer_to_javascript_value(cpp_type_name: str, value: str, includes: GeneratedIncludes) -> str:
-    includes.add("LibWeb/WebIDL/Types.h")
+    includes.add("LibWebCommon/WebIDL/Types.h")
     return f"JS::Value(static_cast<{cpp_type_name}>({value}))"
 
 
@@ -249,7 +250,7 @@ def interface_to_javascript_value(
     includes.add(interface_like_type.implementation_header)
     wrapper_world_argument = wrapper_world or f"host_defined_wrapper_world({realm})"
     if interface_like_type.name == "WindowProxy":
-        # WindowProxy is already a PlatformObject, but is not a Wrappable.
+        # WindowProxy is not a Wrappable. Its JS value is the exotic object it holds.
         includes.add("LibWeb/Bindings/WrapperWorld.h")
         includes.add("LibWeb/HTML/BrowsingContext.h")
         return f"""[&]() -> JS::Value {{
@@ -263,8 +264,8 @@ def interface_to_javascript_value(
         if (!object)
             return JS::js_null();
         if (auto browsing_context = object->associated_browsing_context())
-            return browsing_context->window_proxy_for({wrapper_world_argument}, {realm});
-        return object.ptr();
+            return &browsing_context->window_proxy_for({wrapper_world_argument}, {realm})->object();
+        return &object->object();
     }}()"""
     if interface_like_type.name == "EventTarget":
         includes.add("AK/TypeCasts.h")
@@ -285,10 +286,11 @@ def interface_to_javascript_value(
             return JS::js_null();
         if (auto* window = as_if<HTML::Window>(object.ptr())) {{
             if (auto browsing_context = window->browsing_context())
-                return JS::Value(static_cast<JS::Object*>(browsing_context->window_proxy_for({wrapper_world_argument}, {realm})));
+                return JS::Value(&browsing_context->window_proxy_for({wrapper_world_argument}, {realm})->object());
         }}
-        return JS::Value(static_cast<JS::Object*>(wrap({wrapper_world_argument}, {realm}, GC::Ref {{ *object }}).ptr()));
+        return JS::Value(web_bindings_wrap(&{realm}, object.ptr()));
     }}()"""
+    includes.add("LibWeb/Bindings/RustInterface.h")
     includes.add("LibWeb/Bindings/Wrappable.h")
     includes.add("LibWeb/Bindings/WrapperWorld.h")
     # The result of converting an IDL interface type value to a JavaScript value is the Object value that represents a
@@ -303,8 +305,22 @@ def interface_to_javascript_value(
         auto object = GC::Ptr {{ object_ptr }};
         if (!object)
             return JS::js_null();
-        return wrap({wrapper_world_argument}, {realm}, object).ptr();
+        return JS::Value({wrap_object_expression("object", realm)});
     }}()"""
+
+
+def wrap_object_expression(object_expression: str, realm: str) -> str:
+    """The wrapper, a JS::Object*, of the non-null object that `object_expression` names in the wrapper world of the
+    realm: the Rust bindings find or create the wrapper of an implementation object of a C++ interface, a
+    Bindings::Wrappable, and the Rust bindings generated for the interfaces implemented in Rust that of their objects."""
+    return f"""[&](auto const& object_to_wrap) -> JS::Object* {{
+            using ObjectType = RemoveCVReference<decltype(*object_to_wrap)>;
+            auto* object_pointer = const_cast<ObjectType*>(&*object_to_wrap);
+            if constexpr (IsBaseOf<RustInterfaceCell, ObjectType>)
+                return web_rust_bindings_wrap(&{realm}, to_underlying(ObjectType::s_interface_name), object_pointer);
+            else
+                return web_bindings_wrap(&{realm}, object_pointer);
+        }}({object_expression})"""
 
 
 # 3.2.16. Callback interface types, https://webidl.spec.whatwg.org/#js-callback-interface
@@ -366,8 +382,10 @@ def dictionary_to_javascript_value(
                 member, value, includes, context, realm
             )
 
-            generated_conversion += """
+            generated_conversion += f"""
         // 1. Let key be the identifier of member.
+        {static_utf16_fly_string(f"{cpp_name(member)}_key", member.name)}
+
         // 2. If V[key] exists, then:
 """
             if member_exists:
@@ -377,7 +395,7 @@ def dictionary_to_javascript_value(
         // 1. Let idlValue be V[key].
         // 2. Let value be the result of converting idlValue to a JavaScript value.
         // 3. Perform ! CreateDataPropertyOrThrow(O, key, value).
-        MUST(dictionary_object->create_data_property("{member.name}"_utf16_fly_string, {converted_member_value}));
+        MUST(dictionary_object->create_data_property({cpp_name(member)}_key, {converted_member_value}));
 """
             if member_exists:
                 generated_conversion += "        }\n"
@@ -446,11 +464,18 @@ def sequence_to_javascript_value(
 ) -> str:
     includes.add("LibJS/Runtime/Array.h")
     element_type = sequence_type.parameters[0]
-    length_name = "sequence_length"
-    array_name = "sequence_array"
-    index_name = "sequence_index"
-    element_name = "sequence_element"
-    js_element_name = "js_sequence_element"
+
+    # A sequence nested in the element of another sequence must not shadow the names of the outer conversion, as the
+    # value it converts refers to them.
+    nesting_depth = 0
+    while f"sequence_element{f'_{nesting_depth}' if nesting_depth else ''}" in value:
+        nesting_depth += 1
+    suffix = f"_{nesting_depth}" if nesting_depth else ""
+    length_name = f"sequence_length{suffix}"
+    array_name = f"sequence_array{suffix}"
+    index_name = f"sequence_index{suffix}"
+    element_name = f"sequence_element{suffix}"
+    js_element_name = f"js_sequence_element{suffix}"
     converted_element = to_javascript_value(element_type, element_name, includes, context, realm, wrapper_world)
 
     freeze_array = ""
@@ -510,9 +535,7 @@ def record_to_javascript_value(
     key_name = "record_key"
     value_name = "record_value"
     converted_value = to_javascript_value(value_type, value_name, includes, context, realm, wrapper_world)
-    converted_key = (
-        f"Utf16FlyString {{ {key_name} }}" if "Utf16" in key_type.name else f"Utf16FlyString::from_utf8({key_name})"
-    )
+    converted_key = f"Utf16FlyString::from_utf8({key_name})" if key_type.name == "ByteString" else key_name
 
     return f"""[&]() -> JS::Value {{
         // 1. Let result be OrdinaryObjectCreate(%Object.prototype%).
@@ -664,11 +687,11 @@ def to_javascript_value(
     if type_name == "unrestricted double":
         return unrestricted_double_to_javascript_value(value)
 
-    if type_name in ("CSSOMString", "DOMString", "Utf16CSSOMString", "Utf16DOMString"):
+    if type_name in ("CSSOMString", "DOMString"):
         return domstring_to_javascript_value(value, includes)
     if type_name in ("ByteString",):
         return bytestring_to_javascript_value(value, includes)
-    if type_name in ("USVString", "Utf16USVString"):
+    if type_name == "USVString":
         return usvstring_to_javascript_value(value, includes)
 
     if context.enumeration(idl_type) is not None:

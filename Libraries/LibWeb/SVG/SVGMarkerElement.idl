@@ -1,0 +1,29 @@
+// https://svgwg.org/svg2-draft/painting.html#InterfaceSVGMarkerElement
+[Exposed=Window, RustBindings]
+interface SVGMarkerElement : SVGElement {
+
+    // Marker Unit Types
+    const unsigned short SVG_MARKERUNITS_UNKNOWN = 0;
+    const unsigned short SVG_MARKERUNITS_USERSPACEONUSE = 1;
+    const unsigned short SVG_MARKERUNITS_STROKEWIDTH = 2;
+
+    // Marker Orientation Types
+    const unsigned short SVG_MARKER_ORIENT_UNKNOWN = 0;
+    const unsigned short SVG_MARKER_ORIENT_AUTO = 1;
+    const unsigned short SVG_MARKER_ORIENT_ANGLE = 2;
+    const unsigned short SVG_MARKER_ORIENT_AUTO_START_REVERSE = 3;
+
+    [SameObject, ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedLength refX;
+    [SameObject, ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedLength refY;
+    [SameObject, ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedEnumeration markerUnits;
+    [SameObject, ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedLength markerWidth;
+    [SameObject, ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedLength markerHeight;
+    [SameObject, ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedEnumeration orientType;
+    [SameObject, ImplementedIn=Rust, CppGetter] readonly attribute SVGAnimatedAngle orientAngle;
+    [Reflect] attribute DOMString orient;
+
+    [ImplementedIn=Rust] undefined setOrientToAuto();
+    [ImplementedIn=Rust] undefined setOrientToAngle(SVGAngle angle);
+};
+
+SVGMarkerElement includes SVGFitToViewBox;

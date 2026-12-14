@@ -8,126 +8,25 @@
 #include <AK/JsonObject.h>
 #include <AK/JsonValue.h>
 #include <AK/LexicalPath.h>
-#include <AK/Platform.h>
 #include <AK/Utf16String.h>
 #include <LibCore/Directory.h>
-#include <LibCore/Environment.h>
 #include <LibCore/File.h>
-#include <LibCore/Process.h>
-#include <LibCore/Resource.h>
-#include <LibCore/ResourceImplementationFile.h>
 #include <LibCore/System.h>
 #include <LibFileSystem/FileSystem.h>
-#include <LibWeb/HTML/SelectedFile.h>
+#include <LibURL/URL.h>
+#include <LibWebCommon/HTML/SelectedFile.h>
+#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Utilities.h>
 
-#define TOKENCAT(x, y) x##y
-#define STRINGIFY(x) TOKENCAT(x, sv)
+#if defined(AK_OS_WINDOWS)
+#    include <AK/Windows.h>
+#endif
+
+#if defined(AK_OS_LINUX)
+#    include <linux/magic.h>
+#endif
 
 namespace WebView {
-
-// This is expected to be set from the build scripts, if a packager desires
-#if defined(LADYBIRD_LIBEXECDIR)
-static constexpr auto libexec_path = STRINGIFY(LADYBIRD_LIBEXECDIR);
-#else
-static constexpr auto libexec_path = "libexec"sv;
-#endif
-
-ByteString& s_ladybird_resource_root = *new ByteString;
-static auto& s_ladybird_binary_path = *new Optional<ByteString>;
-
-Optional<ByteString>& s_mach_server_name = *new Optional<ByteString>;
-
-Optional<ByteString const&> mach_server_name()
-{
-    if (s_mach_server_name.has_value())
-        return *s_mach_server_name;
-    return {};
-}
-
-void set_mach_server_name(ByteString name)
-{
-    s_mach_server_name = move(name);
-}
-
-ByteString mach_server_name_for_process(StringView process_name, pid_t pid)
-{
-    return ByteString::formatted("org.ladybird.{}.helper.{}", process_name, pid);
-}
-
-static ErrorOr<ByteString> application_directory()
-{
-    if (s_ladybird_binary_path.has_value())
-        return *s_ladybird_binary_path;
-
-    auto current_executable_path = TRY(Core::System::current_executable_path());
-    return LexicalPath::dirname(current_executable_path);
-}
-
-[[gnu::used]] static LexicalPath find_prefix(LexicalPath const& application_directory);
-static LexicalPath find_prefix(LexicalPath const& application_directory)
-{
-    if (application_directory.string().ends_with(libexec_path)) {
-        // Strip libexec_path if it's there
-        return LexicalPath(application_directory.string().substring_view(0, application_directory.string().length() - libexec_path.length()));
-    }
-
-    // Otherwise, we are in $prefix/bin
-    return application_directory.parent();
-}
-
-void platform_init(Optional<ByteString> ladybird_binary_path)
-{
-    s_ladybird_binary_path = move(ladybird_binary_path);
-
-    s_ladybird_resource_root = [] {
-        auto home = Core::Environment::get("XDG_CONFIG_HOME"sv)
-                        .value_or_lazy_evaluated_optional([]() { return Core::Environment::get("HOME"sv); });
-        if (home.has_value()) {
-            auto home_lagom = ByteString::formatted("{}/.lagom", home);
-            if (FileSystem::is_directory(home_lagom))
-                return home_lagom;
-        }
-        auto app_dir = MUST(application_directory());
-#ifdef AK_OS_MACOS
-        return LexicalPath(app_dir).parent().append("Resources"sv).string();
-#else
-        return find_prefix(LexicalPath(app_dir)).append("share/Lagom"sv).string();
-#endif
-    }();
-
-    Core::ResourceImplementation::install(make<Core::ResourceImplementationFile>(MUST(String::from_byte_string(s_ladybird_resource_root))));
-}
-
-ErrorOr<Vector<ByteString>> get_paths_for_helper_process(StringView process_name)
-{
-    auto application_path = TRY(application_directory());
-    Vector<ByteString> paths;
-
-#if !defined(AK_OS_MACOS) && !defined(AK_OS_WINDOWS)
-    auto prefix = find_prefix(LexicalPath(application_path));
-    TRY(paths.try_append(LexicalPath::join(prefix.string(), libexec_path, process_name).string()));
-    TRY(paths.try_append(LexicalPath::join(prefix.string(), "bin"sv, process_name).string()));
-#endif
-    TRY(paths.try_append(ByteString::formatted("{}/{}", application_path, process_name)));
-    TRY(paths.try_append(ByteString::formatted("./{}", process_name)));
-    // NOTE: Add platform-specific paths here
-    return paths;
-}
-
-ErrorOr<void> handle_attached_debugger()
-{
-#if defined(AK_OS_LINUX)
-    // Let's ignore SIGINT if we're being debugged because GDB incorrectly forwards the signal to us even when it's set
-    // to "nopass". See https://sourceware.org/bugzilla/show_bug.cgi?id=9425 for details.
-    if (TRY(Core::Process::is_being_debugged())) {
-        dbgln("Debugger is attached, ignoring SIGINT");
-        TRY(Core::System::signal(SIGINT, SIG_IGN));
-    }
-#endif
-
-    return {};
-}
 
 ErrorOr<Web::HTML::SelectedFile> create_selected_file(ByteString const& file_path)
 {
@@ -142,7 +41,41 @@ ErrorOr<Web::HTML::SelectedFile> create_selected_file(ByteString const& file_pat
     auto name = Utf16String::from_utf8(LexicalPath::basename(file_path));
 
     auto file = TRY(Core::File::open(file_path, Core::File::OpenMode::Read));
-    return Web::HTML::SelectedFile { move(name), IPC::File::adopt_file(move(file)) };
+    auto last_modified = Web::HTML::SelectedFile::last_modified_time_of_file(file->handle());
+    return Web::HTML::SelectedFile { move(name), IPC::File::adopt_file(move(file)), last_modified };
+}
+
+ErrorOr<IPC::File> open_local_file_for_renderer(ByteString const& path)
+{
+#if defined(AK_OS_WINDOWS)
+    auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
+
+    // Files and directories are disk handles, while devices and pipes are not.
+    if (GetFileType(file->handle().native()) != FILE_TYPE_DISK)
+        return Error::from_errno(EACCES);
+    return IPC::File::adopt_file(move(file));
+#else
+    auto canonical_path = TRY(FileSystem::real_path(path));
+
+#    if defined(AK_OS_MACOS)
+    // A /dev/fd entry opens a descriptor of the UI process, which reads as whatever file is behind it. Only the path
+    // says it's on devfs, so this is checked before the open.
+    auto path_file_system = TRY(Core::System::statfs(canonical_path));
+    if (StringView { path_file_system.f_fstypename, strnlen(path_file_system.f_fstypename, sizeof(path_file_system.f_fstypename)) } == "devfs"sv)
+        return Error::from_errno(EACCES);
+#    endif
+
+    auto file = TRY(Core::File::open_regular_file_or_directory(canonical_path));
+
+#    if defined(AK_OS_LINUX)
+    // procfs and sysfs can be mounted anywhere and expose information about the opening process.
+    auto file_system = TRY(Core::System::fstatfs(file->fd()));
+    if (file_system.f_type == PROC_SUPER_MAGIC || file_system.f_type == SYSFS_MAGIC)
+        return Error::from_errno(EACCES);
+#    endif
+
+    return IPC::File::adopt_file(move(file));
+#endif
 }
 
 ErrorOr<JsonObject> read_json_file(ByteString const& path)
@@ -171,6 +104,16 @@ ErrorOr<void> write_json_file(ByteString const& path, JsonValue const& value)
     TRY(file->write_until_depleted(value.serialized()));
 
     return {};
+}
+
+ByteString sleep_inhibition_reason(StringView activity, URL::URL const& url, IsPrivate is_private)
+{
+    if (is_private == IsPrivate::Yes || !url.host().has_value())
+        return activity;
+    auto host = url.serialized_host();
+    if (host.is_empty())
+        return activity;
+    return ByteString::formatted("{} on {}", activity, host);
 }
 
 }

@@ -6,9 +6,7 @@
 
 #pragma once
 
-#include <AK/FlyString.h>
-#include <LibWeb/CSS/Parser/ComponentValue.h>
-#include <LibWeb/CSS/Parser/Token.h>
+#include <AK/Utf16FlyString.h>
 #include <LibWeb/CSS/StyleValues/StyleValue.h>
 
 namespace Web::CSS {
@@ -19,8 +17,6 @@ public:
 
     virtual double raw_value() const = 0;
     virtual Utf16FlyString unit_name() const = 0;
-    Vector<Parser::ComponentValue> tokenize() const;
-    GC::Ref<CSSStyleValue> reify(Utf16FlyString const& associated_property) const;
 
 protected:
     DimensionStyleValue(Type type, StyleValueFFI::StyleValueData const* value)

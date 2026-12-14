@@ -15,15 +15,13 @@
 #include <LibGfx/Palette.h>
 #include <LibMain/Main.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/CSS/PreferredColorScheme.h>
-#include <LibWeb/CSS/PreferredContrast.h>
-#include <LibWeb/CSS/PreferredMotion.h>
 #include <LibWeb/DOM/Attr.h>
 #include <LibWeb/DOM/CharacterData.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
 #include <LibWeb/DOM/DocumentType.h>
 #include <LibWeb/DOM/Element.h>
+#include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/HTMLTemplateElement.h>
@@ -34,6 +32,10 @@
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/FontPlugin.h>
+#include <LibWebCommon/CSS/PreferredColorScheme.h>
+#include <LibWebCommon/CSS/PreferredContrast.h>
+#include <LibWebCommon/CSS/PreferredMotion.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
 
 class DumpHTMLTreePageClient final : public Web::PageClient {
     GC_CELL(DumpHTMLTreePageClient, Web::PageClient);
@@ -49,7 +51,9 @@ public:
 
     void set_page(GC::Ref<Web::Page> page) { m_page = page; }
 
-    virtual u64 id() const override { return 0; }
+    virtual Web::PageId id() const override { return Web::PageId { 0 }; }
+    // This page never talks to a UI process, so its ids only need to be unique within it.
+    virtual Web::HTML::CrossProcessId allocate_cross_process_id() override { return m_cross_process_id_allocator.allocate(); }
     virtual Web::Page& page() override { return *m_page; }
     virtual Web::Page const& page() const override { return *m_page; }
     virtual bool is_connection_open() const override { return true; }
@@ -63,7 +67,7 @@ public:
     virtual Web::CSS::PreferredMotion preferred_motion() const override { return Web::CSS::PreferredMotion::Auto; }
     virtual size_t screen_count() const override { return 1; }
     virtual Queue<Web::QueuedInputEvent>& input_event_queue() override { return m_input_event_queue; }
-    virtual void report_finished_handling_input_event([[maybe_unused]] u64 page_id, [[maybe_unused]] Web::EventResult event_was_handled) override { }
+    virtual void report_finished_handling_input_event([[maybe_unused]] Web::PageId page_id, [[maybe_unused]] u64 event_id, [[maybe_unused]] Web::EventResult event_was_handled) override { }
     virtual void request_frame() override { }
     virtual void request_file(Web::FileRequest) override { }
     virtual bool is_headless() const override { return true; }
@@ -74,7 +78,6 @@ private:
         auto buffer = MUST(Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme)));
         auto* theme = buffer.data<Gfx::SystemTheme>();
         theme->color[to_underlying(Gfx::ColorRole::Window)] = Color(Color::White).value();
-        theme->color[to_underlying(Gfx::ColorRole::WindowText)] = Color(Color::Black).value();
         m_palette_impl = Gfx::PaletteImpl::create_with_anonymous_buffer(buffer);
     }
 
@@ -87,6 +90,7 @@ private:
     GC::Ptr<Web::Page> m_page;
     RefPtr<Gfx::PaletteImpl> m_palette_impl;
     Queue<Web::QueuedInputEvent> m_input_event_queue;
+    Web::HTML::CrossProcessIdAllocator m_cross_process_id_allocator { .namespace_id = NumericLimits<u64>::max() };
 };
 
 GC_DEFINE_ALLOCATOR(DumpHTMLTreePageClient);
@@ -214,7 +218,7 @@ static void dump_element(Web::DOM::Element const& element, size_t indent)
         auto const& template_element = as<Web::HTML::HTMLTemplateElement>(element);
         dump_line_prefix(indent + 1);
         outln("#template-content");
-        dump_children(template_element.content(), indent + 2);
+        dump_children(Web::HTML::template_contents(template_element), indent + 2);
     }
 
     dump_children(element, indent + 1);
@@ -294,10 +298,18 @@ static GC::Ref<Web::DOM::Document> parse_html(Web::Page& page, Web::DOM::Documen
     return document;
 }
 
+static GC::Ref<Web::DOM::DocumentFragment> parse_html_fragment(Web::DOM::Element& context, Utf16View input, Web::HTML::FragmentFastPath fast_path)
+{
+    return MUST(Web::HTML::HTMLParser::parse_html_fragment(GC::Ref { context }, input,
+        Web::HTML::HTMLParser::AllowDeclarativeShadowRoots::No, Web::HTML::ParserScriptingMode::Inert, fast_path));
+}
+
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
     StringView file_path;
+    StringView fragment_context;
     bool silent = false;
+    bool skip_fragment_fast_path = false;
     int iterations = 1;
 
     Core::ArgsParser args_parser;
@@ -306,6 +318,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         "Use --silent for perf work on the parser itself.");
     args_parser.add_positional_argument(file_path, "Path to HTML file (or - for stdin)", "file", Core::ArgsParser::Required::No);
     args_parser.add_option(silent, "Don't print anything (for benchmarking)", "silent", 'q');
+    args_parser.add_option(fragment_context, "Parse the input as a fragment in an element with this tag name", "fragment", 'f', "tag");
+    args_parser.add_option(skip_fragment_fast_path, "Parse fragments with the tree builder only", "skip-fragment-fast-path");
     args_parser.add_option(iterations, "Run the parser N times, reporting timing unless --silent is used", "iterations", 'n', "count");
     args_parser.parse(arguments);
 
@@ -331,7 +345,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     [[maybe_unused]] auto& event_loop = Core::EventLoop::initialize_for_current_thread();
     Web::Platform::EventLoopPlugin::install(*new Web::Platform::EventLoopPlugin);
     Web::Platform::FontPlugin::install(*new Web::Platform::FontPlugin(false));
-    Web::Bindings::initialize_main_thread_vm(Web::HTML::AgentType::SimilarOriginWindow);
+    Web::Bindings::initialize_agent(Web::HTML::AgentType::SimilarOriginWindow);
 
     auto& vm = Web::Bindings::main_thread_vm();
     auto page_client = DumpHTMLTreePageClient::create(vm);
@@ -339,23 +353,35 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     page->set_is_scripting_enabled(false);
     page_client->set_page(page);
     page->set_top_level_traversable(Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(page, nullptr, {}));
-    auto& origin_document = *page->top_level_traversable()->active_document();
+    auto& origin_document = *page->local_traversable()->active_document();
 
     auto timer = Core::ElapsedTimer::start_new();
 
-    for (int i = 0; i < iterations; i++) {
-        auto document = parse_html(page, origin_document, input);
-        if (!silent && i == 0)
-            dump_tree(document);
+    if (fragment_context.is_empty()) {
+        for (int i = 0; i < iterations; i++) {
+            auto document = parse_html(page, origin_document, input);
+            if (!silent && i == 0)
+                dump_tree(document);
+        }
+    } else {
+        auto document = parse_html(page, origin_document, "<!DOCTYPE html>"sv);
+        auto context = MUST(Web::DOM::create_element(document, Utf16FlyString::from_utf8(fragment_context), Web::Namespace::HTML));
+        auto fragment_input = Utf16String::from_utf8_with_replacement_character(input);
+        auto fast_path = skip_fragment_fast_path ? Web::HTML::FragmentFastPath::Skip : Web::HTML::FragmentFastPath::Allow;
+        for (int i = 0; i < iterations; i++) {
+            auto fragment = parse_html_fragment(context, fragment_input, fast_path);
+            if (!silent && i == 0)
+                dump_tree(fragment);
+        }
     }
 
     if (iterations > 1 && !silent) {
-        auto elapsed_ms = timer.elapsed_milliseconds();
-        warnln("input={}B iterations={} total={}ms ({:.3f}ms/iter)",
+        auto elapsed_us = timer.elapsed_time().to_microseconds();
+        warnln("input={}B iterations={} total={}ms ({:.4f}ms/iter)",
             input_data.size(),
             iterations,
-            elapsed_ms,
-            static_cast<double>(elapsed_ms) / iterations);
+            elapsed_us / 1000,
+            static_cast<double>(elapsed_us) / 1000 / iterations);
     }
 
     return 0;

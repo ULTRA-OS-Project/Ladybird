@@ -6,96 +6,57 @@
 
 #pragma once
 
-#include <AK/Function.h>
-#include <AK/SinglyLinkedList.h>
-#include <LibJS/Forward.h>
-#include <LibWeb/Bindings/Wrappable.h>
+#include <AK/ByteBuffer.h>
+#include <AK/Optional.h>
+#include <LibGC/Cell.h>
+#include <LibGC/Function.h>
+#include <LibWeb/Bindings/ReadableStreamDefaultReader.h>
+#include <LibWeb/Bindings/RustInterface.h>
+#include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/Streams/ReadableStreamGenericReader.h>
+#include <LibWeb/Streams/ReadableStream.h>
+#include <LibWeb/WebIDL/Promise.h>
 
 namespace Web::Streams {
 
-struct ReadableStreamReadResult {
-    JS::Value value;
-    bool done;
-};
-
-namespace Detail {
-
-class ReadableStreamPipeTo;
-
-}
-
-class ReadRequest : public JS::Cell {
-    GC_CELL(ReadRequest, JS::Cell);
+// https://streams.spec.whatwg.org/#read-request
+// NB: A read request of LibWeb's C++ code gets the bytes of a chunk that is a Uint8Array object, and none for any
+//     other chunk.
+class WEB_API ReadRequest : public GC::Cell {
+    GC_CELL(ReadRequest, GC::Cell);
 
 public:
-    virtual ~ReadRequest() = default;
+    virtual ~ReadRequest() override = default;
 
-    virtual void on_chunk(JS::Value chunk) = 0;
+    virtual void on_chunk(Optional<ByteBuffer> bytes) = 0;
     virtual void on_close() = 0;
-    virtual void on_error(JS::Value error) = 0;
-};
-
-class ReadLoopReadRequest final : public ReadRequest {
-    GC_CELL(ReadLoopReadRequest, ReadRequest);
-    GC_DECLARE_ALLOCATOR(ReadLoopReadRequest);
-
-public:
-    // successSteps, which is an algorithm accepting a byte sequence
-    using SuccessSteps = GC::Function<void(ByteBuffer)>;
-
-    // failureSteps, which is an algorithm accepting a JavaScript value
-    using FailureSteps = GC::Function<void(JS::Value error)>;
-
-private:
-    ReadLoopReadRequest(JS::Realm&, ReadableStreamDefaultReader&, GC::Ref<SuccessSteps>, GC::Ref<FailureSteps>);
-
-    virtual void visit_edges(Visitor&) override;
-
-    virtual void on_chunk(JS::Value chunk) override;
-    virtual void on_close() override;
-    virtual void on_error(JS::Value error) override;
-
-    GC::Ref<JS::Realm> m_realm;
-    GC::Ref<ReadableStreamDefaultReader> m_reader;
-    ByteBuffer m_bytes;
-    GC::Ref<SuccessSteps> m_success_steps;
-    GC::Ref<FailureSteps> m_failure_steps;
+    virtual void on_error(StreamError) = 0;
 };
 
 // https://streams.spec.whatwg.org/#readablestreamdefaultreader
-class ReadableStreamDefaultReader final
-    : public Bindings::GCAllocatedWrappable
-    , public ReadableStreamGenericReaderMixin {
-    WEB_WRAPPABLE(ReadableStreamDefaultReader, Bindings::GCAllocatedWrappable);
-    GC_DECLARE_ALLOCATOR(ReadableStreamDefaultReader);
+// The C++ side of a ReadableStreamDefaultReader, which is implemented in Rust (Libraries/LibWeb/Bindings/Rust/src/streams):
+// what the specifications that LibWeb implements in C++ use to read streams.
+class WEB_API ReadableStreamDefaultReader : public Bindings::RustInterfaceCell {
+    WEB_RUST_INTERFACE(ReadableStreamDefaultReader, readable_stream_default_reader)
 
 public:
-    static WebIDL::ExceptionOr<GC::Ref<ReadableStreamDefaultReader>> create(JS::Realm&, GC::Ref<ReadableStream>);
+    using SuccessSteps = GC::Function<void(ByteBuffer)>;
+    using FailureSteps = GC::Function<void(StreamError)>;
 
-    virtual ~ReadableStreamDefaultReader() override = default;
-
+    // https://streams.spec.whatwg.org/#default-reader-read
     GC::Ref<WebIDL::Promise> read();
 
-    void read_a_chunk(Fetch::Infrastructure::IncrementalReadLoopReadRequest& read_request);
-    void read_all_bytes(GC::Ref<ReadLoopReadRequest::SuccessSteps>, GC::Ref<ReadLoopReadRequest::FailureSteps>);
-    GC::Ref<WebIDL::Promise> read_all_bytes_deprecated();
+    // https://streams.spec.whatwg.org/#readablestreamdefaultreader-read-a-chunk
+    void read_a_chunk(ReadRequest&);
 
-    void release_lock();
+    // https://streams.spec.whatwg.org/#readablestreamdefaultreader-read-all-bytes
+    void read_all_bytes(GC::Ref<SuccessSteps>, GC::Ref<FailureSteps>);
 
-    SinglyLinkedList<GC::Ref<ReadRequest>>& read_requests() { return m_read_requests; }
+    // https://streams.spec.whatwg.org/#generic-reader-cancel, with undefined as the reason.
+    GC::Ref<WebIDL::Promise> cancel();
 
-    void set_readable_stream_pipe_to_operation(Badge<Detail::ReadableStreamPipeTo>, GC::Ptr<JS::Cell> readable_stream_pipe_to_operation) { m_readable_stream_pipe_to_operation = readable_stream_pipe_to_operation; }
-
-private:
-    ReadableStreamDefaultReader();
-
-    virtual void visit_edges(GC::Cell::Visitor&) override;
-
-    SinglyLinkedList<GC::Ref<ReadRequest>> m_read_requests;
-
-    GC::Ptr<JS::Cell> m_readable_stream_pipe_to_operation;
+    // The settings object of the realm of the reader's [[closedPromise]].
+    HTML::EnvironmentSettingsObject& closed_promise_settings_object() const;
 };
 
 }

@@ -1,0 +1,105 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The services of LibWeb's C++ bindings that the Rust bindings use, which the bindings generator defines in
+//! Bindings/IntrinsicDefinitions.cpp and Bindings/RustBindingsServices.cpp defines by hand.
+
+use core::ffi::c_void;
+
+unsafe extern "C" {
+    /// The interface prototype object of the interface in the realm, which the realm's intrinsics create on first use.
+    /// The realm and the object are the runtime's cells, and the interface name is a Web::Bindings::InterfaceName of an
+    /// interface implemented in Rust.
+    pub(crate) fn web_bindings_ensure_web_prototype(realm: *mut c_void, interface_name: u16) -> *mut c_void;
+
+    /// The interface object of the interface in the realm, likewise.
+    pub(crate) fn web_bindings_ensure_web_constructor(realm: *mut c_void, interface_name: u16) -> *mut c_void;
+
+    /// The iterator prototype object of the interface in the realm, likewise, for an interface with a pair iterator.
+    pub(crate) fn web_bindings_ensure_web_iterator_prototype(realm: *mut c_void, interface_name: u16) -> *mut c_void;
+
+    /// The wrapper world of the realm, a cell that the realm keeps alive, and whether it is the main world of its
+    /// agent, or null while the realm has no host defined data yet.
+    pub(crate) fn web_bindings_wrapper_world(realm: *mut c_void, is_main_world: *mut bool) -> *mut c_void;
+
+    /// Defines the unforgeable attributes of the interface implemented in C++ on the wrapper.
+    pub(crate) fn web_bindings_define_unforgeable_attributes(
+        realm: *mut c_void,
+        wrapper: *mut c_void,
+        interface_name: u16,
+    );
+
+    /// Pushes a new element queue onto the custom element reactions stack of the agent of the main thread, and answers
+    /// that stack, an HTML::CustomElementReactionsStack, which lives as long as the agent.
+    pub(crate) fn web_bindings_push_element_queue() -> *mut c_void;
+
+    /// Pops the element queue from the stack that web_bindings_push_element_queue() answered, and invokes the custom
+    /// element reactions in it.
+    pub(crate) fn web_bindings_pop_element_queue_and_invoke_reactions(reactions_stack: *mut c_void);
+
+    /// Whether the settings object exposes the [Experimental] member with the name, which is ASCII.
+    pub(crate) fn web_bindings_settings_object_exposes_experimental_member(
+        settings_object: *mut c_void,
+        name: ak::Span<'_, u8>,
+    ) -> bool;
+
+    /// Runs the steps with the context while an execution context of the settings object's realm is on the stack, as
+    /// an HTML::TemporaryExecutionContext puts it there, with callbacks enabled if `callbacks_enabled`.
+    pub(crate) fn web_bindings_with_temporary_execution_context(
+        settings_object: *mut c_void,
+        callbacks_enabled: bool,
+        context: *mut c_void,
+        steps: unsafe extern "C" fn(*mut c_void),
+    );
+
+    /// Whether the Bindings::Wrappable implements the interface, a Web::Bindings::InterfaceName of an interface that
+    /// LibWeb implements in C++.
+    pub(crate) fn web_bindings_wrappable_implements_interface(wrappable: *mut c_void, interface_name: u16) -> bool;
+
+    /// Whether a "require-trusted-types-for" Content Security Policy directive was ever made in this process.
+    pub(crate) fn web_bindings_a_require_trusted_types_for_directive_was_made() -> bool;
+
+    /// The start of the cell of the element's NamedNodeMap, which this makes where the element has none.
+    pub(crate) fn web_bindings_element_attribute_map(element: *mut c_void) -> *mut c_void;
+
+    /// The relevant global object of the node document of the node.
+    pub(crate) fn web_bindings_relevant_global_object_of_node_document(node: *mut c_void) -> *mut c_void;
+
+    /// The raw word of the AK::Utf16String that encoding-parsing-and-serializing the URL `url`, the raw word of an
+    /// AK::Utf16String, relative to the node document of the node results in, whose reference passes to the caller, or
+    /// zero for failure.
+    pub(crate) fn web_bindings_encoding_parse_and_serialize_url_relative_to_node_document(
+        node: *mut c_void,
+        url: usize,
+    ) -> usize;
+
+    /// Takes the exception that a step of a DOM algorithm threw, which `exception` holds and gives up: 0 for a simple
+    /// exception, whose type and message, a raw AK::Utf16String, it writes, 1 for a DOMException, which it writes, and
+    /// 2 for the pending JavaScript exception.
+    pub(crate) fn web_bindings_take_hook_exception(
+        exception: *mut libweb_rust::dom::bindings::HookException,
+        simple_exception_type: &mut u8,
+        message: &mut usize,
+        dom_exception: &mut *mut c_void,
+    ) -> u8;
+
+    /// The WindowProxy whose object scripts of the realm see for the WindowProxy, a pointer to a HTML::WindowProxy, or
+    /// null if the WindowProxy is null: the WindowProxy of its browsing context for the wrapper world of the realm, or
+    /// the WindowProxy itself if it has none.
+    pub(crate) fn web_bindings_window_proxy_in_realm(window_proxy: *mut c_void, realm: *mut c_void) -> *mut c_void;
+
+    /// The exotic object of the WindowProxy, a pointer to a live HTML::WindowProxy.
+    pub(crate) fn web_html_window_proxy_object(window_proxy: *mut c_void) -> *mut c_void;
+
+    /// Runs the extract an origin operation, https://html.spec.whatwg.org/multipage/browsers.html#extract-an-origin, of
+    /// an implementation object of LibWeb's C++, given as its Bindings::Wrappable, and calls `on_origin` with the
+    /// origin, which it lends for the call, if that is not null. Returns whether it called `on_origin`.
+    pub(crate) fn web_bindings_extract_an_origin(
+        wrappable: *mut c_void,
+        ctx: *mut c_void,
+        on_origin: unsafe extern "C" fn(*mut c_void, *const liburl_rust::FfiOrigin),
+    ) -> bool;
+}

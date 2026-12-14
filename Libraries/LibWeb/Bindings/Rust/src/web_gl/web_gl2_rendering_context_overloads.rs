@@ -1,0 +1,641 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! https://registry.khronos.org/webgl/specs/latest/2.0/#3.7
+//!
+//! The operations of a WebGL 2 context that it has more overloads of than a WebGL 1 context.
+
+use super::buffer_source::{destination_bytes, write_checked};
+use super::constants::{GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_OUT_OF_MEMORY};
+use super::pixel_unpacking::is_valid_2d_pixel_unpack_state;
+use super::proxy::recorder::Proxy;
+use super::state::{RenderingContext, TextureTargets, UploadSource, WebGL2};
+use super::types::Float32List;
+use super::web_gl_rendering_context_overloads::{Int32List, TexImageSource};
+use super::web_gl_uniform_location::WebGLUniformLocation;
+use crate::bindings::conversions::ArrayBufferView;
+use crate::bindings::interface::Ref;
+use crate::bindings::{CallContext, WebIdlResult};
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the operations have the arguments of the GL functions"
+)]
+impl RenderingContext<WebGL2> {
+    pub(crate) fn buffer_data_with_offset(
+        &self,
+        _: &mut CallContext,
+        target: u32,
+        src_data: ArrayBufferView,
+        usage: u32,
+        src_offset: u64,
+        length: u32,
+    ) -> WebIdlResult<()> {
+        self.buffer_data_from_source(target, src_data.into(), src_offset, length, usage);
+        Ok(())
+    }
+
+    pub(crate) fn buffer_sub_data_with_offset(
+        &self,
+        _: &mut CallContext,
+        target: u32,
+        dst_byte_offset: i64,
+        src_data: ArrayBufferView,
+        src_offset: u64,
+        length: u32,
+    ) -> WebIdlResult<()> {
+        self.buffer_sub_data_from_source(target, dst_byte_offset, src_data.into(), src_offset, length);
+        Ok(())
+    }
+
+    pub(crate) fn tex_image2d(
+        &self,
+        cx: &mut CallContext,
+        target: u32,
+        level: i32,
+        internalformat: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+        format: u32,
+        r#type: u32,
+        pixels: Option<ArrayBufferView>,
+    ) -> WebIdlResult<()> {
+        if let Some(pixels) = pixels {
+            return self.tex_image2d_with_offset(
+                cx,
+                target,
+                level,
+                internalformat,
+                width,
+                height,
+                border,
+                format,
+                r#type,
+                pixels,
+                0,
+            );
+        }
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, UploadSource::ArrayBufferView)? {
+            return Ok(());
+        }
+        self.proxy.tex_image2d_robust_angle(
+            target,
+            level,
+            internalformat,
+            width,
+            height,
+            border,
+            format,
+            r#type,
+            0,
+            None,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn tex_image2d_with_size_and_source(
+        &self,
+        _: &mut CallContext,
+        target: u32,
+        level: i32,
+        internalformat: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+        format: u32,
+        r#type: u32,
+        source: TexImageSource,
+    ) -> WebIdlResult<()> {
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, UploadSource::Image(&source))? {
+            return Ok(());
+        }
+        // https://registry.khronos.org/OpenGL-Refpages/es3.0/html/glTexImage2D.xhtml
+        // border: This value must be 0.
+        if border != 0 {
+            self.set_error(GL_INVALID_VALUE);
+            return Ok(());
+        }
+
+        let Some((frame, mut upload)) = self.read_texture_image_source(&source, format, r#type)? else {
+            return Ok(());
+        };
+        upload.destination_size = Some((width, height));
+        self.proxy
+            .tex_image2d_from_bitmap(target, level, internalformat, format, r#type, frame, upload);
+        Ok(())
+    }
+
+    pub(crate) fn tex_image2d_with_offset(
+        &self,
+        _: &mut CallContext,
+        target: u32,
+        level: i32,
+        internalformat: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+        format: u32,
+        r#type: u32,
+        src_data: ArrayBufferView,
+        src_offset: u64,
+    ) -> WebIdlResult<()> {
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, UploadSource::ArrayBufferView)? {
+            return Ok(());
+        }
+        let Ok(texture_data) = self.texture_data_for_2d_upload(src_data, src_offset, width, height, format, r#type)
+        else {
+            self.set_error(GL_INVALID_OPERATION);
+            return Ok(());
+        };
+        let buf_size = texture_data.gl_size();
+        // SAFETY: Recording the command neither runs script nor allocates a cell.
+        unsafe {
+            self.upload_texture_data(&texture_data, |texture_data| {
+                self.proxy.tex_image2d_robust_angle(
+                    target,
+                    level,
+                    internalformat,
+                    width,
+                    height,
+                    border,
+                    format,
+                    r#type,
+                    buf_size,
+                    texture_data,
+                );
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tex_sub_image2d(
+        &self,
+        cx: &mut CallContext,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        r#type: u32,
+        pixels: Option<ArrayBufferView>,
+    ) -> WebIdlResult<()> {
+        if let Some(pixels) = pixels {
+            return self.tex_sub_image2d_with_offset(
+                cx, target, level, xoffset, yoffset, width, height, format, r#type, pixels, 0,
+            );
+        }
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, UploadSource::ArrayBufferView)? {
+            return Ok(());
+        }
+        if !is_valid_2d_pixel_unpack_state(width, &self.unpack_state.get()) {
+            self.set_error(GL_INVALID_OPERATION);
+            return Ok(());
+        }
+        self.proxy
+            .tex_sub_image2d_robust_angle(target, level, xoffset, yoffset, width, height, format, r#type, 0, None);
+        Ok(())
+    }
+
+    pub(crate) fn tex_sub_image2d_with_size_and_source(
+        &self,
+        _: &mut CallContext,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        r#type: u32,
+        source: TexImageSource,
+    ) -> WebIdlResult<()> {
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, UploadSource::Image(&source))? {
+            return Ok(());
+        }
+        let Some((frame, mut upload)) = self.read_texture_image_source(&source, format, r#type)? else {
+            return Ok(());
+        };
+        upload.destination_size = Some((width, height));
+        self.proxy
+            .tex_sub_image2d_from_bitmap(target, level, xoffset, yoffset, format, r#type, frame, upload);
+        Ok(())
+    }
+
+    pub(crate) fn tex_sub_image2d_with_offset(
+        &self,
+        _: &mut CallContext,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        r#type: u32,
+        src_data: ArrayBufferView,
+        src_offset: u64,
+    ) -> WebIdlResult<()> {
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, UploadSource::ArrayBufferView)? {
+            return Ok(());
+        }
+        let Ok(texture_data) = self.texture_data_for_2d_upload(src_data, src_offset, width, height, format, r#type)
+        else {
+            self.set_error(GL_INVALID_OPERATION);
+            return Ok(());
+        };
+        let buf_size = texture_data.gl_size();
+        // SAFETY: Recording the command neither runs script nor allocates a cell.
+        unsafe {
+            self.upload_texture_data(&texture_data, |texture_data| {
+                self.proxy.tex_sub_image2d_robust_angle(
+                    target,
+                    level,
+                    xoffset,
+                    yoffset,
+                    width,
+                    height,
+                    format,
+                    r#type,
+                    buf_size,
+                    texture_data,
+                );
+            });
+        }
+        Ok(())
+    }
+
+    /// https://registry.khronos.org/webgl/specs/latest/2.0/#TEXIMAGE2D_SERVER_SIDE
+    pub(crate) fn tex_image2d_from_pixel_unpack_buffer(
+        &self,
+        _: &mut CallContext,
+        target: u32,
+        level: i32,
+        internalformat: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+        format: u32,
+        r#type: u32,
+        offset: i64,
+    ) -> WebIdlResult<()> {
+        let source = UploadSource::PixelUnpackBuffer(offset);
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, source)? {
+            return Ok(());
+        }
+        if !self.unpack_flags_allow_upload_without_conversion() {
+            return Ok(());
+        }
+        self.proxy.tex_image2d_from_pixel_unpack_buffer(
+            target,
+            level,
+            internalformat,
+            width,
+            height,
+            border,
+            format,
+            r#type,
+            offset,
+        );
+        Ok(())
+    }
+
+    /// https://registry.khronos.org/webgl/specs/latest/2.0/#TEXSUBIMAGE2D_SERVER_SIDE
+    pub(crate) fn tex_sub_image2d_from_pixel_unpack_buffer(
+        &self,
+        _: &mut CallContext,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        r#type: u32,
+        offset: i64,
+    ) -> WebIdlResult<()> {
+        let source = UploadSource::PixelUnpackBuffer(offset);
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, source)? {
+            return Ok(());
+        }
+        if !self.unpack_flags_allow_upload_without_conversion() {
+            return Ok(());
+        }
+        self.proxy.tex_sub_image2d_from_pixel_unpack_buffer(
+            target, level, xoffset, yoffset, width, height, format, r#type, offset,
+        );
+        Ok(())
+    }
+
+    /// https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6
+    pub(crate) fn compressed_tex_image2d_from_pixel_unpack_buffer(
+        &self,
+        _: &mut CallContext,
+        target: u32,
+        level: i32,
+        internalformat: u32,
+        width: i32,
+        height: i32,
+        border: i32,
+        image_size: i32,
+        offset: i64,
+    ) -> WebIdlResult<()> {
+        let source = UploadSource::PixelUnpackBuffer(offset);
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, source)? {
+            return Ok(());
+        }
+        if !self.compressed_texture_format_is_enabled(internalformat) {
+            return Ok(());
+        }
+        self.proxy.compressed_tex_image2d_from_pixel_unpack_buffer(
+            target,
+            level,
+            internalformat,
+            width,
+            height,
+            border,
+            image_size,
+            offset,
+        );
+        Ok(())
+    }
+
+    /// https://registry.khronos.org/webgl/specs/latest/2.0/#3.7.6
+    pub(crate) fn compressed_tex_sub_image2d_from_pixel_unpack_buffer(
+        &self,
+        _: &mut CallContext,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        image_size: i32,
+        offset: i64,
+    ) -> WebIdlResult<()> {
+        let source = UploadSource::PixelUnpackBuffer(offset);
+        if !self.allows_texture_upload(target, TextureTargets::Image2D, source)? {
+            return Ok(());
+        }
+        if !self.compressed_texture_format_is_enabled(format) {
+            return Ok(());
+        }
+        self.proxy.compressed_tex_sub_image2d_from_pixel_unpack_buffer(
+            target, level, xoffset, yoffset, width, height, format, image_size, offset,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn uniform1fv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Float32List,
+        src_offset: u64,
+        src_length: u32,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, src_offset, src_length, 1, Proxy::uniform1fv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform2fv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Float32List,
+        src_offset: u64,
+        src_length: u32,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, src_offset, src_length, 2, Proxy::uniform2fv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform3fv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Float32List,
+        src_offset: u64,
+        src_length: u32,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, src_offset, src_length, 3, Proxy::uniform3fv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform4fv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Float32List,
+        src_offset: u64,
+        src_length: u32,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, src_offset, src_length, 4, Proxy::uniform4fv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform1iv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Int32List,
+        src_offset: u64,
+        src_length: u32,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, src_offset, src_length, 1, Proxy::uniform1iv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform2iv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Int32List,
+        src_offset: u64,
+        src_length: u32,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, src_offset, src_length, 2, Proxy::uniform2iv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform3iv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Int32List,
+        src_offset: u64,
+        src_length: u32,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, src_offset, src_length, 3, Proxy::uniform3iv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform4iv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        v: Int32List,
+        src_offset: u64,
+        src_length: u32,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(location, &v, src_offset, src_length, 4, Proxy::uniform4iv);
+        Ok(())
+    }
+
+    pub(crate) fn uniform_matrix2fv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        transpose: bool,
+        data: Float32List,
+        src_offset: u64,
+        src_length: u32,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(
+            location,
+            &data,
+            src_offset,
+            src_length,
+            2 * 2,
+            |proxy, location, count, values| {
+                proxy.uniform_matrix2fv(location, count, transpose, values);
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn uniform_matrix3fv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        transpose: bool,
+        data: Float32List,
+        src_offset: u64,
+        src_length: u32,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(
+            location,
+            &data,
+            src_offset,
+            src_length,
+            3 * 3,
+            |proxy, location, count, values| {
+                proxy.uniform_matrix3fv(location, count, transpose, values);
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn uniform_matrix4fv(
+        &self,
+        _: &mut CallContext,
+        location: Option<Ref<WebGLUniformLocation>>,
+        transpose: bool,
+        data: Float32List,
+        src_offset: u64,
+        src_length: u32,
+    ) -> WebIdlResult<()> {
+        self.set_uniform_values(
+            location,
+            &data,
+            src_offset,
+            src_length,
+            4 * 4,
+            |proxy, location, count, values| {
+                proxy.uniform_matrix4fv(location, count, transpose, values);
+            },
+        );
+        Ok(())
+    }
+
+    /// https://registry.khronos.org/webgl/specs/latest/1.0/index.html#5.14.12
+    pub(crate) fn read_pixels(
+        &self,
+        cx: &mut CallContext,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        r#type: u32,
+        pixels: Option<ArrayBufferView>,
+    ) -> WebIdlResult<()> {
+        let Some(view) = pixels else {
+            self.set_error(GL_INVALID_VALUE);
+            return Ok(());
+        };
+        self.read_pixels_with_offset(cx, x, y, width, height, format, r#type, view, 0)
+    }
+
+    /// https://registry.khronos.org/webgl/specs/latest/2.0/#4.7.10
+    pub(crate) fn read_pixels_with_offset(
+        &self,
+        _: &mut CallContext,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        r#type: u32,
+        dst_data: ArrayBufferView,
+        dst_offset: u64,
+    ) -> WebIdlResult<()> {
+        // If a WebGLBuffer is bound to the PIXEL_PACK_BUFFER target, generates an INVALID_OPERATION error.
+        if self.pixel_pack_buffer_binding.get().is_some() {
+            self.set_error(GL_INVALID_OPERATION);
+            return Ok(());
+        }
+
+        // If pixel store parameter constraints are not met, generates an INVALID_OPERATION error.
+        // If dstData doesn't have enough space for the read operation starting at dstOffset, generate
+        // INVALID_OPERATION.
+        let Ok(destination_bytes) = destination_bytes(&dst_data, dst_offset) else {
+            self.set_error(GL_INVALID_OPERATION);
+            return Ok(());
+        };
+
+        let Ok(buf_size) = i32::try_from(destination_bytes.len()) else {
+            self.set_error(GL_OUT_OF_MEMORY);
+            return Ok(());
+        };
+        self.proxy
+            .read_pixels_robust_angle(x, y, width, height, format, r#type, buf_size, |_, pixels| {
+                if pixels.is_empty() {
+                    return;
+                }
+                if write_checked(&dst_data, pixels, destination_bytes.start).is_err() {
+                    self.set_error(GL_INVALID_OPERATION);
+                }
+            });
+        Ok(())
+    }
+
+    /// https://registry.khronos.org/webgl/specs/latest/2.0/#4.7.10
+    pub(crate) fn read_pixels_into_pack_buffer(
+        &self,
+        _: &mut CallContext,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        r#type: u32,
+        offset: i64,
+    ) -> WebIdlResult<()> {
+        // If no WebGLBuffer is bound to the PIXEL_PACK_BUFFER target, generates an INVALID_OPERATION error.
+        if self.pixel_pack_buffer_binding.get().is_none() {
+            self.set_error(GL_INVALID_OPERATION);
+            return Ok(());
+        }
+
+        self.proxy
+            .read_pixels_into_pixel_pack_buffer(x, y, width, height, format, r#type, offset);
+        Ok(())
+    }
+}

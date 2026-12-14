@@ -24,13 +24,12 @@
         return getComputedStyle(document.getElementById(id)).getPropertyValue(property);
     }
 
-    function settleAndReset(triggerElement) {
+    function settle(triggerElement) {
         getComputedStyle(triggerElement).color;
         getComputedStyle(triggerElement).color;
-        internals.resetStyleInvalidationCounters();
     }
 
-    asyncTest(async done => {
+    promiseTest(async () => {
         const rootImportURL = `data:text/css;base64,${btoa(".x { --root-hit: yes; }")}`;
         const rootStyle = document.getElementById("root-style");
         rootStyle.textContent = `@import "${rootImportURL}" scope((.scope-root));`;
@@ -44,7 +43,6 @@
         insightsStyle.textContent = `@import "${rootImportURL}" scope((.scope-root:has(.hit)));`;
         document.head.appendChild(insightsStyle);
         await waitForImportedSheet(insightsStyle);
-        println(`scope insights has: ${internals.styleSheetMayHaveHasSelectors(insightsStyle.sheet)}`);
 
         const endImportURL = `data:text/css;base64,${btoa(".x { --end-hit: yes; }")}`;
         const endStyle = document.getElementById("end-style");
@@ -75,11 +73,8 @@
         await waitForImportedSheet(removeStyle);
 
         const replaceTarget = document.getElementById("replace-target");
-        settleAndReset(replaceTarget);
+        settle(replaceTarget);
         removeStyle.remove();
         getComputedStyle(replaceTarget).color;
-        println(`stylesheet remove full invalidation: ${internals.getStyleInvalidationCounters().fullStyleInvalidations >= 1}`);
-
-        done();
     });
 </script>

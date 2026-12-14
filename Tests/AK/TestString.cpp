@@ -11,11 +11,14 @@
 
 #include <LibTest/TestCase.h>
 
+#include <AK/Array.h>
 #include <AK/MemoryStream.h>
 #include <AK/StringBuilder.h>
 #include <AK/Try.h>
+#include <AK/Utf16View.h>
 #include <AK/Utf8View.h>
 #include <AK/Vector.h>
+#include <LibThreading/Thread.h>
 #include <ctype.h>
 
 TEST_CASE(short_ascii_literal_is_constexpr)
@@ -183,9 +186,8 @@ TEST_CASE(invalid_utf8)
 
 TEST_CASE(with_replacement_character)
 {
-    auto string1 = String::from_utf8_with_replacement_character("long string \xf4\x8f\xbf\xc0"sv, String::WithBOMHandling::No); // U+110000
-    Array<u8, 24> string1_expected { 0x6c, 0x6f, 0x6e, 0x67, 0x20, 0x73, 0x74, 0x72, 0x69, 0x6e, 0x67, 0x20, 0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd };
-    EXPECT_EQ(string1.bytes(), string1_expected);
+    auto string1 = String::from_utf8_with_replacement_character("long string \xf4\x8f\xbf\xc0"sv, String::WithBOMHandling::No);
+    EXPECT_EQ(string1, "long string \ufffd\ufffd"sv);
 
     auto string3 = String::from_utf8_with_replacement_character("A valid string!"sv, String::WithBOMHandling::No);
     EXPECT_EQ(string3, "A valid string!"sv);
@@ -200,25 +202,51 @@ TEST_CASE(with_replacement_character)
     EXPECT_EQ(string6, "\xEF\xBB\xBFWHF!"sv);
 
     auto string7 = String::from_utf8_with_replacement_character("\xED\xA0\x80WHF!"sv); // U+D800
-    EXPECT_EQ(string7, "\ufffdWHF!"sv);
+    EXPECT_EQ(string7, "\ufffd\ufffd\ufffdWHF!"sv);
 }
 
-TEST_CASE(from_utf16_be_with_replacement_character)
+TEST_CASE(with_replacement_character_matches_utf8_decoder)
 {
-    // UTF-16 BE for "A" is 0x00 0x41
-    Array<u8, 2> valid_be { 0x00, 0x41 };
-    auto string1 = MUST(String::from_utf16_be_with_replacement_character(valid_be));
-    EXPECT_EQ(string1, "A"sv);
+    auto decode = [](StringView input) { return String::from_utf8_with_replacement_character(input, String::WithBOMHandling::No); };
 
-    // Invalid surrogate pair in BE: high surrogate 0xD800 without low surrogate
-    // In BE: 0xD8 0x00
-    Array<u8, 2> invalid_be { 0xD8, 0x00 };
-    auto string2 = MUST(String::from_utf16_be_with_replacement_character(invalid_be));
-    EXPECT_EQ(string2, "\ufffd"sv);
+    EXPECT_EQ(decode("\xE0\x80\x80"sv), "\ufffd\ufffd\ufffd"sv);
+    EXPECT_EQ(decode("\xC0\x80"sv), "\ufffd\ufffd"sv);
+    EXPECT_EQ(decode("\xF0\x9F\x98"sv), "\ufffd"sv);
+    EXPECT_EQ(decode("\xF0\x9F\x98"
+                     "A"sv),
+        "\ufffdA"sv);
+    EXPECT_EQ(decode("\xF4\x90\x80\x80"sv), "\ufffd\ufffd\ufffd\ufffd"sv);
+    EXPECT_EQ(decode("\xFF"sv), "\ufffd"sv);
+    EXPECT_EQ(decode("a\x80"
+                     "b"sv),
+        "a\ufffdb"sv);
+    EXPECT_EQ(decode("\xFF\xF0\x9F\x98\x80"sv), "\ufffd\U0001F600"sv);
+}
 
-    // Same bytes interpreted as LE would be 0x00D8 which is valid (U+00D8 = Ø)
-    auto string3 = MUST(String::from_utf16_le_with_replacement_character(invalid_be));
-    EXPECT_EQ(string3, "Ø"sv);
+TEST_CASE(from_wtf8_with_replacement_character)
+{
+    EXPECT_EQ(String::from_wtf8_with_replacement_character("A valid string!"sv), "A valid string!"sv);
+    EXPECT_EQ(String::from_wtf8_with_replacement_character("\xF0\x9F\x98\x80"sv), "\U0001F600"sv);
+    EXPECT_EQ(String::from_wtf8_with_replacement_character("\xEF\xBB\xBFWHF!"sv), "\ufeffWHF!"sv);
+
+    // Each encoded surrogate is a single code point.
+    EXPECT_EQ(String::from_wtf8_with_replacement_character("\xED\xA0\x80-\xED\xB0\x80"sv), "\ufffd-\ufffd"sv);
+    EXPECT_EQ(String::from_wtf8_with_replacement_character("\xED\xA0\xED\xBF\xBF"sv), "\ufffd\ufffd"sv);
+
+    // Bytes that are not WTF-8 are replaced as UTF-8's decoder does.
+    EXPECT_EQ(String::from_wtf8_with_replacement_character("\xC0\x80"sv), "\ufffd\ufffd"sv);
+    EXPECT_EQ(String::from_wtf8_with_replacement_character("\xF0\x9F\x98"
+                                                           "A"sv),
+        "\ufffdA"sv);
+    EXPECT_EQ(String::from_wtf8_with_replacement_character("\xF4\x90\x80\x80"sv), "\ufffd\ufffd\ufffd\ufffd"sv);
+}
+
+TEST_CASE(from_utf16_with_replacement_character)
+{
+    EXPECT_EQ(MUST(String::from_utf16_with_replacement_character(Utf16View { "hello!"sv })), "hello!"sv);
+    EXPECT_EQ(MUST(String::from_utf16_with_replacement_character(u"hello 😀!"sv)), "hello 😀!"sv);
+    EXPECT_EQ(MUST(String::from_utf16_with_replacement_character(u"hello \xd800!"sv)), "hello �!"sv);
+    EXPECT_EQ(MUST(String::from_utf16_with_replacement_character(u""sv)), ""sv);
 }
 
 TEST_CASE(from_code_points)
@@ -257,6 +285,57 @@ TEST_CASE(substring_with_shared_superstring)
 
     auto substring2 = MUST(superstring.substring_from_byte_offset_with_shared_superstring(0, 10));
     EXPECT_EQ(substring2, "Hello I am"sv);
+}
+
+TEST_CASE(copies_on_several_threads_keep_an_exact_reference_count)
+{
+    IGNORE_USE_IN_ESCAPING_LAMBDA auto string = "Hello I am a long string"_string;
+
+    Vector<NonnullRefPtr<Threading::Thread>> threads;
+    for (size_t i = 0; i < 8; ++i) {
+        auto thread = Threading::Thread::construct("StringCopier"sv, [&string]() {
+            Vector<String> copies;
+            copies.ensure_capacity(1000);
+            for (size_t batch = 0; batch < 1000; ++batch) {
+                for (size_t copy = 0; copy < 1000; ++copy)
+                    copies.unchecked_append(string);
+                copies.clear_with_capacity();
+            }
+            return 0;
+        });
+        thread->start();
+        threads.append(move(thread));
+    }
+    for (auto& thread : threads)
+        (void)thread->join();
+
+    // One reference belongs to the string itself, and one to the raw value we read it through.
+    auto raw = string.to_raw_leaked();
+    EXPECT_EQ(bit_cast<AK::Detail::StringData const*>(raw)->ref_count(), 2u);
+    String::unref_raw(raw);
+}
+
+// Only ThreadSanitizer can catch a regression here, since every thread computes and caches the same hash.
+TEST_CASE(hash_one_string_on_several_threads)
+{
+    IGNORE_USE_IN_ESCAPING_LAMBDA auto string = "Hello I am a long string that nobody has hashed yet"_string;
+    auto expected_hash = "Hello I am a long string that nobody has hashed yet"_string.hash();
+
+    IGNORE_USE_IN_ESCAPING_LAMBDA Array<unsigned, 8> hashes {};
+    Vector<NonnullRefPtr<Threading::Thread>> threads;
+    for (size_t i = 0; i < hashes.size(); ++i) {
+        auto thread = Threading::Thread::construct("StringHasher"sv, [&string, &hashes, i]() {
+            hashes[i] = string.hash();
+            return 0;
+        });
+        thread->start();
+        threads.append(move(thread));
+    }
+    for (auto& thread : threads)
+        (void)thread->join();
+
+    for (auto hash : hashes)
+        EXPECT_EQ(hash, expected_hash);
 }
 
 TEST_CASE(code_points)
@@ -761,13 +840,6 @@ TEST_CASE(to_titlecase_special_casing_i)
 
     result = MUST("i"_string.to_titlecase("tr"sv));
     EXPECT_EQ(result, "\u0130"sv);
-}
-
-BENCHMARK_CASE(casefold)
-{
-    for (size_t i = 0; i < 50'000; ++i) {
-        __test_to_casefold();
-    }
 }
 
 TEST_CASE(equals_ignoring_case)
@@ -1598,46 +1670,4 @@ TEST_CASE(roman_numerals)
 
     auto four_thousand = String::roman_number_from(4000, String::Case::Upper);
     EXPECT_EQ(four_thousand, "4000"sv);
-}
-
-BENCHMARK_CASE(string_number_u16)
-{
-    for (size_t i = 0; i < 10'000'000; ++i) {
-        (void)String::number(static_cast<u16>(12345));
-    }
-}
-
-BENCHMARK_CASE(string_number_u32)
-{
-    for (size_t i = 0; i < 10'000'000; ++i) {
-        (void)String::number(static_cast<u32>(123456789));
-    }
-}
-
-BENCHMARK_CASE(string_number_u64)
-{
-    for (size_t i = 0; i < 10'000'000; ++i) {
-        (void)String::number(static_cast<u64>(123456789));
-    }
-}
-
-BENCHMARK_CASE(string_number_i16)
-{
-    for (size_t i = 0; i < 10'000'000; ++i) {
-        (void)String::number(static_cast<i16>(-12345));
-    }
-}
-
-BENCHMARK_CASE(string_number_i32)
-{
-    for (size_t i = 0; i < 10'000'000; ++i) {
-        (void)String::number(static_cast<i32>(-123456789));
-    }
-}
-
-BENCHMARK_CASE(string_number_i64)
-{
-    for (size_t i = 0; i < 10'000'000; ++i) {
-        (void)String::number(static_cast<i64>(-123456789));
-    }
 }

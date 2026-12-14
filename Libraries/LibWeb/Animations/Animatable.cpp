@@ -7,361 +7,238 @@
  */
 
 #include "Animatable.h"
-#include <LibWeb/Animations/DocumentTimeline.h>
-#include <LibWeb/Animations/PseudoElementParsing.h>
-#include <LibWeb/CSS/CSSAnimation.h>
-#include <LibWeb/CSS/CSSTransition.h>
-#include <LibWeb/CSS/ComputedProperties.h>
+#include <LibWeb/CSS/StyleComputer.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
+#include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
+#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/StyleValueRustFFI.h>
 
 namespace Web::Animations {
 
-struct Animatable::Transition {
-    HashMap<CSS::PropertyID, size_t> transition_attribute_indices;
-    Vector<TransitionAttributes> transition_attributes;
-    HashMap<CSS::PropertyID, GC::Ref<CSS::CSSTransition>> associated_transitions;
-};
+extern "C" {
 
-Animatable::Impl::~Impl() = default;
-
-static WebIDL::ExceptionOr<Animatable::GetAnimationsOptions> get_animations_options_from_bindings(Bindings::GetAnimationsOptions const& options)
-{
-    Animatable::GetAnimationsOptions converted_options;
-    converted_options.subtree = options.subtree;
-    if (options.pseudo_element.has_value())
-        converted_options.pseudo_element = TRY(pseudo_element_parsing(options.pseudo_element));
-    return converted_options;
+// Called from Bindings/Rust/src/animations/animatable.rs.
+void web_animation_for_each_associated_animation(DOM::Node* node, bool subtree, void* context, void (*on_animation)(void* context, RustFFI::AnimationCell const*));
+i32 web_animation_compare_elements_in_tree_order(void* first, void* second);
 }
 
-static WebIDL::ExceptionOr<Animatable::KeyframeAnimationOptions> keyframe_animation_options_from_bindings(Bindings::KeyframeAnimationOptions const& options)
+// The associated animations of `element`, and of its descendants where `subtree` is set.
+static void for_each_associated_animation(DOM::Element const& element, bool subtree, Function<void(AnimationRef const&)> const& callback)
 {
-    auto effect_options = TRY(keyframe_effect_options_from_bindings(options));
-    Animatable::KeyframeAnimationOptions converted_options;
-    static_cast<KeyframeEffect::Options&>(converted_options) = move(effect_options);
-    converted_options.id = options.id;
-    converted_options.timeline = options.timeline;
-    return converted_options;
-}
+    for (auto const& record : element.associated_animations_unordered())
+        callback(record);
 
-static WebIDL::ExceptionOr<Variant<double, Animatable::KeyframeAnimationOptions>> keyframe_animation_options_from_bindings(Variant<double, Bindings::KeyframeAnimationOptions> const& options)
-{
-    if (options.has<double>())
-        return options.get<double>();
-    return TRY(keyframe_animation_options_from_bindings(options.get<Bindings::KeyframeAnimationOptions>()));
-}
-
-// https://www.w3.org/TR/web-animations-1/#dom-animatable-animate
-WebIDL::ExceptionOr<GC::Ref<Animation>> Animatable::animate(Vector<BaseKeyframe> keyframes, Variant<double, KeyframeAnimationOptions> const& options)
-{
-    // 1. Let target be the object on which this method was called.
-    GC::Ref target { *static_cast<DOM::Element*>(this) };
-
-    // 2. Construct a new KeyframeEffect object, effect, in the relevant Realm of target by using the same procedure as
-    //    the KeyframeEffect(target, keyframes, options) constructor, passing target as the target argument, and the
-    //    keyframes and options arguments as supplied.
-    //
-    //    If the above procedure causes an exception to be thrown, propagate the exception and abort this procedure.
-    auto effect = TRY(options.visit(
-        [&](auto const& value) { return KeyframeEffect::create_from_processed_keyframes(target, move(keyframes), value); }));
-
-    // 3. If options is a KeyframeAnimationOptions object, let timeline be the timeline member of options or, if
-    //    timeline member of options is missing, be the default document timeline of the node document of the element
-    //    on which this method was called.
-    Optional<GC::Ptr<AnimationTimeline>> timeline;
-    if (options.has<KeyframeAnimationOptions>() && options.get<KeyframeAnimationOptions>().timeline.has_value())
-        timeline = options.get<KeyframeAnimationOptions>().timeline.value();
-    if (!timeline.has_value())
-        timeline = target->document().timeline();
-
-    // 4. Construct a new Animation object, animation, in the relevant Realm of target by using the same procedure as
-    //    the Animation() constructor, passing effect and timeline as arguments of the same name.
-    auto animation = Animation::create(target->document().relevant_settings_object(), effect, timeline.release_value());
-
-    // 5. If options is a KeyframeAnimationOptions object, assign the value of the id member of options to animation’s
-    //    id attribute.
-    if (options.has<KeyframeAnimationOptions>())
-        animation->set_id(options.get<KeyframeAnimationOptions>().id);
-
-    //  6. Run the procedure to play an animation for animation with the auto-rewind flag set to true.
-    TRY(animation->play_an_animation(Animation::AutoRewind::Yes));
-
-    // 7. Return animation.
-    return animation;
-}
-
-WebIDL::ExceptionOr<GC::Ref<Animation>> Animatable::animate(JS::Realm& realm, GC::Ptr<JS::Object> keyframes, Variant<double, Bindings::KeyframeAnimationOptions> const& options)
-{
-    auto animation = TRY(animate(TRY(process_keyframes(realm, keyframes)), TRY(keyframe_animation_options_from_bindings(options))));
-
-    return animation;
-}
-
-// https://drafts.csswg.org/web-animations-1/#dom-animatable-getanimations
-WebIDL::ExceptionOr<Vector<GC::Ref<Animation>>> Animatable::get_animations(GetAnimationsOptions const& options)
-{
-    as<DOM::Element>(*this).document().update_style();
-
-    return get_animations_internal(GetAnimationsSorted::Yes, options);
-}
-
-WebIDL::ExceptionOr<Vector<GC::Ref<Animation>>> Animatable::get_animations(Bindings::GetAnimationsOptions const& options)
-{
-    return get_animations(TRY(get_animations_options_from_bindings(options)));
-}
-
-WebIDL::ExceptionOr<Vector<GC::Ref<Animation>>> Animatable::get_animations_internal(GetAnimationsSorted sorted, GetAnimationsOptions const& options)
-{
-    // 1. Let object be the object on which this method was called.
-
-    // 3. If pseudoElement is not null, then let target be the pseudo-element identified by pseudoElement with object as the originating element.
-    //    Otherwise, let target be object.
-    // FIXME: We can't refer to pseudo-elements directly, and they also can't be animated yet.
-    (void)options.pseudo_element;
-    GC::Ref target { *static_cast<DOM::Element*>(this) };
-
-    // 4. If options is passed with subtree set to true, then return the set of relevant animations for a subtree of target.
-    //    Otherwise, return the set of relevant animations for target.
-    Vector<GC::Ref<Animation>> relevant_animations;
-    if (m_impl) {
-        auto& associated_animations = m_impl->associated_animations;
-        for (auto const& animation : associated_animations) {
-            if (animation->is_relevant())
-                relevant_animations.append(*animation);
-        }
-    }
-
-    if (options.subtree) {
-        TRY(target->for_each_child_of_type_fallible<DOM::Element>([&](auto& child) -> WebIDL::ExceptionOr<IterationDecision> {
-            relevant_animations.extend(TRY(child.get_animations_internal(GetAnimationsSorted::No, options)));
+    if (subtree) {
+        element.for_each_child_of_type<DOM::Element>([&](auto const& child) {
+            for_each_associated_animation(child, true, callback);
             return IterationDecision::Continue;
-        }));
-    }
-
-    // The returned list is sorted using the composite order described for the associated animations of effects in
-    // §5.4.2 The effect stack.
-    if (sorted == GetAnimationsSorted::Yes) {
-        quick_sort(relevant_animations, [](GC::Ref<Animation>& a, GC::Ref<Animation>& b) {
-            auto& a_effect = as<KeyframeEffect>(*a->effect());
-            auto& b_effect = as<KeyframeEffect>(*b->effect());
-            return KeyframeEffect::composite_order(a_effect, b_effect) < 0;
         });
     }
-
-    return relevant_animations;
 }
 
-bool Animatable::has_relevant_animations() const
+// NB: The Rust implementations of getAnimations() collect the associated animations of an element, or of the subtree
+//     of a node where `subtree` is set, with this, after the pending style changes are applied, and keep the relevant
+//     ones and sort them themselves.
+void web_animation_for_each_associated_animation(DOM::Node* node_pointer, bool subtree, void* context, void (*on_animation)(void* context, RustFFI::AnimationCell const*))
 {
-    if (!m_impl)
-        return false;
-
-    for (auto const& animation : m_impl->associated_animations) {
-        if (animation->is_relevant())
-            return true;
+    auto& node = *node_pointer;
+    node.document().update_style();
+    Function<void(AnimationRef const&)> push = [&](AnimationRef const& animation) { on_animation(context, &animation.record()); };
+    if (auto const* element = as_if<DOM::Element>(node)) {
+        for_each_associated_animation(*element, subtree, push);
+        return;
     }
-
-    return false;
+    VERIFY(subtree);
+    as<DOM::ParentNode>(node).for_each_child_of_type<DOM::Element>([&](auto const& child) {
+        for_each_associated_animation(child, true, push);
+        return IterationDecision::Continue;
+    });
 }
 
-void Animatable::associate_with_animation(GC::Ref<Animation> animation)
+i32 web_animation_compare_elements_in_tree_order(void* first, void* second)
 {
-    auto& impl = ensure_impl();
-    impl.associated_animations.append(animation);
-    impl.is_sorted_by_composite_order = false;
-
-    as<DOM::Element>(*this).document().associate_with_animation(animation);
+    return compare_elements_in_tree_order_for_composite_order(first, second);
 }
 
-void Animatable::disassociate_with_animation(GC::Ref<Animation> animation)
+Optional<RustFFI::AnimationOwnerSlot> Animatable::owner_slot(Optional<CSS::PseudoElement> pseudo_element)
 {
-    auto& impl = *m_impl;
-    impl.associated_animations.remove_first_matching([&](auto element) { return animation == element; });
+    if (!pseudo_element.has_value())
+        return RustFFI::AnimationOwnerSlot { 0 };
+    if (!CSS::Selector::PseudoElementSelector::is_known_pseudo_element_type(*pseudo_element))
+        return {};
+    return RustFFI::AnimationOwnerSlot { static_cast<u8>(to_underlying(*pseudo_element) + 1) };
+}
 
-    as<DOM::Element>(*this).document().disassociate_with_animation(animation);
+// NB: The element's own destructor has run by now, so the lists no longer have an element to forget.
+Animatable::~Animatable()
+{
+    if (auto* animations = exchange(m_animations, nullptr))
+        RustFFI::animations_element_animations_destroy(animations, nullptr);
+}
+
+void Animatable::finalize_animations()
+{
+    if (auto* animations = exchange(m_animations, nullptr))
+        RustFFI::animations_element_animations_destroy(animations, &static_cast<DOM::Element&>(*this));
+}
+
+RustFFI::ElementAnimations& Animatable::ensure_animations()
+{
+    if (!m_animations)
+        m_animations = RustFFI::animations_element_animations_create();
+    return *m_animations;
+}
+
+void Animatable::forget_published_effect_descriptions()
+{
+    if (m_animations)
+        RustFFI::animations_element_animations_forget_published_effect_descriptions(m_animations);
+}
+
+ElementAnimationList Animatable::associated_animations_in_composite_order()
+{
+    if (m_animations)
+        RustFFI::animations_element_animations_sort_in_composite_order(m_animations, compare_elements_in_tree_order_for_composite_order);
+    return associated_animations_unordered();
+}
+
+ElementAnimationList Animatable::associated_animations_unordered() const
+{
+    return { m_animations, RustFFI::ElementAnimationListKind::Associated, RustFFI::AnimationOwnerSlot { 0 } };
+}
+
+void Animatable::invalidate_associated_animation_composite_order()
+{
+    if (m_animations)
+        RustFFI::animations_element_animations_invalidate_composite_order(m_animations);
+}
+
+bool Animatable::has_associated_animations() const
+{
+    return !associated_animations_unordered().is_empty();
+}
+
+size_t Animatable::animation_record_memory_size(bool (*first_counted)(void*, RustFFI::KeyframeSet const*), void* context) const
+{
+    return m_animations ? RustFFI::animations_element_animations_record_memory_size(m_animations, first_counted, context) : 0;
+}
+
+void Animatable::associate_with_animation(AnimationRef const& animation)
+{
+    auto& element = static_cast<DOM::Element&>(*this);
+    if (!RustFFI::animations_element_animations_associate(&ensure_animations(), &element.document().document_animations(), &animation.record(), element.document().is_in_style_stabilization_epoch()))
+        return;
+    // The style engine computes no record for an element whose animations compose its style.
+    CSS::record_element_animations_changed(element);
+
+    DOM::RustFFI::rust_dom_change_associated_animation_count(&element, 1);
+    CSS::record_element_associated_with_animation(element);
+}
+
+void Animatable::disassociate_with_animation(AnimationRef const& animation, Optional<EffectRef> const& effect)
+{
+    auto& element = static_cast<DOM::Element&>(*this);
+    auto was_associated = RustFFI::animations_element_animations_disassociate(m_animations, &element.document().document_animations(), &animation.record(), effect.has_value() ? &effect->record() : nullptr);
+    CSS::record_element_animations_changed(element);
+
+    if (was_associated)
+        DOM::RustFFI::rust_dom_change_associated_animation_count(&element, -1);
 }
 
 void Animatable::on_document_changed(DOM::Document& old_document, DOM::Document& new_document)
 {
-    if (!m_impl)
+    if (m_animations)
+        RustFFI::animations_element_animations_move_to_document(m_animations, &old_document.document_animations(), &new_document.document_animations(), new_document.is_in_style_stabilization_epoch());
+}
+
+// The computation of an element's animation definitions matches them against the animations the element already has,
+// so the lists publish the name of each and the definition it last had applied to the style engine, which knows the
+// element by its identity there, as they change.
+static Layout::RustFFI::DocumentHost const* style_engine_host_of(Animatable& animatable)
+{
+    return CSS::style_engine_host_for_identified(static_cast<DOM::Element&>(animatable));
+}
+
+static u32 style_node_of(Animatable& animatable)
+{
+    return static_cast<DOM::Element&>(animatable).style_node_id().value();
+}
+
+void Animatable::cancel_css_animations_and_transitions()
+{
+    if (!m_animations)
         return;
 
-    for (auto const& animation : m_impl->associated_animations) {
-        old_document.disassociate_with_animation(animation);
-        new_document.associate_with_animation(animation);
-    }
+    GC::RootVector<AnimationRef> animations;
+    RustFFI::animations_element_animations_cancel_css_animations_and_transitions(
+        m_animations, style_engine_host_of(*this), style_node_of(*this), keep_animation_alive_in, in_execution_context_of_animation, &animations, web_animation_perform_host_effect);
 }
 
-void Animatable::add_transitioned_properties(Optional<CSS::PseudoElement> pseudo_element, Vector<CSS::TransitionProperties> const& transitions)
+void Animatable::cancel_css_animations_and_transitions_of(CSS::PseudoElement pseudo_element)
 {
-    auto* maybe_transition = ensure_transition(pseudo_element);
-    if (!maybe_transition)
+    auto slot = owner_slot(pseudo_element);
+    if (!m_animations || !slot.has_value())
         return;
 
-    auto& transition = *maybe_transition;
-    for (size_t i = 0; i < transitions.size(); i++) {
-        size_t index_of_this_transition = transition.transition_attributes.size();
-        transition.transition_attributes.empend(transitions[i].delay, transitions[i].duration, transitions[i].timing_function, transitions[i].transition_behavior);
-
-        for (auto const& property : transitions[i].properties)
-            transition.transition_attribute_indices.set(property, index_of_this_transition);
-    }
+    GC::RootVector<AnimationRef> animations;
+    RustFFI::animations_element_animations_cancel_css_animations_and_transitions_of_owner(
+        m_animations, *slot, style_engine_host_of(*this), style_node_of(*this), keep_animation_alive_in, in_execution_context_of_animation, &animations, web_animation_perform_host_effect);
 }
 
-Vector<CSS::PropertyID> Animatable::property_ids_with_matching_transition_property_entry(Optional<CSS::PseudoElement> pseudo_element) const
+void Animatable::play_or_pause_css_animations_as_their_play_state_asks()
 {
-    auto const* maybe_transition = ensure_transition(pseudo_element);
-
-    if (!maybe_transition)
-        return {};
-
-    return maybe_transition->transition_attribute_indices.keys();
-}
-
-Optional<Animatable::TransitionAttributes const&> Animatable::property_transition_attributes(Optional<CSS::PseudoElement> pseudo_element, CSS::PropertyID property) const
-{
-    auto* maybe_transition = ensure_transition(pseudo_element);
-    if (!maybe_transition)
-        return {};
-    auto& transition = *maybe_transition;
-    if (auto maybe_attr_index = transition.transition_attribute_indices.get(property); maybe_attr_index.has_value())
-        return transition.transition_attributes[maybe_attr_index.value()];
-    return {};
-}
-
-Vector<CSS::PropertyID> Animatable::property_ids_with_existing_transitions(Optional<CSS::PseudoElement> pseudo_element) const
-{
-    auto const* maybe_transition = ensure_transition(pseudo_element);
-
-    if (!maybe_transition)
-        return {};
-
-    return maybe_transition->associated_transitions.keys();
-}
-
-GC::Ptr<CSS::CSSTransition> Animatable::property_transition(Optional<CSS::PseudoElement> pseudo_element, CSS::PropertyID property) const
-{
-    auto* maybe_transition = ensure_transition(pseudo_element);
-    if (!maybe_transition)
-        return {};
-    auto& transition = *maybe_transition;
-    if (auto maybe_animation = transition.associated_transitions.get(property); maybe_animation.has_value())
-        return maybe_animation.value();
-    return {};
-}
-
-void Animatable::set_transition(Optional<CSS::PseudoElement> pseudo_element, CSS::PropertyID property, GC::Ref<CSS::CSSTransition> animation)
-{
-    auto maybe_transition = ensure_transition(pseudo_element);
-    if (!maybe_transition)
-        return;
-    auto& transition = *maybe_transition;
-    VERIFY(!transition.associated_transitions.contains(property));
-    transition.associated_transitions.set(property, animation);
-}
-
-void Animatable::remove_transition(Optional<CSS::PseudoElement> pseudo_element, CSS::PropertyID property_id)
-{
-    auto maybe_transition = ensure_transition(pseudo_element);
-    if (!maybe_transition)
-        return;
-    auto& transition = *maybe_transition;
-    VERIFY(transition.associated_transitions.contains(property_id));
-    transition.associated_transitions.remove(property_id);
-}
-
-void Animatable::clear_registered_transitions(Optional<CSS::PseudoElement> pseudo_element)
-{
-    auto maybe_transition = ensure_transition(pseudo_element);
-    if (!maybe_transition)
+    if (!m_animations)
         return;
 
-    auto& transition = *maybe_transition;
-    transition.transition_attribute_indices.clear();
-    transition.transition_attributes.clear();
+    struct Context {
+        GC::RootVector<AnimationRef> animations;
+        GC::Ref<DOM::Element> element;
+    } context { {}, static_cast<DOM::Element&>(*this) };
+    RustFFI::animations_element_animations_play_or_pause_css_animations(
+        m_animations,
+        [](void* context, RustFFI::AnimationCell const* animation) {
+            keep_animation_alive_in(&static_cast<Context*>(context)->animations, animation);
+        },
+        [](void* context, RustFFI::AnimationCell const*, void (*run)(void*), void* run_context) {
+            HTML::TemporaryExecutionContext execution_context { static_cast<Context*>(context)->element->document().relevant_settings_object() };
+            run(run_context);
+        },
+        &context, web_animation_perform_host_effect);
 }
 
-void Animatable::visit_edges(JS::Cell::Visitor& visitor)
+bool Animatable::has_matching_transition_property_entry(Optional<CSS::PseudoElement> pseudo_element) const
 {
-    if (m_impl)
-        m_impl->visit_edges(visitor);
-}
-
-void Animatable::Impl::visit_edges(JS::Cell::Visitor& visitor)
-{
-    visitor.visit(associated_animations);
-    for (auto const& css_animation : css_defined_animations) {
-        if (css_animation)
-            visitor.visit(*css_animation);
-    }
-
-    for (auto const& transition : transitions) {
-        if (transition)
-            visitor.visit(transition->associated_transitions);
-    }
-}
-
-bool Animatable::has_css_defined_animations() const
-{
-    if (!m_impl)
+    auto const& style = static_cast<DOM::Element const&>(*this).installed_style(pseudo_element);
+    if (!style)
         return false;
-
-    return m_impl->has_css_defined_animations;
+    auto view = style.view();
+    return CSS::StyleEngineFFI::style_engine_view_has_matching_transition_entries(&view, has_existing_transitions(pseudo_element));
 }
 
-Vector<GC::Ref<CSS::CSSAnimation>> const* Animatable::css_defined_animations(Optional<CSS::PseudoElement> pseudo_element)
+bool Animatable::has_existing_transitions(Optional<CSS::PseudoElement> pseudo_element) const
 {
-    auto& impl = ensure_impl();
-
-    if (pseudo_element.has_value() && !CSS::Selector::PseudoElementSelector::is_known_pseudo_element_type(pseudo_element.value()))
-        return nullptr;
-
-    auto index = pseudo_element
-                     .map([](CSS::PseudoElement pseudo_element_value) { return to_underlying(pseudo_element_value) + 1; })
-                     .value_or(0);
-
-    if (!impl.css_defined_animations[index])
-        impl.css_defined_animations[index] = make<Vector<GC::Ref<CSS::CSSAnimation>>>();
-
-    return impl.css_defined_animations[index];
+    auto slot = owner_slot(pseudo_element);
+    return m_animations && slot.has_value() && RustFFI::animations_element_animations_count(m_animations, RustFFI::ElementAnimationListKind::Transitions, *slot) != 0;
 }
 
-void Animatable::set_css_defined_animations(Optional<CSS::PseudoElement> pseudo_element, Vector<GC::Ref<CSS::CSSAnimation>>&& animations)
+void Animatable::visit_edges(GC::Cell::Visitor& visitor)
 {
-    auto& impl = ensure_impl();
-
-    if (pseudo_element.has_value() && !CSS::Selector::PseudoElementSelector::is_known_pseudo_element_type(pseudo_element.value()))
+    if (!m_animations)
         return;
-
-    auto index = pseudo_element
-                     .map([](CSS::PseudoElement pseudo_element_value) { return to_underlying(pseudo_element_value) + 1; })
-                     .value_or(0);
-
-    impl.css_defined_animations[index] = make<Vector<GC::Ref<CSS::CSSAnimation>>>(move(animations));
-    impl.has_css_defined_animations = true;
+    RustFFI::animations_element_animations_for_each_host_cell(m_animations, &visitor, visit_host_cell);
 }
 
-Animatable::Impl& Animatable::ensure_impl() const
+bool Animatable::has_css_animations_or_transitions() const
 {
-    if (!m_impl)
-        m_impl = make<Impl>();
-    return *m_impl;
+    return m_animations && RustFFI::animations_element_animations_has_css_animations_or_transitions(m_animations);
 }
 
-Animatable::Transition* Animatable::ensure_transition(Optional<CSS::PseudoElement> pseudo_element) const
+bool Animatable::has_css_defined_animations(Optional<CSS::PseudoElement> pseudo_element) const
 {
-    auto& impl = ensure_impl();
-
-    size_t pseudo_element_index = 0;
-    if (pseudo_element.has_value()) {
-        if (!CSS::Selector::PseudoElementSelector::is_known_pseudo_element_type(pseudo_element.value()))
-            return nullptr;
-        pseudo_element_index = to_underlying(pseudo_element.value()) + 1;
-    }
-
-    if (!impl.transitions[pseudo_element_index])
-        impl.transitions[pseudo_element_index] = make<Transition>();
-    return impl.transitions[pseudo_element_index];
+    auto slot = owner_slot(pseudo_element);
+    return m_animations && slot.has_value() && RustFFI::animations_element_animations_count(m_animations, RustFFI::ElementAnimationListKind::CssAnimations, *slot) != 0;
 }
 
 }

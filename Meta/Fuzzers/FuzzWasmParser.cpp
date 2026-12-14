@@ -4,16 +4,13 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/MemoryStream.h>
-#include <LibWasm/Types.h>
 #include <stddef.h>
 #include <stdint.h>
 
+extern "C" void fuzz_wasm_parser(uint8_t const* data, size_t size);
+
 extern "C" int LLVMFuzzerTestOneInput(uint8_t const* data, size_t size)
 {
-    AK::set_debug_enabled(false);
-    ReadonlyBytes bytes { data, size };
-    FixedMemoryStream stream { bytes };
-    [[maybe_unused]] auto result = Wasm::Module::parse(stream);
+    fuzz_wasm_parser(data, size);
     return 0;
 }

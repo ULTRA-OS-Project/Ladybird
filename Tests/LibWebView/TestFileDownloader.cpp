@@ -4,47 +4,35 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include "HeadlessTest.h"
+#include <AK/Array.h>
 #include <AK/ByteString.h>
-#include <AK/Random.h>
+#include <AK/Mutex.h>
 #include <AK/ScopeGuard.h>
 #include <AK/String.h>
 #include <AK/StringBuilder.h>
-#include <LibCore/Directory.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/File.h>
-#include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
-#include <LibFileSystem/FileSystem.h>
-#include <LibMain/Main.h>
-#include <LibSync/Mutex.h>
+#include <LibCore/Timer.h>
+#include <LibHTTP/Cookie/ParsedCookie.h>
+#include <LibRequests/Request.h>
+#include <LibRequests/RequestClient.h>
+#include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/CookieJar.h>
 #include <LibWebView/FileDownloader.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/socket.h>
 
+#if defined(AK_OS_MACOS)
+#    include <sys/xattr.h>
+#endif
+
 namespace {
-
-class TestApplication : public WebView::Application {
-    WEB_VIEW_APPLICATION(TestApplication)
-
-public:
-    explicit TestApplication(Optional<ByteString> ladybird_binary_path)
-        : WebView::Application(move(ladybird_binary_path))
-    {
-    }
-
-    virtual void create_platform_options(WebView::BrowserOptions& browser_options, WebView::RequestServerOptions&, WebView::WebContentOptions& web_content_options) override
-    {
-        browser_options.headless_mode = WebView::HeadlessMode::Test;
-        browser_options.disable_sql_database = WebView::DisableSQLDatabase::Yes;
-        web_content_options.is_test_mode = WebView::IsTestMode::Yes;
-    }
-
-    virtual bool should_coordinate_browser_process() const override { return false; }
-};
 
 enum class RangeSupport {
     Yes,
@@ -79,7 +67,7 @@ public:
         , m_stall_behavior(stall_behavior)
         , m_stall_pending(stall_behavior != StallBehavior::None)
     {
-        m_socket = MUST(Core::System::socket(AF_INET, SOCK_STREAM, 0));
+        m_socket = MUST(Core::System::socket(AF_INET, SOCK_STREAM, 0)).release();
 
         int reuse_address = 1;
         MUST(Core::System::setsockopt(m_socket, SOL_SOCKET, SO_REUSEADDR, &reuse_address, sizeof(reuse_address)));
@@ -91,6 +79,8 @@ public:
 
         MUST(Core::System::bind(m_socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)));
         MUST(Core::System::listen(m_socket, 16));
+        // accept() must not block when a connection that poll() reported is gone by then.
+        MUST(Core::System::fcntl(m_socket, F_SETFL, O_NONBLOCK));
 
         socklen_t address_size = sizeof(address);
         VERIFY(::getsockname(m_socket, reinterpret_cast<sockaddr*>(&address), &address_size) == 0);
@@ -106,7 +96,6 @@ public:
     ~TestHttpServer()
     {
         m_shutting_down.store(true);
-        wake_server();
         (void)m_thread->join();
         for (auto& thread : m_stalled_connection_threads)
             (void)thread->join();
@@ -117,48 +106,52 @@ public:
 
     Vector<ByteString> range_requests()
     {
-        Sync::MutexLocker locker { m_mutex };
+        MutexLocker locker { m_mutex };
         return m_range_requests;
     }
 
     size_t request_count()
     {
-        Sync::MutexLocker locker { m_mutex };
+        MutexLocker locker { m_mutex };
         return m_request_count;
+    }
+
+    Vector<ByteString> request_cookies()
+    {
+        MutexLocker locker { m_mutex };
+        return m_request_cookies;
     }
 
     size_t refused_count()
     {
-        Sync::MutexLocker locker { m_mutex };
+        MutexLocker locker { m_mutex };
         return m_refused_count;
     }
 
 private:
+    // A connection made to wake accept() can be lost to a signal, so poll and recheck for shutdown instead.
     void run()
     {
         while (!m_shutting_down.load()) {
-            auto client = ::accept(m_socket, nullptr, nullptr);
-            if (client < 0)
+            pollfd poll_fd { .fd = m_socket, .events = POLLIN, .revents = 0 };
+            auto ready = Core::System::poll({ &poll_fd, 1 }, 100);
+            if (ready.is_error() && ready.error().code() != EINTR)
                 return;
+            if (ready.is_error() || ready.value() == 0)
+                continue;
+
+            auto client = ::accept(m_socket, nullptr, nullptr);
+            if (client < 0) {
+                if (errno == EAGAIN || errno == ECONNABORTED)
+                    continue;
+                return;
+            }
+            // Accepted sockets inherit O_NONBLOCK on some platforms.
+            MUST(Core::System::fcntl(client, F_SETFL, 0));
 
             if (handle_connection(client))
                 (void)Core::System::close(client);
         }
-    }
-
-    void wake_server()
-    {
-        auto socket = Core::System::socket(AF_INET, SOCK_STREAM, 0);
-        if (socket.is_error())
-            return;
-
-        sockaddr_in address {};
-        address.sin_family = AF_INET;
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        address.sin_port = htons(m_port);
-
-        (void)::connect(socket.value(), reinterpret_cast<sockaddr*>(&address), sizeof(address));
-        (void)Core::System::close(socket.value());
     }
 
     // Returns whether the caller still owns the client socket and should close it.
@@ -175,21 +168,25 @@ private:
         }
 
         Optional<ByteString> range_header;
+        ByteString cookie_header;
         for (auto line : request.string_view().split_view("\r\n"sv)) {
             if (line.starts_with("Range:"sv, CaseSensitivity::CaseInsensitive))
                 range_header = line.substring_view(6).trim_whitespace();
+            else if (line.starts_with("Cookie:"sv, CaseSensitivity::CaseInsensitive))
+                cookie_header = line.substring_view(7).trim_whitespace();
         }
 
         {
-            Sync::MutexLocker locker { m_mutex };
+            MutexLocker locker { m_mutex };
             ++m_request_count;
             if (range_header.has_value())
                 m_range_requests.append(*range_header);
+            m_request_cookies.append(move(cookie_header));
         }
 
         if (range_header.has_value() && m_range_request_behavior != RangeRequestBehavior::Serve) {
             {
-                Sync::MutexLocker locker { m_mutex };
+                MutexLocker locker { m_mutex };
                 ++m_refused_count;
             }
 
@@ -304,8 +301,9 @@ private:
     Atomic<bool> m_shutting_down { false };
     Atomic<bool> m_stall_pending { false };
 
-    Sync::Mutex m_mutex;
+    Mutex m_mutex;
     Vector<ByteString> m_range_requests;
+    Vector<ByteString> m_request_cookies;
     size_t m_request_count { 0 };
     size_t m_refused_count { 0 };
 };
@@ -357,7 +355,7 @@ ByteBuffer make_body(size_t size)
     return body;
 }
 
-ByteString run_download(TestHttpServer& server, StringView destination_directory, StringView file_name, Function<void(u64, DownloadWatcher&)> during_download = {})
+ByteString run_download(TestHttpServer& server, StringView destination_directory, StringView file_name, Function<void(u64, DownloadWatcher&)> during_download = {}, WebView::IsPrivate is_private = WebView::IsPrivate::No)
 {
     auto& downloader = WebView::Application::the().file_downloader();
 
@@ -366,7 +364,7 @@ ByteString run_download(TestHttpServer& server, StringView destination_directory
     auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", server.port()));
     VERIFY(url.has_value());
 
-    auto download_id = downloader.download_file(WebView::IsPrivate::No, *url, destination);
+    auto download_id = downloader.download_file(is_private, *url, destination);
     watcher.watch(download_id);
 
     if (during_download)
@@ -389,25 +387,284 @@ void expect_file_matches(StringView path, ReadonlyBytes expected)
     VERIFY(contents.bytes() == expected);
 }
 
+#if defined(AK_OS_MACOS)
+enum class QuarantineEvent : u8 {
+    No,
+    Yes,
+};
+
+void expect_file_is_quarantined(ByteString const& path, QuarantineEvent event)
+{
+    Array<char, 256> value {};
+    auto size = getxattr(path.characters(), "com.apple.quarantine", value.data(), value.size(), 0, 0);
+    VERIFY(size > 0);
+
+    // The fields are the flags, the time, the agent and the identifier of the quarantine event.
+    auto fields = StringView { value.data(), static_cast<size_t>(size) }.split_view(';', SplitBehavior::KeepEmpty);
+    VERIFY(fields.size() == 4);
+    VERIFY(fields[3].is_empty() == (event == QuarantineEvent::No));
+
+    // With a quarantine event the system picks the agent, which is the quarantine identifier of this process if it
+    // inherited one from whatever launched it.
+    if (event == QuarantineEvent::No)
+        VERIFY(fields[2] == "Ladybird"sv);
+}
+#endif
+
+void expect_request_can_be_released_from_finish_callback(TestHttpServer& server, size_t expected_body_size)
+{
+    auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", server.port()));
+    VERIFY(url.has_value());
+
+    auto request = MUST(WebView::Application::request_server_client())->start_request("GET"sv, *url, HTTP::Cookie::SameSiteContext::same_site());
+    VERIFY(request);
+
+    size_t delivered_size = 0;
+    bool finished = false;
+
+    request->set_body_delivery_paused(true);
+    request->set_unbuffered_request_callbacks(
+        [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) {
+        },
+        [&](Requests::ResponseData data) {
+            delivered_size += data.bytes().size();
+        },
+        [](Core::ImmutableBytes) {
+        },
+        [&](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) {
+            request = nullptr;
+            finished = true;
+        });
+
+    // Wait for RequestServer completion to release its reference while the response body remains paused. This makes
+    // the finish callback release the final external reference to the request when body delivery resumes.
+    Core::EventLoop::current().spin_until([&] { return request->ref_count() == 1; });
+
+    request->resume_body_delivery();
+    Core::EventLoop::current().spin_until([&] { return finished; });
+
+    VERIFY(!request);
+    VERIFY(delivered_size == expected_body_size);
 }
 
-ErrorOr<int> ladybird_main(Main::Arguments arguments)
+void expect_request_can_be_exported_from_headers_callback(TestHttpServer& server, size_t expected_body_size)
 {
-    auto test_directory = ByteString::formatted("{}/Ladybird-TestFileDownloader-{}", Core::StandardPaths::tempfile_directory(), generate_random_uuid());
-    TRY(Core::Directory::create(test_directory, Core::Directory::CreateDirectories::Yes));
-    auto cleanup_test_directory = ScopeGuard([&] {
-        MUST(FileSystem::remove(test_directory, FileSystem::RecursionMode::Allowed));
-    });
-    VERIFY(setenv("XDG_CONFIG_HOME", test_directory.characters(), 1) == 0);
-    VERIFY(setenv("XDG_DOWNLOAD_DIR", test_directory.characters(), 1) == 0);
+    auto& request_client = *MUST(WebView::Application::request_server_client());
+    auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", server.port()));
+    VERIFY(url.has_value());
 
+    auto request = request_client.start_request("GET"sv, *url, HTTP::Cookie::SameSiteContext::same_site(), {}, {}, HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials::Yes, Requests::RequestClient::TransferLease::Yes);
+    VERIFY(request);
+
+    size_t delivered_size = 0;
+    bool finished = false;
+    request->set_body_delivery_paused(true);
+    request->set_unbuffered_request_callbacks(
+        [&](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) {
+            auto exported = MUST(request_client.export_request(*request));
+            request = request_client.import_request(move(exported));
+            VERIFY(request);
+            request->set_unbuffered_request_callbacks(
+                [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) {
+                },
+                [&](Requests::ResponseData data) {
+                    delivered_size += data.bytes().size();
+                },
+                [](Core::ImmutableBytes) {
+                },
+                [&](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> error) {
+                    VERIFY(!error.has_value());
+                    finished = true;
+                });
+        },
+        [](Requests::ResponseData) {
+            VERIFY_NOT_REACHED();
+        },
+        [](Core::ImmutableBytes) {
+            VERIFY_NOT_REACHED();
+        },
+        [](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) {
+            VERIFY_NOT_REACHED();
+        });
+
+    bool timed_out = false;
+    auto timeout = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(10'000), [&] { timed_out = true; });
+    timeout->start();
+    Core::EventLoop::current().spin_until([&] { return finished || timed_out; });
+    VERIFY(!timed_out);
+    VERIFY(delivered_size == expected_body_size);
+}
+
+void expect_leased_request_is_torn_down_when_transferred_after_finishing(TestHttpServer& server, size_t expected_body_size, bool export_response = false)
+{
+    auto& request_client = *MUST(WebView::Application::request_server_client());
+
+    auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", server.port()));
+    VERIFY(url.has_value());
+
+    auto request = request_client.start_request("GET"sv, *url, HTTP::Cookie::SameSiteContext::same_site(), {}, {}, HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials::Yes, Requests::RequestClient::TransferLease::Yes);
+    VERIFY(request);
+
+    bool finished = false;
+    bool stopped = false;
+
+    request->set_body_delivery_paused(true);
+    request->set_unbuffered_request_callbacks(
+        [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) {
+        },
+        [](Requests::ResponseData) {
+        },
+        [](Core::ImmutableBytes) {
+        },
+        [&](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) {
+            finished = true;
+        });
+    request->set_stop_callback([&] {
+        stopped = true;
+    });
+
+    // Let RequestServer finish the request while its body stays paused. That's the state every navigation to a small or
+    // cached document is in by the time the UI process adopts its response.
+    Core::EventLoop::current().spin_until([&] { return request->is_finished(); });
+    VERIFY(!finished);
+
+    // Transferring a finished request must release the original client's reference.
+    auto adopted_request = [&] {
+        if (export_response) {
+            auto exported = MUST(request_client.export_request(*request));
+            VERIFY(request->ref_count() == 1);
+            return request_client.import_request(move(exported));
+        }
+        return request_client.adopt_request(request_client.request_server_client_id(), request->id(), Requests::RequestClient::TransferLease::No, request_client.request_server_client_id());
+    }();
+    VERIFY(adopted_request);
+
+    size_t delivered_size = 0;
+    bool adopted_request_finished = false;
+
+    adopted_request->set_unbuffered_request_callbacks(
+        [](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) {
+        },
+        [&](Requests::ResponseData data) {
+            delivered_size += data.bytes().size();
+        },
+        [](Core::ImmutableBytes) {
+        },
+        [&](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) {
+            adopted_request_finished = true;
+        });
+
+    bool timed_out = false;
+    auto timeout = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(10'000), [&] {
+        timed_out = true;
+    });
+    timeout->start();
+
+    Core::EventLoop::current().spin_until([&] { return ((export_response || stopped) && adopted_request_finished && request->ref_count() == 1) || timed_out; });
+    VERIFY(!timed_out);
+    VERIFY(!finished);
+    VERIFY(delivered_size == expected_body_size);
+}
+
+ByteString run_adopted_cross_site_download(TestHttpServer& server, StringView destination_directory, StringView destination_name, ByteBuffer const& body, WebView::FileDownloader::MayIssueOwnRequests may_issue_own_requests)
+{
+    auto& request_client = *MUST(WebView::Application::request_server_client());
+    auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/file", server.port()));
+    VERIFY(url.has_value());
+
+    auto& cookie_jar = *WebView::Application::default_session().cookie_jar;
+    for (auto cookie_string : { "strict=1; SameSite=Strict"sv, "lax=1; SameSite=Lax"sv }) {
+        auto cookie = HTTP::Cookie::parse_cookie(*url, cookie_string);
+        VERIFY(cookie.has_value());
+        cookie_jar.set_cookie(*url, *cookie, HTTP::Cookie::Source::Http, {}, HTTP::Cookie::SameSiteContext::same_site());
+    }
+
+    HTTP::Cookie::SameSiteContext cross_site_navigation { .status = HTTP::Cookie::SameSiteStatus::CrossSite, .is_top_level_navigation = true, .is_safe_method = true };
+    auto request = request_client.start_request("GET"sv, *url, cross_site_navigation, {}, {}, HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials::Yes, Requests::RequestClient::TransferLease::Yes);
+    VERIFY(request);
+
+    bool received_headers = false;
+    request->set_body_delivery_paused(true);
+    request->set_unbuffered_request_callbacks(
+        [&](NonnullRefPtr<HTTP::HeaderList>, Optional<u32>, Optional<String> const&, Requests::CacheState) {
+            received_headers = true;
+        },
+        [](Requests::ResponseData) {
+        },
+        [](Core::ImmutableBytes) {
+        },
+        [](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError>) {
+        });
+    Core::EventLoop::current().spin_until([&] { return received_headers; });
+
+    DownloadWatcher watcher;
+    auto destination = LexicalPath::join(destination_directory, destination_name);
+    auto download_id = WebView::Application::the().file_downloader().adopt_download(WebView::IsPrivate::No, *url, destination, body.size(), cross_site_navigation, request_client.request_server_client_id(), request->id(), request_client.request_server_client_id(), may_issue_own_requests);
+    watcher.watch(download_id);
+
+    Core::EventLoop::current().spin_until([&] { return watcher.is_finished(); });
+    VERIFY(watcher.status() == WebView::FileDownloader::DownloadStatus::Completed);
+
+    return destination.string();
+}
+
+}
+
+TEST_CASE(file_downloader)
+{
+    Test::HeadlessTestEnvironment environment { "TestFileDownloader"sv, 120 };
+    auto const& test_directory = environment.directory();
+
+    VERIFY(setenv("XDG_DOWNLOAD_DIR", test_directory.characters(), 1) == 0);
     signal(SIGPIPE, SIG_IGN);
 
-#if defined(LADYBIRD_BINARY_PATH)
-    auto app = TRY(TestApplication::create(arguments, LADYBIRD_BINARY_PATH));
-#else
-    auto app = TRY(TestApplication::create(arguments, OptionalNone {}));
+    auto app = TRY_OR_FAIL(environment.create_application());
+
+    {
+        auto response_body = make_body(4 * KiB);
+        TestHttpServer server { response_body, RangeSupport::No };
+
+        expect_request_can_be_released_from_finish_callback(server, response_body.size());
+        outln("release request from finish callback");
+    }
+
+#if defined(AK_OS_MACOS)
+    {
+        auto response_body = make_body(4 * KiB);
+        TestHttpServer server { response_body, RangeSupport::No };
+
+        expect_file_is_quarantined(run_download(server, test_directory, "quarantined.bin"sv), QuarantineEvent::Yes);
+        outln("quarantine as web download");
+
+        auto private_path = run_download(server, test_directory, "quarantined-private.bin"sv, {}, WebView::IsPrivate::Yes);
+        expect_file_is_quarantined(private_path, QuarantineEvent::No);
+        outln("quarantine private download without an event");
+    }
 #endif
+
+    {
+        auto response_body = make_body(4 * KiB);
+        TestHttpServer server { response_body, RangeSupport::No };
+
+        expect_leased_request_is_torn_down_when_transferred_after_finishing(server, response_body.size());
+        outln("leased request torn down when transferred after finishing");
+    }
+
+    {
+        auto response_body = make_body(4 * KiB);
+        TestHttpServer server { response_body, RangeSupport::No };
+
+        expect_leased_request_is_torn_down_when_transferred_after_finishing(server, response_body.size(), true);
+        outln("leased request released when exported after finishing");
+    }
+
+    {
+        auto response_body = make_body(4 * KiB);
+        TestHttpServer server { response_body, RangeSupport::No };
+
+        expect_request_can_be_exported_from_headers_callback(server, response_body.size());
+        outln("export request from headers callback");
+    }
 
     auto body = make_body(12 * MiB);
 
@@ -431,6 +688,20 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         outln("single connection: {} requests, {} of them ranged", server.request_count(), server.range_requests().size());
         VERIFY(server.request_count() == 1);
         VERIFY(server.range_requests().is_empty());
+    }
+
+    {
+        TestHttpServer server { body, RangeSupport::No };
+
+        // A file that appears at the destination while the download runs is not the download's to replace.
+        auto late_file_contents = "created while downloading"sv;
+        auto destination = run_download(server, test_directory, "late.bin"sv, [&](u64, DownloadWatcher&) {
+            auto file = MUST(Core::File::open(LexicalPath::join(test_directory, "late.bin"sv).string(), Core::File::OpenMode::Write | Core::File::OpenMode::MustBeNew));
+            MUST(file->write_until_depleted(late_file_contents.bytes()));
+        });
+        expect_file_matches(destination, late_file_contents.bytes());
+        expect_file_matches(LexicalPath::join(test_directory, "late (1).bin"sv).string(), body.bytes());
+        outln("download beside a file created while downloading");
     }
 
     {
@@ -548,6 +819,31 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     }
 
     {
+        TestHttpServer server { body, RangeSupport::Yes };
+
+        auto path = run_adopted_cross_site_download(server, test_directory, "adopted-cross-site.bin"sv, body, WebView::FileDownloader::MayIssueOwnRequests::Yes);
+        expect_file_matches(path, body.bytes());
+
+        // Requests the downloader makes itself send what the cross-site navigation sent.
+        auto request_cookies = server.request_cookies();
+        outln("adopted cross-site: {} requests, {} of them ranged", request_cookies.size(), server.range_requests().size());
+        VERIFY(!server.range_requests().is_empty());
+        for (auto const& cookies : request_cookies)
+            VERIFY(cookies == "lax=1"sv);
+    }
+
+    {
+        TestHttpServer server { body, RangeSupport::Yes };
+
+        auto path = run_adopted_cross_site_download(server, test_directory, "adopted-without-own-requests.bin"sv, body, WebView::FileDownloader::MayIssueOwnRequests::No);
+        expect_file_matches(path, body.bytes());
+
+        outln("adopted without own requests: {} requests, {} of them ranged", server.request_count(), server.range_requests().size());
+        VERIFY(server.request_count() == 1);
+        VERIFY(server.range_requests().is_empty());
+    }
+
+    {
         TestHttpServer server { body, RangeSupport::Yes, RangeRequestBehavior::Serve, Validator::No };
 
         auto path = run_download(server, test_directory, "no-validator.bin"sv);
@@ -582,5 +878,4 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     }
 
     outln("PASS");
-    return 0;
 }

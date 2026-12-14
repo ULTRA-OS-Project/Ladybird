@@ -4,9 +4,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AssertionFailure.h>
+#include <AK/ByteString.h>
 #include <AK/Format.h>
 #include <AK/StringView.h>
 #include <AK/Vector.h>
+#include <LibCore/System.h>
 #include <LibMain/Main.h>
 #include <string.h>
 #include <time.h>
@@ -23,11 +26,6 @@ int return_code_for_errors()
     return s_return_code_for_errors;
 }
 
-void set_return_code_for_errors(int code)
-{
-    s_return_code_for_errors = code;
-}
-
 }
 
 int main(int argc, char** argv)
@@ -36,6 +34,12 @@ int main(int argc, char** argv)
 
 #if defined(AK_OS_WINDOWS)
     windows_init();
+#else
+    // Raise the open file limit well above the platform default. Each decoded image is backed by its own shared-memory
+    // file descriptor — so a document with thousands of images (or many open tabs) otherwise exhausts the descriptor
+    // table, and aborts when the next descriptor is sent over IPC.
+    if (auto result = Core::System::set_resource_limits(RLIMIT_NOFILE, 65536); result.is_error())
+        warnln("Unable to increase open file limit: {}", result.error());
 #endif
 
     Vector<StringView> arguments;
@@ -55,6 +59,8 @@ int main(int argc, char** argv)
 
     if (result.is_error()) {
         auto error = result.release_error();
+        // Errors hold only literal text and codes, never anything the user typed or named.
+        AK::report_main_returned_error(ByteString::formatted("{}", error).characters());
         warnln("\033[31;1mRuntime error\033[0m: {}", error);
         return Main::return_code_for_errors();
     }

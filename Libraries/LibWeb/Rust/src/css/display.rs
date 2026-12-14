@@ -6,7 +6,9 @@
 
 //! The CSS `display` value and its predicates, mirroring `Web::CSS::Display`.
 
-use crate::css::css_enums::{display_box, display_inside, display_internal, display_outside};
+use crate::css::css_enums::{
+    display_box, display_inside, display_internal, display_outside, keyword, keyword_to_display_internal,
+};
 
 const DISPLAY_BOX_CONTENTS: u8 = display_box::CONTENTS;
 const DISPLAY_BOX_NONE: u8 = display_box::NONE;
@@ -15,6 +17,7 @@ const DISPLAY_INSIDE_FLOW_ROOT: u8 = display_inside::FLOW_ROOT;
 const DISPLAY_INSIDE_TABLE: u8 = display_inside::TABLE;
 const DISPLAY_INSIDE_FLEX: u8 = display_inside::FLEX;
 const DISPLAY_INSIDE_GRID: u8 = display_inside::GRID;
+const DISPLAY_INSIDE_GRID_LANES: u8 = display_inside::GRID_LANES;
 const DISPLAY_INSIDE_RUBY: u8 = display_inside::RUBY;
 const DISPLAY_INSIDE_MATH: u8 = display_inside::MATH;
 const DISPLAY_INSIDE_WEBKIT_BOX: u8 = display_inside::_WEBKIT_BOX;
@@ -33,7 +36,7 @@ const DISPLAY_OUTSIDE_INLINE: u8 = display_outside::INLINE;
 /// fields, with the unused fields zeroed so equality is field-wise. `tag` uses
 /// the same discriminants as Display::Type.
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FfiDisplay {
     /// 0 = outside-and-inside, 1 = internal, 2 = box.
     pub tag: u8,
@@ -144,6 +147,43 @@ impl FfiDisplay {
         }
     }
 
+    pub(crate) fn from_single_keyword(value: u16) -> Option<Self> {
+        let display = match value {
+            keyword::NONE => Self::none(),
+            keyword::CONTENTS => Self::contents(),
+            keyword::BLOCK | keyword::FLOW => Self::block(),
+            keyword::FLOW_ROOT => Self::flow_root(),
+            keyword::INLINE => Self::inline(),
+            keyword::INLINE_BLOCK => Self::inline_block(),
+            keyword::RUN_IN => Self::outside_and_inside(display_outside::RUN_IN, display_inside::FLOW, false),
+            keyword::LIST_ITEM => Self::outside_and_inside(display_outside::BLOCK, display_inside::FLOW, true),
+            keyword::FLEX | keyword::_WEBKIT_FLEX => {
+                Self::outside_and_inside(display_outside::BLOCK, display_inside::FLEX, false)
+            }
+            keyword::INLINE_FLEX | keyword::_WEBKIT_INLINE_FLEX => {
+                Self::outside_and_inside(display_outside::INLINE, display_inside::FLEX, false)
+            }
+            keyword::GRID => Self::outside_and_inside(display_outside::BLOCK, display_inside::GRID, false),
+            keyword::INLINE_GRID => Self::outside_and_inside(display_outside::INLINE, display_inside::GRID, false),
+            keyword::GRID_LANES => Self::outside_and_inside(display_outside::BLOCK, display_inside::GRID_LANES, false),
+            keyword::INLINE_GRID_LANES => {
+                Self::outside_and_inside(display_outside::INLINE, display_inside::GRID_LANES, false)
+            }
+            keyword::RUBY => Self::outside_and_inside(display_outside::INLINE, display_inside::RUBY, false),
+            keyword::TABLE => Self::table(),
+            keyword::INLINE_TABLE => Self::inline_table(),
+            keyword::MATH => Self::outside_and_inside(display_outside::INLINE, display_inside::MATH, false),
+            keyword::_WEBKIT_BOX => {
+                Self::outside_and_inside(display_outside::BLOCK, display_inside::_WEBKIT_BOX, false)
+            }
+            keyword::_WEBKIT_INLINE_BOX => {
+                Self::outside_and_inside(display_outside::INLINE, display_inside::_WEBKIT_BOX, false)
+            }
+            _ => Self::internal(keyword_to_display_internal(value)?),
+        };
+        Some(display)
+    }
+
     pub fn is_outside_and_inside(&self) -> bool {
         self.tag == DISPLAY_TAG_OUTSIDE_AND_INSIDE
     }
@@ -165,7 +205,7 @@ impl FfiDisplay {
     }
 
     pub fn is_inline_outside(&self) -> bool {
-        self.is_outside_and_inside() && self.outside == DISPLAY_OUTSIDE_INLINE
+        (self.is_outside_and_inside() && self.outside == DISPLAY_OUTSIDE_INLINE) || self.is_internal_ruby()
     }
 
     pub fn is_inline_block(&self) -> bool {
@@ -176,8 +216,11 @@ impl FfiDisplay {
         self.is_outside_and_inside() && self.list_item
     }
 
+    // FIXME: Implement ruby layout. Until then a ruby container and the boxes inside it hold their contents as inline
+    //        boxes do, so bases and annotations stay in the line, one after the other.
     pub fn is_flow_inside(&self) -> bool {
-        self.is_outside_and_inside() && self.inside == DISPLAY_INSIDE_FLOW
+        (self.is_outside_and_inside() && (self.inside == DISPLAY_INSIDE_FLOW || self.inside == DISPLAY_INSIDE_RUBY))
+            || self.is_internal_ruby()
     }
 
     pub fn is_flow_root_inside(&self) -> bool {
@@ -192,8 +235,28 @@ impl FfiDisplay {
         self.is_outside_and_inside() && (self.inside == DISPLAY_INSIDE_FLEX || self.inside == DISPLAY_INSIDE_WEBKIT_BOX)
     }
 
+    pub fn is_webkit_box_inside(&self) -> bool {
+        self.is_outside_and_inside() && self.inside == DISPLAY_INSIDE_WEBKIT_BOX
+    }
+
+    /// Whether this is a grid container, including a grid lanes container.
+    // https://drafts.csswg.org/css-grid-3/#grid-lanes-model
+    // A grid lanes container is a grid container whose contents participate in grid lanes layout.
     pub fn is_grid_inside(&self) -> bool {
-        self.is_outside_and_inside() && self.inside == DISPLAY_INSIDE_GRID
+        self.is_outside_and_inside() && (self.inside == DISPLAY_INSIDE_GRID || self.inside == DISPLAY_INSIDE_GRID_LANES)
+    }
+
+    pub fn is_grid_lanes_inside(&self) -> bool {
+        self.is_outside_and_inside() && self.inside == DISPLAY_INSIDE_GRID_LANES
+    }
+
+    // https://drafts.csswg.org/css-ruby-1/#ruby-display
+    pub fn is_internal_ruby(&self) -> bool {
+        self.is_internal()
+            && (self.internal == display_internal::RUBY_BASE
+                || self.internal == display_internal::RUBY_TEXT
+                || self.internal == display_internal::RUBY_BASE_CONTAINER
+                || self.internal == display_internal::RUBY_TEXT_CONTAINER)
     }
 
     pub fn is_ruby_inside(&self) -> bool {
@@ -365,5 +428,27 @@ mod tests {
         // Box-tag values answer no outside/inside predicate.
         assert!(!FfiDisplay::none().is_flow_inside());
         assert!(!FfiDisplay::none().is_block_outside());
+    }
+
+    #[test]
+    fn creates_single_keyword_display_values() {
+        assert_eq!(FfiDisplay::from_single_keyword(keyword::NONE), Some(FfiDisplay::none()));
+        assert_eq!(
+            FfiDisplay::from_single_keyword(keyword::FLOW),
+            Some(FfiDisplay::block())
+        );
+        assert_eq!(
+            FfiDisplay::from_single_keyword(keyword::_WEBKIT_FLEX),
+            Some(FfiDisplay::outside_and_inside(
+                display_outside::BLOCK,
+                display_inside::FLEX,
+                false
+            ))
+        );
+        assert_eq!(
+            FfiDisplay::from_single_keyword(keyword::TABLE_ROW),
+            Some(FfiDisplay::internal(display_internal::TABLE_ROW))
+        );
+        assert_eq!(FfiDisplay::from_single_keyword(keyword::AUTO), None);
     }
 }

@@ -1,35 +1,27 @@
 Before background-attachment change:
 AccumulatedVisualContext Tree:
-  [0] transform=[1,0,0,1,0,0] origin=(0,0) (ViewportPaintable(Viewport<#document>))
-    [1] scroll (PaintableWithLines(BlockContainer<PRE>#out))
+  spatial:
+    [s0] transform=[1,0,0,1,0,0] origin=(0,0) (Viewport<#document>)
+      [s1] scroll (Viewport<#document>)
+  effects:
+    [e0 in s0] effects=[]
+
+Layers (for a window server that shows tiles and filters what is below layers):
+  [L0] base space=viewport
 
 DisplayList:
-SaveLayer@0
-  CompositorWheelHitTestTarget@0 target_scroll_node_index=0 rect=[0,0 800x600]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=0 rect=[0,0 800x213]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=0 rect=[0,0 800x200]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=0 rect=[0,0 200x200]
-  Save@1
-    AddClipRect@1 rect=[0,0 200x200]
-    PaintLinearGradient@1 rect=[0,0 200x600]
-  Restore@1
-Restore@0
+L0 PaintLinearGradient@s1/e0 gradient_rect=[0,0 200x600] gradient_angle=180 color_stops=[rgb(0, 128, 0) 0, rgb(0, 0, 255) 1] repeat_length=1 interpolation_method={rectangular_color_space=Srgb} inline_clips=[clip=[0,0 200x200]] owner=BlockContainer<DIV>#box phase=background
 
 After background-attachment change:
 AccumulatedVisualContext Tree:
-  [0] transform=[1,0,0,1,0,0] origin=(0,0) (ViewportPaintable(Viewport<#document>))
-    [1] scroll (PaintableWithLines(BlockContainer<PRE>#out))
-      [2] scroll_compensation(node_index=1)
+  spatial:
+    [s0] transform=[1,0,0,1,0,0] origin=(0,0) (Viewport<#document>)
+  effects:
+    [e0 in s0] effects=[]
+
+Layers (for a window server that shows tiles and filters what is below layers):
+  [L0] base space=viewport
 
 DisplayList:
-SaveLayer@0
-  CompositorWheelHitTestTarget@0 target_scroll_node_index=0 rect=[0,0 800x600]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=0 rect=[0,0 800x213]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=0 rect=[0,0 800x200]
-  CompositorWheelHitTestTarget@1 target_scroll_node_index=0 rect=[0,0 200x200]
-  Save@1
-    AddClipRect@1 rect=[0,0 200x200]
-    PaintLinearGradient@2 rect=[0,0 800x600]
-  Restore@1
-Restore@0
+L0 PaintLinearGradient@s0/e0 gradient_rect=[0,0 800x600] gradient_angle=180 color_stops=[rgb(0, 128, 0) 0, rgb(0, 0, 255) 1] repeat_length=1 interpolation_method={rectangular_color_space=Srgb} inline_clips=[clip=[0,0 200x200] in s1] owner=BlockContainer<DIV>#box phase=background
 

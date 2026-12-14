@@ -5,45 +5,49 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/QuickSort.h>
 #include <AK/Utf16StringBuilder.h>
 #include <LibJS/Runtime/ExternalMemory.h>
 #include <LibWeb/CSS/CSSRule.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
-#include <LibWeb/CSS/CSSStyleSheet.h>
-#include <LibWeb/CSS/ComputedProperties.h>
+#include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
 #include <LibWeb/CSS/CustomPropertyRegistration.h>
 #include <LibWeb/CSS/Parser/Parser.h>
+#include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
 #include <LibWeb/CSS/StyleComputer.h>
+#include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/CSS/StyleSheetInvalidation.h>
-#include <LibWeb/CSS/StyleValues/ColorFunctionStyleValue.h>
+#include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/CSS/StyleValues/FilterStyleValue.h>
-#include <LibWeb/CSS/StyleValues/FunctionStyleValue.h>
-#include <LibWeb/CSS/StyleValues/ImageStyleValue.h>
 #include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
-#include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
-#include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
 #include <LibWeb/CSS/StyleValues/PendingSubstitutionStyleValue.h>
-#include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
 #include <LibWeb/CSS/StyleValues/ShorthandStyleValue.h>
-#include <LibWeb/CSS/StyleValues/StyleValueList.h>
-#include <LibWeb/CSS/StyleValues/TimeStyleValue.h>
-#include <LibWeb/CSS/StyleValues/TransformationStyleValue.h>
+#include <LibWeb/CSS/StyleValues/UnresolvedStyleValue.h>
+#include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/LocalNavigable.h>
-#include <LibWeb/Infra/Strings.h>
+#include <LibWeb/Layout/Box.h>
 #include <LibWeb/Layout/Node.h>
+#include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxModelMetrics.h>
-#include <LibWeb/Painting/Paintable.h>
+#include <LibWeb/Painting/BoxViews.h>
+#include <LibWeb/SVG/TagNames.h>
+#include <LibWebCommon/Infra/Strings.h>
 
 namespace Web::CSS {
 
 GC_DEFINE_ALLOCATOR(CSSStyleProperties);
 
 GC::Ref<CSSStyleProperties> CSSStyleProperties::create(Vector<StyleProperty> properties, OrderedHashMap<Utf16FlyString, StyleProperty> custom_properties)
+{
+    return create(RustDeclarationBlock { move(properties), move(custom_properties) });
+}
+
+GC::Ref<CSSStyleProperties> CSSStyleProperties::create(RustDeclarationBlock declarations)
 {
     // https://drafts.csswg.org/cssom/#dom-cssstylerule-style
     // The style attribute must return a CSSStyleProperties object for the style rule, with the following properties:
@@ -52,7 +56,7 @@ GC::Ref<CSSStyleProperties> CSSStyleProperties::create(Vector<StyleProperty> pro
     //     declarations: The declared declarations in the rule, in specified order.
     //     parent CSS rule: The context object.
     //     owner node: Null.
-    return GC::Heap::the().allocate<CSSStyleProperties>(Computed::No, Readonly::No, convert_declarations_to_specified_order(properties), move(custom_properties), OptionalNone {});
+    return GC::Heap::the().allocate<CSSStyleProperties>(Computed::No, Readonly::No, move(declarations), OptionalNone {});
 }
 
 GC::Ref<CSSStyleProperties> CSSStyleProperties::create_resolved_style(Optional<DOM::AbstractElement> element_reference)
@@ -65,62 +69,115 @@ GC::Ref<CSSStyleProperties> CSSStyleProperties::create_resolved_style(Optional<D
     //     parent CSS rule: Null.
     //     owner node: obj.
     // AD-HOC: Rather than instantiate with a list of decls, they're generated on demand.
-    return GC::Heap::the().allocate<CSSStyleProperties>(Computed::Yes, Readonly::Yes, Vector<StyleProperty> {}, OrderedHashMap<Utf16FlyString, StyleProperty> {}, move(element_reference));
+    return GC::Heap::the().allocate<CSSStyleProperties>(Computed::Yes, Readonly::Yes, RustDeclarationBlock { {}, {} }, move(element_reference));
 }
 
-GC::Ref<CSSStyleProperties> CSSStyleProperties::create_element_inline_style(DOM::AbstractElement element_reference, Vector<StyleProperty> properties, OrderedHashMap<Utf16FlyString, StyleProperty> custom_properties)
+GC::Ref<CSSStyleProperties> CSSStyleProperties::create_element_inline_style(DOM::AbstractElement element_reference)
 {
     // https://drafts.csswg.org/cssom/#dom-elementcssinlinestyle-style
     // The style attribute must return a CSS declaration block object whose readonly flag is unset, whose parent CSS
     // rule is null, and whose owner node is the context object.
-    return GC::Heap::the().allocate<CSSStyleProperties>(Computed::No, Readonly::No, convert_declarations_to_specified_order(properties), move(custom_properties), move(element_reference));
+    return create_element_inline_style(move(element_reference), RustDeclarationBlock { {}, {} });
 }
 
-CSSStyleProperties::CSSStyleProperties(Computed computed, Readonly readonly, Vector<StyleProperty> properties, OrderedHashMap<Utf16FlyString, StyleProperty> custom_properties, Optional<DOM::AbstractElement> owner_node)
+GC::Ref<CSSStyleProperties> CSSStyleProperties::create_element_inline_style(DOM::AbstractElement element_reference, RustDeclarationBlock declarations)
+{
+    return GC::Heap::the().allocate<CSSStyleProperties>(Computed::No, Readonly::No, move(declarations), move(element_reference));
+}
+
+CSSStyleProperties::CSSStyleProperties(Computed computed, Readonly readonly, RustDeclarationBlock declarations, Optional<DOM::AbstractElement> owner_node)
     : CSSStyleDeclaration(computed, readonly)
-    , m_properties(move(properties))
-    , m_custom_properties(move(custom_properties))
+    , m_declarations(move(declarations))
+    , m_owner_highlight_name(owner_node.has_value() ? owner_node->highlight_name() : Utf16FlyString {})
 {
     set_owner_node(move(owner_node));
 }
 
-// https://drafts.csswg.org/cssom/#concept-declarations-specified-order
-Vector<StyleProperty> CSSStyleProperties::convert_declarations_to_specified_order(Vector<StyleProperty>& declarations)
+CSSStyleProperties::~CSSStyleProperties() = default;
+
+extern "C" void web_css_style_properties_create(void* declaration);
+
+void CSSStyleProperties::create_owner()
 {
-    // The specified order for declarations is the same as specified, but with shorthand properties expanded into their
-    // longhand properties, in canonical order. If a property is specified more than once (after shorthand expansion), only
-    // the one with greatest cascading order must be represented, at the same relative position as it was specified.
-    Vector<StyleProperty> specified_order_declarations;
-
-    for (auto declaration : declarations) {
-        StyleComputer::for_each_property_expanding_shorthands(declaration.property_id, declaration.value, [&](CSS::PropertyID longhand_id, CSS::StyleValue const& longhand_property_value) {
-            auto existing_entry_index = specified_order_declarations.find_first_index_if([&](StyleProperty const& existing_declaration) { return existing_declaration.property_id == longhand_id; });
-
-            if (existing_entry_index.has_value()) {
-                // If there is an existing entry for this property and it is a higher cascading order than the current entry, skip the current entry.
-                if (specified_order_declarations[existing_entry_index.value()].important == Important::Yes && declaration.important == Important::No)
-                    return;
-
-                // Otherwise the existing entry has a lower cascading order and is removed.
-                specified_order_declarations.remove(existing_entry_index.value());
-            }
-
-            specified_order_declarations.append(StyleProperty {
-                .important = declaration.important,
-                .property_id = longhand_id,
-                .value = longhand_property_value });
-        });
-    }
-
-    return specified_order_declarations;
+    web_css_style_properties_create(static_cast<GC::Cell*>(this));
 }
 
 size_t CSSStyleProperties::external_memory_size() const
 {
-    auto size = Base::external_memory_size();
-    size = JS::saturating_add_external_memory_size(size, JS::vector_external_memory_size(m_properties));
-    size = JS::saturating_add_external_memory_size(size, JS::hash_map_external_memory_size(m_custom_properties));
-    return size;
+    auto size = JS::saturating_add_external_memory_size(Base::external_memory_size(), m_declarations.external_memory_size());
+    return JS::saturating_add_external_memory_size(size, m_cached_computed_custom_property_names.capacity() * sizeof(Utf16FlyString));
+}
+
+// https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
+static bool element_exposes_computed_style(DOM::Element const& element)
+{
+    // NB: This is a partial enforcement of step 5:
+    // If [...] elt is connected, part of the flat tree, and its shadow-including root has a browsing context which
+    // either doesn't have a browsing context container, or whose browsing context container is being rendered.
+    if (!element.is_connected())
+        return false;
+    if (!element.shadow_including_root().document().browsing_context())
+        return false;
+    // FIXME: Check if the element is part of the flat tree.
+    // FIXME: Check that the browsing context either doesn't have a browsing context container, or that its
+    //        browsing context container is being rendered.
+    return true;
+}
+
+static void update_style_for_computed_style_read(DOM::AbstractElement const& abstract_element)
+{
+    auto needs_display_none_style_update = [&] {
+        auto const& current_style = abstract_element.pseudo_element().has_value()
+            ? abstract_element.element().installed_style()
+            : abstract_element.installed_style();
+        if (!current_style)
+            return true;
+        if (has_flag(current_style.dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree))
+            return true;
+        return !abstract_element.document().layout_is_up_to_date()
+            && abstract_element.element().has_inclusive_ancestor_with_display_none_ignoring_animations();
+    };
+    if (needs_display_none_style_update()) {
+        abstract_element.document().update_style_for_element(abstract_element);
+    } else {
+        abstract_element.document().update_style_for_element(abstract_element, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
+        if (needs_display_none_style_update())
+            abstract_element.document().update_style_for_element(abstract_element);
+    }
+}
+
+Vector<Utf16FlyString> const& CSSStyleProperties::computed_custom_property_names() const
+{
+    auto const& element = *owner_node();
+    auto& document = element.document();
+    update_style_for_computed_style_read(element);
+    auto data = element.custom_property_data();
+    auto registration_generation = document.custom_property_registration_generation();
+    if (m_cached_computed_custom_property_document.ptr().ptr() == &document
+        && m_cached_computed_custom_property_data == data
+        && m_cached_custom_property_registration_generation == registration_generation)
+        return m_cached_computed_custom_property_names;
+
+    HashTable<Utf16FlyString> names;
+    if (data) {
+        data->for_each_property([&](Utf16FlyString const& name, StyleProperty const& property) {
+            if (!property.value->is_guaranteed_invalid())
+                names.set(name);
+        });
+    }
+    document.for_each_registered_custom_property([&](CustomPropertyRegistration const& registration) {
+        if (registration.initial_value && !registration.initial_value->is_guaranteed_invalid())
+            names.set(registration.property_name);
+    });
+    m_cached_computed_custom_property_names.clear_with_capacity();
+    m_cached_computed_custom_property_names.ensure_capacity(names.size());
+    for (auto const& name : names)
+        m_cached_computed_custom_property_names.unchecked_append(name);
+    quick_sort(m_cached_computed_custom_property_names);
+    m_cached_computed_custom_property_document = document;
+    m_cached_computed_custom_property_data = move(data);
+    m_cached_custom_property_registration_generation = registration_generation;
+    return m_cached_computed_custom_property_names;
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-length
@@ -130,30 +187,34 @@ size_t CSSStyleProperties::length() const
     if (is_computed()) {
         if (!owner_node().has_value())
             return 0;
-        return number_of_longhand_properties;
+        if (!element_exposes_computed_style(owner_node()->element()))
+            return 0;
+        return number_of_longhand_properties + computed_custom_property_names().size();
     }
 
-    return m_properties.size() + m_custom_properties.size();
+    return properties().size() + custom_properties().size();
 }
 
 Utf16String CSSStyleProperties::item(size_t index) const
 {
     // The item(index) method must return the property name of the CSS declaration at position index.
     // If there is no indexth object in the collection, then the method must return the empty string.
-    auto custom_properties_count = m_custom_properties.size();
+    auto custom_properties_count = custom_properties().size();
 
     if (index >= length())
         return {};
 
     if (is_computed()) {
+        if (index >= number_of_longhand_properties)
+            return computed_custom_property_names()[index - number_of_longhand_properties].to_utf16_string();
         auto property_id = static_cast<PropertyID>(index + to_underlying(first_longhand_property_id));
         return string_from_property_id(property_id).to_utf16_string();
     }
 
     if (index < custom_properties_count)
-        return m_custom_properties.keys()[index].to_utf16_string();
+        return custom_properties().keys()[index].to_utf16_string();
 
-    return string_from_property_id(m_properties[index - custom_properties_count].property_id).to_utf16_string();
+    return string_from_property_id(properties()[index - custom_properties_count].property_id).to_utf16_string();
 }
 
 Optional<StyleProperty> CSSStyleProperties::get_property(PropertyID property_id) const
@@ -170,19 +231,37 @@ Optional<StyleProperty const&> CSSStyleProperties::custom_property(Utf16FlyStrin
         auto& element = owner_node()->element();
         auto pseudo_element = owner_node()->pseudo_element();
 
-        element.document().update_style_for_element(*owner_node());
+        update_style_for_computed_style_read(*owner_node());
 
         auto data = element.custom_property_data(pseudo_element);
         if (!data)
             return {};
 
-        if (auto const* property = data->get(custom_property_name))
-            return *property;
-
-        return {};
+        return data->get(custom_property_name);
     }
 
-    return m_custom_properties.get(custom_property_name);
+    return custom_properties().get(custom_property_name);
+}
+
+void CSSStyleProperties::set_computed_properties(OrderedHashMap<PropertyNameAndID, NonnullRefPtr<StyleValue const>> const& properties)
+{
+    prepare_to_update_style_attribute();
+    bool updated = false;
+    for (auto const& [property, value] : properties) {
+        if (property.is_custom_property()) {
+            auto existing = custom_property(property.name());
+            if (!existing.has_value() || existing->important != Important::No || *existing->value != *value) {
+                m_declarations.set_custom(property.name(), { .important = Important::No, .property_id = property.id(), .value = value });
+                updated = true;
+            }
+        } else {
+            updated |= m_declarations.set_expanding_shorthands(property.id(), *value, Important::No);
+        }
+    }
+    if (updated) {
+        update_style_attribute();
+        invalidate_owners();
+    }
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-setproperty
@@ -232,42 +311,24 @@ WebIDL::ExceptionOr<void> CSSStyleProperties::set_property_internal(PropertyName
     if (!component_value_list)
         return {};
 
-    // 7. Let updated be false.
-    bool updated = false;
+    prepare_to_update_style_attribute();
 
-    // 8. If property is a shorthand property,
-    if (property_is_shorthand(property.id())) {
-        // then for each longhand property longhand that property maps to, in canonical order, follow these substeps:
-        StyleComputer::for_each_property_expanding_shorthands(property.id(), *component_value_list, [this, &updated, priority](PropertyID longhand_property_id, StyleValue const& longhand_value) {
-            // 1. Let longhand result be the result of set the CSS declaration longhand with the appropriate value(s) from component value list,
-            //    with the important flag set if priority is not the empty string, and unset otherwise, and with the list of declarations being the declarations.
-            // 2. If longhand result is true, let updated be true.
-            updated |= set_a_css_declaration(longhand_property_id, longhand_value, !priority.is_empty() ? Important::Yes : Important::No);
-        });
-    }
-    // 9. Otherwise,
-    else {
-        if (property.is_custom_property()) {
-            auto important = !priority.is_empty() ? Important::Yes : Important::No;
-            StyleProperty style_property {
-                .important = important,
-                .property_id = property.id(),
-                .value = component_value_list.release_nonnull(),
-            };
-            if (auto existing_property = custom_property(property.name()); existing_property.has_value()
-                && existing_property->important == important
-                && *existing_property->value == *style_property.value) {
-                updated = false;
-            } else {
-                m_custom_properties.set(property.name(), style_property);
-                updated = true;
-            }
-        } else {
-            // let updated be the result of set the CSS declaration property with value component value list,
-            // with the important flag set if priority is not the empty string, and unset otherwise,
-            // and with the list of declarations being the declarations.
-            updated = set_a_css_declaration(property.id(), *component_value_list, !priority.is_empty() ? Important::Yes : Important::No);
+    // NB: Steps 7 to 9 are implemented in RustDeclarationBlock::set_expanding_shorthands().
+    auto important = !priority.is_empty() ? Important::Yes : Important::No;
+    bool updated = false;
+    if (property.is_custom_property()) {
+        StyleProperty style_property {
+            .important = important,
+            .property_id = property.id(),
+            .value = component_value_list.release_nonnull(),
+        };
+        auto existing_property = custom_property(property.name());
+        if (!existing_property.has_value() || existing_property->important != important || *existing_property->value != *style_property.value) {
+            m_declarations.set_custom(property.name(), style_property);
+            updated = true;
         }
+    } else {
+        updated = m_declarations.set_expanding_shorthands(property.id(), *component_value_list, important);
     }
 
     // 10. If updated is true, update style attribute for the CSS declaration block.
@@ -275,7 +336,7 @@ WebIDL::ExceptionOr<void> CSSStyleProperties::set_property_internal(PropertyName
         update_style_attribute();
 
         // Non-standard: Invalidate style for the owners of our containing sheet, if any.
-        invalidate_owners(DOM::StyleInvalidationReason::CSSStylePropertiesSetProperty);
+        invalidate_owners();
     }
 
     return {};
@@ -287,86 +348,14 @@ WebIDL::ExceptionOr<void> CSSStyleProperties::set_property(PropertyID property_i
     return set_property_internal(PropertyNameAndID::from_id(property_id), css_text, priority);
 }
 
-static NonnullRefPtr<StyleValue const> style_value_for_css_pixels(CSSPixels css_pixels)
-{
-    return LengthStyleValue::create(Length::make_px(css_pixels));
-}
-
-static NonnullRefPtr<StyleValue const> style_value_for_length_percentage(LengthPercentage const& length_percentage)
-{
-    if (length_percentage.is_percentage())
-        return PercentageStyleValue::create(length_percentage.percentage());
-    if (length_percentage.is_length())
-        return LengthStyleValue::create(length_percentage.length());
-    return length_percentage.calculated();
-}
-
-static NonnullRefPtr<StyleValue const> style_value_for_length_percentage_or_auto(LengthPercentageOrAuto const& length_percentage)
-{
-    if (length_percentage.is_auto())
-        return KeywordStyleValue::create(Keyword::Auto);
-    if (length_percentage.is_percentage())
-        return PercentageStyleValue::create(length_percentage.percentage());
-    if (length_percentage.is_length())
-        return LengthStyleValue::create(length_percentage.length());
-    return length_percentage.calculated();
-}
-
-static NonnullRefPtr<StyleValue const> style_value_for_size(Size const& size)
-{
-    if (size.is_none())
-        return KeywordStyleValue::create(Keyword::None);
-    if (size.is_percentage())
-        return PercentageStyleValue::create(size.percentage());
-    if (size.is_length())
-        return LengthStyleValue::create(size.length());
-    if (size.is_auto())
-        return KeywordStyleValue::create(Keyword::Auto);
-    if (size.is_calculated())
-        return size.calculated();
-    if (size.is_min_content())
-        return KeywordStyleValue::create(Keyword::MinContent);
-    if (size.is_max_content())
-        return KeywordStyleValue::create(Keyword::MaxContent);
-    if (size.is_fit_content()) {
-        if (auto available_space = size.fit_content_available_space(); available_space.has_value())
-            return FunctionStyleValue::create("fit-content"_utf16_fly_string, style_value_for_length_percentage(available_space.release_value()));
-        return KeywordStyleValue::create(Keyword::FitContent);
-    }
-    TODO();
-}
-
-static RefPtr<StyleValue const> style_value_for_shadow(ShadowStyleValue::ShadowType shadow_type, Vector<ShadowData> const& shadow_data)
-{
-    if (shadow_data.is_empty())
-        return KeywordStyleValue::create(Keyword::None);
-
-    auto make_shadow_style_value = [shadow_type](ShadowData const& shadow) {
-        return ShadowStyleValue::create(
-            shadow_type,
-            ColorStyleValue::create_from_color(shadow.color, ColorSyntax::Modern),
-            style_value_for_css_pixels(shadow.offset_x),
-            style_value_for_css_pixels(shadow.offset_y),
-            style_value_for_css_pixels(shadow.blur_radius),
-            style_value_for_css_pixels(shadow.spread_distance),
-            shadow.placement);
-    };
-
-    if (shadow_data.size() == 1)
-        return make_shadow_style_value(shadow_data.first());
-
-    StyleValueVector style_values;
-    style_values.ensure_capacity(shadow_data.size());
-    for (auto& shadow : shadow_data)
-        style_values.unchecked_append(make_shadow_style_value(shadow));
-
-    return StyleValueList::create(move(style_values), StyleValueList::Separator::Comma);
-}
-
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-getpropertyvalue
 Utf16String CSSStyleProperties::get_property_value(Utf16FlyString const& property_name) const
 {
     if (auto property = PropertyNameAndID::from_name(property_name); property.has_value()) {
+        if (is_computed() && !property->is_custom_property()) {
+            if (auto serialized = serialized_computed_value_from_stored_handle(property->id()); serialized.has_value())
+                return serialized.release_value();
+        }
         if (auto style_property = get_property_internal(*property); style_property.has_value())
             return style_property->value->to_utf16_string(is_computed() ? SerializationMode::ResolvedValue : SerializationMode::Normal);
     }
@@ -376,6 +365,10 @@ Utf16String CSSStyleProperties::get_property_value(Utf16FlyString const& propert
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-getpropertypriority
 Utf16String CSSStyleProperties::get_property_priority(Utf16FlyString const& property_name) const
 {
+    // Computed style declarations never have the !important flag set.
+    if (is_computed())
+        return {};
+
     auto property = PropertyNameAndID::from_name(property_name);
     if (!property.has_value())
         return {};
@@ -420,25 +413,22 @@ WebIDL::ExceptionOr<void> CSSStyleProperties::set_property_style_value(PropertyN
     }
 
     if (property.is_custom_property()) {
-        if (auto existing_property = custom_property(property.name()); existing_property.has_value()
-            && existing_property->important == Important::No
-            && *existing_property->value == *style_value) {
-            return {};
-        }
+        prepare_to_update_style_attribute();
 
-        m_custom_properties.set(property.name(),
+        m_declarations.remove_custom(property.name());
+        m_declarations.set_custom(property.name(),
             StyleProperty {
                 Important::No,
                 PropertyID::Custom,
                 style_value });
 
         update_style_attribute();
-        invalidate_owners(DOM::StyleInvalidationReason::CSSStylePropertiesSetPropertyStyleValue);
+        invalidate_owners();
 
         return {};
     }
 
-    // FIXME: This should have been rejected earlier, but property_accepts_type() is too basic for what we need.
+    // FIXME: This should have been rejected earlier, but the types a property accepts are too basic for what we need.
     if (property_is_positional_value_list_shorthand(property.id())
         && !style_value->is_shorthand()
         && !style_value->is_unresolved()
@@ -454,19 +444,12 @@ WebIDL::ExceptionOr<void> CSSStyleProperties::set_property_style_value(PropertyN
         return WebIDL::SimpleException { WebIDL::SimpleExceptionType::TypeError, Utf16String::formatted("Setting {} to '{}' is not allowed.", property.name(), style_value->to_string(SerializationMode::Normal)) };
     }
 
-    StyleComputer::for_each_property_expanding_shorthands(property.id(), style_value, [this](PropertyID longhand_id, StyleValue const& longhand_value) {
-        m_properties.remove_first_matching([longhand_id](StyleProperty const& style_property) {
-            return style_property.property_id == longhand_id;
-        });
-        m_properties.append(StyleProperty {
-            .important = Important::No,
-            .property_id = longhand_id,
-            .value = longhand_value,
-        });
-    });
+    prepare_to_update_style_attribute();
+
+    m_declarations.append_expanding_shorthands(property.id(), style_value, Important::No);
 
     update_style_attribute();
-    invalidate_owners(DOM::StyleInvalidationReason::CSSStylePropertiesSetPropertyStyleValue);
+    invalidate_owners();
 
     return {};
 }
@@ -487,11 +470,11 @@ Optional<StyleProperty> CSSStyleProperties::get_property_internal(PropertyNameAn
         if (property_is_shorthand(property.id())) {
             // 1. Let list be a new empty array.
             Vector<ValueComparingNonnullRefPtr<StyleValue const>> list;
+            Vector<void const*> longhand_values;
             Optional<Important> last_important_flag;
 
             // 2. For each longhand property longhand that property maps to, in canonical order, follow these substeps:
-            Vector<PropertyID> longhand_ids = longhands_for_shorthand(property.id());
-            for (auto longhand_property_id : longhand_ids) {
+            for (auto longhand_property_id : longhands_for_shorthand(property.id())) {
                 // 1. If longhand is a case-sensitive match for a property name of a CSS declaration in the declarations,
                 //    let declaration be that CSS declaration, or null otherwise.
                 auto declaration = get_property_internal(PropertyNameAndID::from_id(longhand_property_id));
@@ -501,6 +484,7 @@ Optional<StyleProperty> CSSStyleProperties::get_property_internal(PropertyNameAn
                     return {};
 
                 // 3. Append the declaration to list.
+                longhand_values.append(declaration->value->rust_style_value_data());
                 list.append(declaration->value);
 
                 if (last_important_flag.has_value() && declaration->important != *last_important_flag)
@@ -508,36 +492,14 @@ Optional<StyleProperty> CSSStyleProperties::get_property_internal(PropertyNameAn
                 last_important_flag = declaration->important;
             }
 
-            // https://drafts.csswg.org/css-values-5/#pending-substitution-value
-            // If all of the component longhand properties for a given shorthand are pending-substitution values from
-            // the same original shorthand value, the shorthand property must serialize to that original
-            // (arbitrary substitution function-containing) value.
-            // Otherwise, if any of the component longhand properties for a given shorthand are pending-substitution
-            // values, or contain arbitrary substitution functions of their own that have not yet been substituted, the
-            // shorthand property must serialize to the empty string.
-            if (list.first()->is_pending_substitution()) {
-                auto const& original_shorthand_value = list.first()->as_pending_substitution().original_shorthand_value();
-                auto all_from_same_original = all_of(list, [&](auto const& value) {
-                    return value->is_pending_substitution()
-                        && value->as_pending_substitution().original_shorthand_value().rust_style_value_data() == original_shorthand_value.rust_style_value_data();
-                });
-                if (all_from_same_original) {
-                    return StyleProperty {
-                        .important = last_important_flag.value(),
-                        .property_id = property.id(),
-                        .value = original_shorthand_value,
-                    };
-                }
-            }
-            if (any_of(list, [](auto const& value) { return value->is_pending_substitution() || value->is_unresolved(); }))
-                return {};
-
             // 3. If important flags of all declarations in list are same, then return the serialization of list.
-            // NOTE: Currently we implement property-specific shorthand serialization in ShorthandStyleValue::to_string().
+            auto const* shorthand_value = Parser::ValueParserFFI::rust_shorthand_value_of_longhands(to_underlying(property.id()), longhand_values.data(), longhand_values.size());
+            if (!shorthand_value)
+                return {};
             return StyleProperty {
                 .important = last_important_flag.value(),
                 .property_id = property.id(),
-                .value = ShorthandStyleValue::create(property.id(), longhand_ids, list),
+                .value = StyleValue::adopt_rust_style_value_data(static_cast<StyleValueFFI::StyleValueData const*>(shorthand_value)),
             };
 
             // 4. Return the empty string.
@@ -551,36 +513,370 @@ Optional<StyleProperty> CSSStyleProperties::get_property_internal(PropertyNameAn
     return get_direct_property(property);
 }
 
-static void ensure_pseudo_element_style_for_cssom(DOM::AbstractElement abstract_element)
+// Install the style engine's record for a synthetic pseudo-element a CSSOM read asks for, settled against its
+// element's installed record as a style update settles it. A pseudo-element the engine gives no answer for keeps the
+// record it holds.
+static void install_engine_pseudo_element_style(Layout::BegunRead const& read, DOM::AbstractElement target)
+{
+    auto pseudo_element = *target.pseudo_element();
+    auto& element = target.element();
+    auto& style_engine = element.document().style_computer().style_engine();
+    auto answer = StyleEngineFFI::style_engine_answer_pseudo_element_record_demand(style_engine.host(), &read, element.style_node_id().value(), to_underlying(StyleEngine::PseudoElementRecordDemand::CssomRead), to_underlying(*StyleEngine::demanded_pseudo_element(pseudo_element)), 0);
+    if (!answer.is_absent && answer.record.style_record == 0)
+        return;
+    StyleRecordID record { answer.record.style_record };
+    element.set_computed_style(read, pseudo_element, InstalledStyle { answer.record.host_record });
+    // A pseudo-element that generates no box holds the environment its rules declare, if any rule styles it.
+    auto environment = !!record ? InstalledStyle { answer.record.host_record }.custom_property_environment() : answer.custom_property_environment;
+    if (!!record || environment != 0)
+        element.install_engine_pseudo_element_custom_property_data(read, pseudo_element, environment);
+    else
+        element.set_custom_property_data(pseudo_element, nullptr);
+    if (!!record)
+        element.document().style_computer().compose_installed_engine_record(read, target, {});
+}
+
+static void ensure_pseudo_element_style_for_cssom(Layout::BegunRead const& read, DOM::AbstractElement abstract_element)
 {
     auto pseudo_element = abstract_element.pseudo_element();
     if (!pseudo_element.has_value())
         return;
     if (!is_synthetic_pseudo_element(*pseudo_element))
         return;
-    if (*pseudo_element != PseudoElement::Backdrop && abstract_element.computed_values())
-        return;
-    auto& style_computer = abstract_element.document().style_computer();
-    style_computer.reset_has_result_cache();
-
-    auto const* first_ancestor = &abstract_element.element();
-    for (auto* ancestor = first_ancestor; ancestor; ancestor = ancestor->parent_or_shadow_host_element())
-        style_computer.push_ancestor(*ancestor);
-
-    ScopeGuard pop_ancestors = [&] {
-        for (auto* ancestor = first_ancestor; ancestor; ancestor = ancestor->parent_or_shadow_host_element())
-            style_computer.pop_ancestor(*ancestor);
+    // A style update keeps current the records of the pseudo-elements an element generates boxes for: its ::before,
+    // ::after and ::first-letter, and a list item's ::marker. A read settles any other kind again.
+    auto is_kept_current = [&] {
+        switch (*pseudo_element) {
+        case PseudoElement::Before:
+        case PseudoElement::After:
+        case PseudoElement::FirstLetter:
+            return true;
+        case PseudoElement::Marker: {
+            auto element_style = abstract_element.element().computed_style();
+            return element_style && element_style->display().is_list_item();
+        }
+        default:
+            return false;
+        }
     };
+    if (is_kept_current() && abstract_element.computed_style())
+        return;
 
-    bool did_change_custom_properties = false;
-    auto style = style_computer.compute_pseudo_element_style_if_needed(abstract_element, did_change_custom_properties);
-    if (style)
-        abstract_element.element().set_computed_style(*pseudo_element, move(style));
-    else
-        abstract_element.element().set_computed_style(*pseudo_element, nullptr);
+    auto& document = abstract_element.document();
+    document.begin_style_stabilization_epoch();
+    ScopeGuard end_stabilization_epoch = [&] {
+        document.end_style_stabilization_epoch();
+    };
+    // A highlight pseudo-element inherits from its parent element's, which is only kept current near an active
+    // highlight, so the chain is computed outermost first.
+    if (is_highlight_pseudo_element(*pseudo_element)) {
+        GC::RootVector<DOM::AbstractElement> ancestors;
+        for (auto ancestor = abstract_element.element().element_to_inherit_style_from({}); ancestor; ancestor = ancestor->element_to_inherit_style_from({}))
+            ancestors.append({ *ancestor, pseudo_element });
+        for (auto& ancestor : ancestors.in_reverse())
+            install_engine_pseudo_element_style(read, ancestor);
+    }
+    install_engine_pseudo_element_style(read, abstract_element);
 }
 
-static RefPtr<StyleValue const> resolve_color_style_value(StyleValue const&, Color, Layout::NodeWithStyle const* = nullptr);
+static bool min_or_max_size_holds_anchor_function(ComputedValues const& style, PropertyID property_id)
+{
+    // NB: computed_style_value() maps a logical alias to its physical property.
+    return style.computed_style_value(property_id)->contains_anchor_function();
+}
+
+// NB: An element without a layout node may still generate a box whose layout is not up to date yet, so this only
+//     looks at whether the element's style places it outside the box tree.
+static bool element_generates_no_box(DOM::AbstractElement abstract_element, ComputedValues const& style)
+{
+    if (style.display().is_none() || style.display().is_contents())
+        return true;
+    // NB: content: none keeps ::before, ::after and ::marker out of the box tree, as normal (which computes to none
+    //     for them) does for ::before and ::after.
+    if (auto pseudo_element = abstract_element.pseudo_element(); pseudo_element.has_value()) {
+        bool is_before_or_after = first_is_one_of(*pseudo_element, PseudoElement::Before, PseudoElement::After);
+        if (is_before_or_after && style.content_is_normal())
+            return true;
+        auto content = style.computed_content();
+        if ((is_before_or_after || *pseudo_element == PseudoElement::Marker) && content->is_keyword() && content->to_keyword() == Keyword::None)
+            return true;
+    }
+    auto const& installed_style = abstract_element.installed_style();
+    return installed_style && has_flag(installed_style.dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree);
+}
+
+// https://svgwg.org/svg2-draft/geometry.html#Sizing
+// The CSS width and height properties are used for sizing some SVG elements. Specifically, they are used to size
+// ‘rect’, ‘svg’, ‘image’ and ‘foreignObject’.
+static bool svg_sizing_properties_apply(DOM::Element const& element)
+{
+    if (!element.is_svg_element())
+        return true;
+    return element.local_name().is_one_of(SVG::TagNames::rect, SVG::TagNames::svg, SVG::TagNames::image, SVG::TagNames::foreignObject);
+}
+
+static bool style_value_is_absolute_length(StyleValue const& value, Optional<double>* raw_px = nullptr)
+{
+    if (!value.is_length())
+        return false;
+    auto const& length = value.as_length().length();
+    if (!length.is_absolute())
+        return false;
+    auto px = length.raw_value();
+    if (!isfinite(px) || px < CSSPixels::min_integer_value || px > CSSPixels::max_integer_value)
+        return false;
+    if (raw_px)
+        *raw_px = px;
+    return true;
+}
+
+// Determines whether reading the resolved value of `property_id` on `abstract_element` requires
+// up-to-date layout given its settled computed style.
+static bool property_needs_layout_for_resolved_value(DOM::AbstractElement abstract_element, ComputedValues const& style, PropertyID property_id)
+{
+    if (element_generates_no_box(abstract_element, style))
+        return false;
+
+    switch (property_id) {
+    case PropertyID::Width:
+    case PropertyID::Height:
+    case PropertyID::InlineSize:
+    case PropertyID::BlockSize:
+        return svg_sizing_properties_apply(abstract_element.element());
+
+    case PropertyID::Top:
+    case PropertyID::Right:
+    case PropertyID::Bottom:
+    case PropertyID::Left:
+    case PropertyID::InsetBlockStart:
+    case PropertyID::InsetBlockEnd:
+    case PropertyID::InsetInlineStart:
+    case PropertyID::InsetInlineEnd: {
+        if (style.position() == Positioning::Static)
+            return false;
+        if (first_is_one_of(style.position(), Positioning::Absolute, Positioning::Fixed)) {
+            auto fallbacks = style.computed_style_value(PropertyID::PositionTryFallbacks);
+            if (!fallbacks || !fallbacks->is_keyword() || fallbacks->to_keyword() != Keyword::None)
+                return true;
+        }
+        auto value = style.computed_style_value(property_id);
+        return !value || !style_value_is_absolute_length(*value);
+    }
+
+    case PropertyID::MarginTop:
+    case PropertyID::MarginRight:
+    case PropertyID::MarginBottom:
+    case PropertyID::MarginLeft:
+    case PropertyID::MarginBlockStart:
+    case PropertyID::MarginBlockEnd:
+    case PropertyID::MarginInlineStart:
+    case PropertyID::MarginInlineEnd: {
+        if (!style.display().is_block_outside())
+            return true;
+        if (first_is_one_of(style.position(), Positioning::Absolute, Positioning::Fixed))
+            return true;
+        if (auto parent = abstract_element.element_to_inherit_style_from(); parent.has_value()) {
+            auto parent_style = parent->computed_style();
+            if (!parent_style || parent_style->display().is_flex_inside() || parent_style->display().is_grid_inside())
+                return true;
+        }
+        auto value = style.computed_style_value(property_id);
+        return !value || !style_value_is_absolute_length(*value);
+    }
+
+    case PropertyID::PaddingTop:
+    case PropertyID::PaddingRight:
+    case PropertyID::PaddingBottom:
+    case PropertyID::PaddingLeft:
+    case PropertyID::PaddingBlockStart:
+    case PropertyID::PaddingBlockEnd:
+    case PropertyID::PaddingInlineStart:
+    case PropertyID::PaddingInlineEnd: {
+        auto display = style.display();
+        if (!display.is_internal() && !display.is_table_inside()) {
+            auto value = style.computed_style_value(property_id);
+            if (value && style_value_is_absolute_length(*value))
+                return false;
+        }
+        return true;
+    }
+
+    case PropertyID::Transform: {
+        auto const* transform = static_cast<ComputedValues::TransformValues const*>(style.style_group_payload(StyleGroupIndex::TransformValues));
+        return transform && transform->has_transformations();
+    }
+
+    case PropertyID::TransformOrigin:
+    case PropertyID::PerspectiveOrigin:
+        return true;
+
+    case PropertyID::GridTemplateColumns:
+    case PropertyID::GridTemplateRows:
+        return style.display().is_grid_inside();
+
+    case PropertyID::MaxBlockSize:
+    case PropertyID::MaxHeight:
+    case PropertyID::MaxInlineSize:
+    case PropertyID::MaxWidth:
+    case PropertyID::MinBlockSize:
+    case PropertyID::MinHeight:
+    case PropertyID::MinInlineSize:
+    case PropertyID::MinWidth:
+        return min_or_max_size_holds_anchor_function(style, property_id);
+
+    default:
+        return false;
+    }
+}
+
+bool CSSStyleProperties::has_valid_cached_transient_pseudo_style(DOM::AbstractElement abstract_element) const
+{
+    if (!m_has_cached_transient_pseudo_style || !abstract_element.pseudo_element().has_value())
+        return false;
+    auto originating_record = abstract_element.element().installed_style().record().value();
+    if (originating_record == 0 || originating_record != m_cached_transient_pseudo_originating_record)
+        return false;
+    return abstract_element.document().style_computer().style_change_generation() == m_cached_transient_pseudo_style_generation;
+}
+
+// Brings style (and, when the property needs it, layout) up to date for computed-style property
+// access, and returns the layout node to read used values from (may be null). An empty Optional
+// means the element cannot expose computed style at all (disconnected, or no browsing context).
+static Optional<Layout::NodeWithStyle*> prepare_computed_style_and_layout_for_property(DOM::AbstractElement abstract_element, PropertyID property_id, CSSStyleProperties const* style_properties = nullptr)
+{
+    if (!element_exposes_computed_style(abstract_element.element()))
+        return {};
+
+    Layout::ForcedReadScope read { abstract_element.document() };
+
+    Layout::NodeWithStyle* layout_node = abstract_element.unsafe_layout_node(read);
+
+    // Ensure styles are up to date first so we can decide whether this property's computed value
+    // actually depends on layout. update_layout()/update_style() skip display:none subtrees, so
+    // the leaf and its inheritance ancestors may still be stale at this point.
+    // NB: Only the style record's presence and its display:none-subtree bit matter here, so probe
+    //     those directly instead of materializing a full style record view. For a synthetic
+    //     pseudo-element without a durable style record, probe the originating element's style.
+    // NB: An element moved below a display:none element holds the record it had where it stood, and
+    //     its box until layout next runs.
+    auto needs_display_none_style_update = [&](Layout::NodeWithStyle* current_layout_node) {
+        auto const& current_style = abstract_element.pseudo_element().has_value()
+            ? abstract_element.element().installed_style()
+            : abstract_element.installed_style();
+        if (!current_style)
+            return true;
+        if (!current_layout_node && has_flag(current_style.dependency_flags(), StyleRecordDependencyFlag::InDisplayNoneSubtree))
+            return true;
+        return (!current_layout_node || !abstract_element.document().layout_is_up_to_date())
+            && abstract_element.element().has_inclusive_ancestor_with_display_none_ignoring_animations();
+    };
+    if (needs_display_none_style_update(layout_node)) {
+        abstract_element.document().update_style_for_element(abstract_element);
+    } else {
+        abstract_element.document().update_style_for_element(abstract_element, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
+        if (needs_display_none_style_update(layout_node))
+            abstract_element.document().update_style_for_element(abstract_element);
+    }
+
+    if (!style_properties || !style_properties->has_valid_cached_transient_pseudo_style(abstract_element))
+        ensure_pseudo_element_style_for_cssom(read, abstract_element);
+
+    auto property_needs_layout = [&] {
+        auto computed_style = abstract_element.computed_style();
+        return computed_style && property_needs_layout_for_resolved_value(abstract_element, *computed_style, property_id);
+    };
+    bool needs_layout = property_needs_layout();
+
+    if (needs_layout) {
+        abstract_element.document().update_layout_if_needed_for_node(abstract_element.element(), DOM::UpdateLayoutReason::ResolvedCSSStyleDeclarationProperty);
+        layout_node = abstract_element.layout_node(read);
+        if (needs_display_none_style_update(layout_node))
+            abstract_element.document().update_style_for_element(abstract_element);
+        else
+            abstract_element.document().update_style_for_element(abstract_element, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
+        ensure_pseudo_element_style_for_cssom(read, abstract_element);
+    }
+
+    // Container queries and container-relative units need layout to resolve. Avoid forcing layout for every
+    // getComputedStyle() call; only elements that actually depend on a query container need the post-layout style.
+    bool style_or_inheritance_ancestor_depends_on_size_container_query = abstract_element.element().style_depends_on_size_container_query();
+    for (auto ancestor = abstract_element.element_to_inherit_style_from();
+        ancestor.has_value() && !style_or_inheritance_ancestor_depends_on_size_container_query;
+        ancestor = ancestor->element_to_inherit_style_from()) {
+        style_or_inheritance_ancestor_depends_on_size_container_query = ancestor->element().style_depends_on_size_container_query();
+    }
+    bool const needs_layout_for_container_queries = style_or_inheritance_ancestor_depends_on_size_container_query
+        && !abstract_element.document().layout_is_up_to_date();
+    if (needs_layout_for_container_queries) {
+        abstract_element.document().update_layout_if_needed_for_node(abstract_element.element(), DOM::UpdateLayoutReason::ResolvedCSSStyleDeclarationProperty);
+        layout_node = abstract_element.layout_node(read);
+        // NB: The style update of the layout skips display:none subtrees, so a style read below one is answered
+        //     again against the container sizes the layout settled.
+        if (!layout_node && needs_display_none_style_update(layout_node))
+            abstract_element.document().update_style_for_element(abstract_element);
+        // A synthetic pseudo which is not rendered is not part of the layout-driven pseudo
+        // recomputation above. Refresh its CSSOM-only style against the settled container size.
+        ensure_pseudo_element_style_for_cssom(read, abstract_element);
+        // NB: The settled container sizes may change the style, and with it whether the property needs layout. The
+        //     layout just ran, so its layout node is current.
+        needs_layout = property_needs_layout();
+    }
+
+    // When this property does not depend on layout, do not return a potentially stale layout node:
+    // the boxless resolved-value path reads directly from the element's settled ComputedValues.
+    if (!needs_layout)
+        return nullptr;
+
+    if (layout_node) {
+        if (auto computed_style = abstract_element.computed_style(); computed_style && element_generates_no_box(abstract_element, *computed_style))
+            layout_node = nullptr;
+    }
+
+    if (auto pseudo_element = abstract_element.pseudo_element(); layout_node && pseudo_element.has_value()) {
+        auto pseudo_style = abstract_element.element().computed_style(*pseudo_element);
+        if (!pseudo_style || pseudo_style->display().is_contents())
+            layout_node = nullptr;
+    }
+
+    return layout_node;
+}
+
+Optional<RefPtr<StyleValue const>> CSSStyleProperties::resolved_value_read_from_computed_style(DOM::AbstractElement abstract_element, PropertyID property_id)
+{
+    // Only properties whose resolved value is the plain computed value qualify: no used-value substitution (see
+    // property_needs_layout_for_getcomputedstyle() and property_needs_layout_node_for_resolved_value()): No color or
+    // shadow resolution, no logical alias mapping, and no shorthand reconstruction. get_direct_property() and
+    // style_value_for_computed_property() enumerate the properties that need such treatment.
+    switch (property_id) {
+    case PropertyID::Display:
+    case PropertyID::FontFamily:
+    case PropertyID::FontSize:
+    case PropertyID::FontStyle:
+    case PropertyID::FontWeight:
+    case PropertyID::TextAlign:
+    case PropertyID::TextDecorationLine:
+    case PropertyID::TextWrapMode:
+    case PropertyID::WhiteSpaceCollapse:
+        break;
+    default:
+        return OptionalNone {};
+    }
+
+    auto prepared = prepare_computed_style_and_layout_for_property(abstract_element, property_id);
+    if (!prepared.has_value())
+        return RefPtr<StyleValue const> {};
+
+    if (auto style = abstract_element.computed_style()) {
+        auto value = style->computed_style_value(property_id);
+        if (value)
+            value = unscaled_by_zoom(property_id, value.release_nonnull(), style->effective_zoom());
+        return value;
+    }
+
+    // Only a synthetic pseudo-element with no matching rules lacks a style record after the preparation above; its
+    // transient style needs the full declaration path.
+    return OptionalNone {};
+}
 
 Optional<StyleProperty> CSSStyleProperties::get_direct_property(PropertyNameAndID const& property_name_and_id) const
 {
@@ -591,69 +887,61 @@ Optional<StyleProperty> CSSStyleProperties::get_direct_property(PropertyNameAndI
             return {};
 
         auto abstract_element = *owner_node();
+        Layout::ForcedReadScope read { abstract_element.document() };
 
-        // https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
-        // NB: This is a partial enforcement of step 5:
-        // If [...] elt is connected, part of the flat tree, and its shadow-including root has a browsing context which
-        // either doesn't have a browsing context container, or whose browsing context container is being rendered.
-        auto& element = abstract_element.element();
-        if (!element.is_connected())
+        auto maybe_layout_node = prepare_computed_style_and_layout_for_property(abstract_element, property_id, this);
+        if (!maybe_layout_node.has_value())
             return {};
-        auto browsing_context = element.shadow_including_root().document().browsing_context();
-        if (!browsing_context)
-            return {};
-        // FIXME: Check if the element is part of the flat tree.
-        // FIXME: Check that the browsing context either doesn't have a browsing context container, or that its
-        //        browsing context container is being rendered.
+        auto* layout_node = *maybe_layout_node;
 
-        // NB: We grab the layout node before deciding whether update_layout() is needed.
-        //     For properties that don't need layout or a layout node (the else branch below),
-        //     we skip update_layout() entirely and use whatever layout node already exists.
-        //     For the other paths, we call update_layout() and re-fetch below.
-        Layout::NodeWithStyle* layout_node = abstract_element.unsafe_layout_node();
-
-        // Determine what work is needed for this property:
-        // 1. Properties that need layout computation (used values) - always run update_layout()
-        // 2. Properties that need a layout node for special resolution - ensure layout node exists
-        // 3. Everything else - just update_style() and return computed value
-        bool const needs_layout = property_needs_layout_for_getcomputedstyle(property_id);
-        bool const needs_layout_node = property_needs_layout_node_for_resolved_value(property_id);
-
-        if (needs_layout || needs_layout_node) {
-            // Properties that need layout computation or layout node for special resolution
-            // always need update_layout() to ensure both style and layout tree are up to date.
-            abstract_element.document().update_layout(DOM::UpdateLayoutReason::ResolvedCSSStyleDeclarationProperty);
-            layout_node = abstract_element.layout_node();
-        }
-        // Ensure styles are up to date. update_layout()/update_style() skip display:none subtrees,
-        // so the leaf and its inheritance ancestors may still be stale at this point.
-        bool const style_is_in_display_none_subtree = !layout_node
-            && abstract_element.computed_values()
-            && abstract_element.computed_values()->in_display_none_subtree();
-        if (style_is_in_display_none_subtree || abstract_element.document().element_needs_style_update(abstract_element))
-            abstract_element.document().update_style_for_element(abstract_element);
-        ensure_pseudo_element_style_for_cssom(abstract_element);
-
-        // Container queries and container-relative units need layout to resolve. Avoid forcing layout for every
-        // getComputedStyle() call; only elements that actually depend on a query container need the post-layout style.
-        bool const needs_layout_for_container_queries = abstract_element.element().style_depends_on_size_container_query()
-            && !abstract_element.document().layout_is_up_to_date();
-        if (needs_layout_for_container_queries) {
-            abstract_element.document().update_layout(DOM::UpdateLayoutReason::ResolvedCSSStyleDeclarationProperty);
-            layout_node = abstract_element.layout_node();
-        }
-
-        if (auto pseudo_element = abstract_element.pseudo_element(); layout_node && pseudo_element.has_value()) {
-            if (auto pseudo_style = abstract_element.element().computed_values(*pseudo_element); pseudo_style && pseudo_style->display().is_contents())
-                layout_node = nullptr;
-        }
+        // A pseudo-element without a style record still has the transient style that the style engine derives for
+        // one read.
+        auto transient_pseudo_style = [&]() -> RefPtr<ComputedValues const> {
+            RefPtr<ComputedValues const> transient_style;
+            if (has_valid_cached_transient_pseudo_style(abstract_element)) {
+                transient_style = m_cached_transient_pseudo_style;
+            } else {
+                // A pseudo-element without a box has no durable style: a synthetic one without matching rules, one no
+                // element in the shadow tree backs, or a named view transition one. The style engine derives the one
+                // it would have for this read alone; a read it answers with none has no value.
+                auto& style_computer = abstract_element.document().style_computer();
+                if (auto pseudo_element = abstract_element.pseudo_element(); pseudo_element.has_value()) {
+                    auto highlight_name = abstract_element.is_custom_highlight() ? style_computer.style_engine().intern_atom(abstract_element.highlight_name()) : StyleAtomID {};
+                    if (auto demanded_pseudo_element = StyleEngine::demanded_pseudo_element(*pseudo_element); demanded_pseudo_element.has_value())
+                        transient_style = style_computer.engine_transient_pseudo_element_style(read, abstract_element.element(), *demanded_pseudo_element, highlight_name);
+                    auto originating_record = abstract_element.element().installed_style().record().value();
+                    if (originating_record != 0) {
+                        m_cached_transient_pseudo_style = transient_style;
+                        m_cached_transient_pseudo_originating_record = originating_record;
+                        m_cached_transient_pseudo_style_generation = style_computer.style_change_generation();
+                        m_has_cached_transient_pseudo_style = true;
+                    }
+                }
+            }
+            return transient_style;
+        };
 
         // FIXME: Somehow get custom properties if there's no layout node.
         if (property_name_and_id.is_custom_property()) {
+            // https://drafts.csswg.org/css-color-4/#resolving-color-values
+            // The resolved value of a <color> is its used value, so currentcolor names the element's own color.
+            auto resolved_custom_property_value = [&](NonnullRefPtr<StyleValue const> value) -> NonnullRefPtr<StyleValue const> {
+                auto color_resolution_style = ColorResolutionStyle::for_element(abstract_element);
+                if (auto transient_style = abstract_element.computed_style() ? nullptr : transient_pseudo_style()) {
+                    color_resolution_style = {
+                        .inherited_ui_values = transient_style->style_group_payload(StyleGroupIndex::InheritedUIValues),
+                        .inherited_text_values = transient_style->style_group_payload(StyleGroupIndex::InheritedTextValues),
+                    };
+                }
+                auto color_style = color_resolution_style.to_ffi();
+                if (auto const* resolved = StyleValueFFI::rust_custom_property_resolved_value(value->rust_style_value_data(), &color_style))
+                    return StyleValue::adopt_rust_style_value_data(resolved);
+                return value;
+            };
             if (auto maybe_value = abstract_element.get_custom_property(property_name_and_id.name())) {
                 return StyleProperty {
                     .property_id = property_id,
-                    .value = maybe_value.release_nonnull(),
+                    .value = resolved_custom_property_value(maybe_value.release_nonnull()),
                 };
             }
             // Pseudo-elements may have no own custom-property data if the matching rule targeted the originating
@@ -665,17 +953,15 @@ Optional<StyleProperty> CSSStyleProperties::get_direct_property(PropertyNameAndI
                     if (auto maybe_value = inherit_from->get_custom_property(property_name_and_id.name())) {
                         return StyleProperty {
                             .property_id = property_id,
-                            .value = maybe_value.release_nonnull(),
+                            .value = resolved_custom_property_value(maybe_value.release_nonnull()),
                         };
                     }
                 }
             }
-            // FIXME: Currently, to get the initial value for a registered custom property we have to look at the document.
-            //        These should be cascaded like other properties.
-            if (auto maybe_value = abstract_element.document().get_registered_custom_property(property_name_and_id.name()); maybe_value.has_value() && maybe_value->initial_value) {
+            if (auto registration = abstract_element.document().get_registered_custom_property(property_name_and_id.name()); registration.has_value() && registration->initial_value) {
                 return StyleProperty {
                     .property_id = property_id,
-                    .value = *maybe_value->initial_value,
+                    .value = resolved_custom_property_value(compute_registered_custom_property_initial_value(abstract_element.document(), *registration)),
                 };
             }
 
@@ -683,43 +969,42 @@ Optional<StyleProperty> CSSStyleProperties::get_direct_property(PropertyNameAndI
         }
 
         if (!layout_node) {
-            auto computed_values = abstract_element.computed_values();
+            auto style_record = abstract_element.computed_style();
             RefPtr<ComputedValues const> transient_style;
-            if (!computed_values) {
-                // A synthetic pseudo-element without matching rules has no durable style. Seed the ancestor chain
-                // before this one-off computation so ancestor-dependent selectors still match.
-                transient_style = abstract_element.document().style_computer().compute_style_with_seeded_ancestors(abstract_element);
-                computed_values = transient_style;
+            if (!style_record) {
+                transient_style = transient_pseudo_style();
+                if (!transient_style)
+                    return {};
+            } else if (m_has_cached_transient_pseudo_style) {
+                m_has_cached_transient_pseudo_style = false;
+                m_cached_transient_pseudo_style = nullptr;
             }
+            auto const* computed_values = style_record ? &*style_record : transient_style.ptr();
+            VERIFY(computed_values);
 
-            auto computed_value_for_property = [&](PropertyID computed_property_id) -> NonnullRefPtr<StyleValue const> {
-                if (property_is_logical_alias(computed_property_id))
-                    computed_property_id = map_logical_alias_to_physical_property(computed_property_id, LogicalAliasMappingContext { computed_values->writing_mode(), computed_values->direction() });
-                if (computed_property_id == PropertyID::BackgroundColor) {
-                    if (auto style_value = computed_values->background_color_style_value(); style_value && !style_value->depends_on_current_color())
-                        return style_value.release_nonnull();
-                }
-                auto computed_value = computed_values->computed_style_value(computed_property_id).release_nonnull();
-                if (computed_property_id == PropertyID::CaretColor)
-                    return resolve_color_style_value(*computed_value, computed_values->caret_color()).release_nonnull();
-                return computed_value;
+            Array<void const*, to_underlying(StyleGroupIndex::Count)> style_groups;
+            for (size_t group = 0; group < style_groups.size(); ++group)
+                style_groups[group] = computed_values->style_group_payload(static_cast<StyleGroupIndex>(group));
+            auto computed_value = [](void* context, u16 computed_property_id) -> StyleValueFFI::StyleValueData const* {
+                auto value = static_cast<ComputedValues const*>(context)->computed_style_value(static_cast<PropertyID>(computed_property_id));
+                VERIFY(value);
+                return StyleValueFFI::rust_style_value_retain(value->rust_style_value_data());
             };
-
-            if (property_is_shorthand(property_id)) {
-                auto longhand_ids = longhands_for_shorthand(property_id);
-                StyleValueVector longhand_values;
-                longhand_values.ensure_capacity(longhand_ids.size());
-                for (auto longhand_id : longhand_ids)
-                    longhand_values.append(computed_value_for_property(longhand_id));
-                return StyleProperty {
-                    .property_id = property_id,
-                    .value = ShorthandStyleValue::create(property_id, move(longhand_ids), move(longhand_values)),
-                };
-            }
-
+            auto pseudo_element = abstract_element.pseudo_element();
+            StyleValueFFI::FfiResolvedValueStyle resolved_value_style {
+                .groups = style_groups.data(),
+                .writing_mode = to_underlying(computed_values->writing_mode()),
+                .direction = to_underlying(computed_values->direction()),
+                .generates_no_box = element_generates_no_box(abstract_element, *computed_values),
+                .is_before_or_after = pseudo_element.has_value() && first_is_one_of(*pseudo_element, PseudoElement::Before, PseudoElement::After),
+                .computed_value_context = const_cast<ComputedValues*>(computed_values),
+                .computed_value = computed_value,
+            };
             return StyleProperty {
                 .property_id = property_id,
-                .value = computed_value_for_property(property_id),
+                .value = unscaled_by_zoom(property_id,
+                    StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_resolved_value_of_style(&resolved_value_style, to_underlying(property_id))),
+                    computed_values->effective_zoom()),
             };
         }
 
@@ -728,44 +1013,108 @@ Optional<StyleProperty> CSSStyleProperties::get_direct_property(PropertyNameAndI
             return {};
         return StyleProperty {
             .property_id = property_id,
-            .value = *value,
+            .value = unscaled_by_zoom(property_id, value.release_nonnull(), effective_zoom_of(layout_node->inherited_set_values())),
         };
     }
 
     if (property_name_and_id.is_custom_property())
         return custom_property(property_name_and_id.name()).copy();
 
-    for (auto const& property : m_properties) {
+    for (auto const& property : properties()) {
         if (property.property_id == property_id)
             return property;
     }
     return {};
 }
 
-static RefPtr<StyleValue const> resolve_color_style_value(StyleValue const& style_value, Color computed_color, Layout::NodeWithStyle const* layout_node)
+// The properties eligible for serializing straight from the stored Rust style value handle:
+// their computed value is kept as a handle (see ComputedValues::stored_style_value_handle()),
+// and their resolved value is the computed value, except for the guards applied in
+// serialized_computed_value_from_stored_handle() below.
+static bool property_computed_value_may_be_stored_as_style_value_handle(PropertyID property_id)
 {
-    if (layout_node && style_value.is_color_function()) {
-        auto const& color_function = as<ColorFunctionStyleValue>(style_value);
-        if (color_function.origin_color() && color_function.color_type().has_value()) {
-            auto color_resolution_context = ColorResolutionContext::for_layout_node_with_style(*layout_node);
-            auto resolved = color_function.resolve_relative_form(color_resolution_context);
-            if (!resolved)
-                return style_value;
+    switch (property_id) {
+    case PropertyID::Cx:
+    case PropertyID::Cy:
+    case PropertyID::D:
+    case PropertyID::GridAutoColumns:
+    case PropertyID::GridAutoRows:
+    case PropertyID::GridColumnEnd:
+    case PropertyID::GridColumnStart:
+    case PropertyID::GridRowEnd:
+    case PropertyID::GridRowStart:
+    case PropertyID::GridTemplateAreas:
+    case PropertyID::GridTemplateColumns:
+    case PropertyID::GridTemplateRows:
+    case PropertyID::LetterSpacing:
+    case PropertyID::R:
+    case PropertyID::Rx:
+    case PropertyID::Ry:
+    case PropertyID::WordSpacing:
+    case PropertyID::X:
+    case PropertyID::Y:
+        return true;
+    default:
+        return false;
+    }
+}
 
-            return as<ColorFunctionStyleValue>(*resolved).computed_value_form();
+// Serialize native value data without constructing a C++ style value wrapper.
+static Utf16String serialize_style_value_handle(RustStyleValueHandle const& handle, SerializationMode mode)
+{
+    auto text = StyleValueFFI::rust_style_value_serialize(handle.data(), to_underlying(mode));
+    VERIFY(text);
+    return Utf16String::adopt_raw(text);
+}
+
+Optional<Utf16String> CSSStyleProperties::serialized_computed_value_from_stored_handle(PropertyID property_id) const
+{
+    // Fast path for getComputedStyle() serialization: when the computed value already lives in the
+    // style record as a Rust style value, serialize it straight from the stored handle instead of
+    // reconstructing a style value wrapper for it. Every property that needs used-value or color
+    // resolution stays on the value-building path; an empty Optional means "not handled here".
+    VERIFY(is_computed());
+    if (!property_computed_value_may_be_stored_as_style_value_handle(property_id))
+        return {};
+    if (!owner_node().has_value())
+        return {};
+    auto abstract_element = *owner_node();
+
+    auto maybe_layout_node = prepare_computed_style_and_layout_for_property(abstract_element, property_id, this);
+    if (!maybe_layout_node.has_value())
+        return {};
+    auto* layout_node = *maybe_layout_node;
+
+    auto style = abstract_element.computed_style();
+    if (!style)
+        return {};
+
+    // NB: A value of an element with a zoom must be unscaled, which the value path does.
+    if (style->effective_zoom() != 1)
+        return {};
+
+    // letter-spacing: a used value of zero resolves to `normal`; leave that to the value path.
+    // https://drafts.csswg.org/css-text-4/#letter-spacing-property
+    if (property_id == PropertyID::LetterSpacing) {
+        auto const* inherited_text = static_cast<ComputedValues::InheritedTextValues const*>(style->style_group_payload(StyleGroupIndex::InheritedTextValues));
+        if (!inherited_text || inherited_text->letter_spacing_value() == 0)
+            return {};
+    }
+
+    // grid-template-columns/rows: with a laid-out grid box, the resolved value reflects the used
+    // track sizes rather than the computed track definitions.
+    // https://www.w3.org/TR/css-grid-2/#resolved-track-list-standalone
+    if (property_id == PropertyID::GridTemplateColumns || property_id == PropertyID::GridTemplateRows) {
+        if (layout_node && Painting::has_committed_box(*layout_node)) {
+            if (auto value = Painting::used_value_for_grid_template(*layout_node, property_id))
+                return serialize_style_value_handle(value, SerializationMode::ResolvedValue);
         }
     }
 
-    if (style_value.is_color_function() && as<ColorFunctionStyleValue>(style_value).serializes_as_color_function())
-        return style_value;
-    if (style_value.is_color()) {
-        auto& color_style_value = static_cast<ColorStyleValue const&>(style_value);
-        if (auto color_type = color_style_value.color_type();
-            color_type.has_value() && first_is_one_of(*color_type, ColorStyleValue::ColorType::Lab, ColorStyleValue::ColorType::OKLab, ColorStyleValue::ColorType::LCH, ColorStyleValue::ColorType::OKLCH))
-            return style_value;
-    }
-
-    return ColorStyleValue::create_from_color(computed_color, ColorSyntax::Modern);
+    auto const* handle = style->stored_style_value_handle(property_id);
+    if (!handle)
+        return {};
+    return serialize_style_value_handle(*handle, SerializationMode::ResolvedValue);
 }
 
 RefPtr<StyleValue const> CSSStyleProperties::style_value_for_computed_property(Layout::NodeWithStyle const& layout_node, PropertyID property_id) const
@@ -775,398 +1124,53 @@ RefPtr<StyleValue const> CSSStyleProperties::style_value_for_computed_property(L
         return nullptr;
     }
 
-    auto used_value_for_property = [&layout_node, property_id](Function<CSSPixels(Painting::Paintable const&)>&& used_value_getter) -> Optional<CSSPixels> {
-        auto const& display = layout_node.computed_values().display();
-        if (!display.is_none() && !display.is_contents()) {
-            auto paintable = layout_node.paintable();
-            if (auto const* paintable_box = paintable.ptr())
-                return used_value_getter(*paintable_box);
-            if (paintable)
-                dbgln("FIXME: Support getting used value for property `{}` on {}", string_from_property_id(property_id), layout_node.debug_description());
+    // https://drafts.csswg.org/css-tables-3/#table-wrapper-box
+    // The computed values of properties position, float, margin-*, top, right, bottom, and left on the table are used
+    // on the table-wrapper box and not the table grid box;
+    // NB: So a table's insets and margins, computed and used, are read from its table wrapper.
+    auto const& principal_layout_node = [&]() -> Layout::NodeWithStyle const& {
+        if (layout_node.display().is_table_inside()) {
+            if (auto const* parent = layout_node.parent(); parent && parent->is_table_wrapper())
+                return *parent;
         }
-        return {};
+        return layout_node;
+    }();
+    // NB: Only the resolved values of the margins and the insets depend on the containing block. A logical alias may be
+    //     one of them, as it only maps to its physical property when the value is resolved.
+    bool may_be_margin_or_inset = property_is_logical_alias(property_id) || first_is_one_of(property_id, PropertyID::MarginTop, PropertyID::MarginRight, PropertyID::MarginBottom, PropertyID::MarginLeft, PropertyID::Top, PropertyID::Right, PropertyID::Bottom, PropertyID::Left);
+    auto const* containing_block = may_be_margin_or_inset ? principal_layout_node.containing_block() : nullptr;
+    // NB: Only the insets of a sticky box are relative to a scroll container.
+    Layout::NodeWithStyle const* scroll_container = nullptr;
+    if (may_be_margin_or_inset && principal_layout_node.is_sticky_position()) {
+        scroll_container = containing_block;
+        while (scroll_container && !scroll_container->is_scroll_container())
+            scroll_container = scroll_container->containing_block();
+    }
+
+    auto abstract_element = *owner_node();
+    auto const* element_style = abstract_element.element().style_record_groups(abstract_element.pseudo_element());
+    VERIFY(element_style);
+    auto computed_value = [](void* context, u16 computed_property_id) -> StyleValueFFI::StyleValueData const* {
+        auto style = static_cast<DOM::AbstractElement*>(context)->computed_style();
+        VERIFY(style);
+        auto value = style->computed_style_value(static_cast<PropertyID>(computed_property_id));
+        VERIFY(value);
+        return StyleValueFFI::rust_style_value_retain(value->rust_style_value_data());
     };
-
-    auto used_size_for_property = [&layout_node, &used_value_for_property]<typename ContentBoxGetter, typename BorderBoxGetter>(ContentBoxGetter content_box_getter, BorderBoxGetter border_box_getter) -> Optional<CSSPixels> {
-        return used_value_for_property([&layout_node, content_box_getter, border_box_getter](Painting::Paintable const& paintable_box) {
-            if (layout_node.computed_values().box_sizing() == BoxSizing::BorderBox)
-                return border_box_getter(paintable_box);
-            return content_box_getter(paintable_box);
-        });
+    StyleValueFFI::FfiResolvedValueBox resolved_value_box {
+        .host = layout_node.document_host(),
+        .node = Layout::Node::slot_id(&layout_node).index,
+        .principal_node = Layout::Node::slot_id(&principal_layout_node).index,
+        .has_containing_block = containing_block != nullptr,
+        .containing_block = containing_block ? Layout::Node::slot_id(containing_block).index : 0,
+        .has_scroll_container = scroll_container != nullptr,
+        .scroll_container = scroll_container ? Layout::Node::slot_id(scroll_container).index : 0,
+        .element_style = element_style,
+        .svg_sizing_properties_apply = svg_sizing_properties_apply(abstract_element.element()),
+        .computed_value_context = &abstract_element,
+        .computed_value = computed_value,
     };
-
-    auto& element = owner_node()->element();
-    auto pseudo_element = owner_node()->pseudo_element();
-
-    auto used_value_for_inset = [&layout_node, used_value_for_property](LengthPercentageOrAuto const& start_side, LengthPercentageOrAuto const& end_side, Function<CSSPixels(Painting::Paintable const&)>&& used_value_getter) -> Optional<CSSPixels> {
-        if (!layout_node.is_positioned())
-            return {};
-
-        // FIXME: Support getting the used value when position is sticky.
-        if (layout_node.is_sticky_position())
-            return {};
-
-        if (!start_side.is_percentage() && !start_side.is_calculated() && !start_side.is_auto() && !end_side.is_auto())
-            return {};
-
-        return used_value_for_property(move(used_value_getter));
-    };
-
-    auto get_computed_value = [&element, pseudo_element](PropertyID property_id) -> NonnullRefPtr<StyleValue const> {
-        return element.computed_values(pseudo_element)->computed_style_value(property_id).release_nonnull();
-    };
-
-    if (property_is_logical_alias(property_id)) {
-        auto computed_values = element.computed_values(pseudo_element);
-        return style_value_for_computed_property(
-            layout_node,
-            map_logical_alias_to_physical_property(property_id, LogicalAliasMappingContext { computed_values->writing_mode(), computed_values->direction() }));
-    }
-
-    // A limited number of properties have special rules for producing their "resolved value".
-    // We also have to manually construct shorthands from their longhands here.
-    // Everything else uses the computed value.
-    // https://drafts.csswg.org/cssom/#resolved-values
-
-    // AD-HOC: We don't resolve logical properties here as we have already handled above
-    // The resolved value for a given longhand property can be determined as follows:
-    switch (property_id) {
-        // -> background-color
-        // -> border-block-end-color
-        // -> border-block-start-color
-        // -> border-bottom-color
-        // -> border-inline-end-color
-        // -> border-inline-start-color
-        // -> border-left-color
-        // -> border-right-color
-        // -> border-top-color
-        // -> box-shadow
-        // -> caret-color
-        // -> color
-        // -> outline-color
-        // -> A resolved value special case property like color defined in another specification
-        //    The resolved value is the used value.
-    case PropertyID::BackgroundColor:
-        return resolve_color_style_value(
-            *layout_node.computed_values().background_color_style_value(),
-            layout_node.computed_values().background_color(),
-            &layout_node);
-    case PropertyID::BorderBottomColor:
-        return resolve_color_style_value(*get_computed_value(property_id), layout_node.computed_values().border_bottom().color, &layout_node);
-    case PropertyID::BorderLeftColor:
-        return resolve_color_style_value(*get_computed_value(property_id), layout_node.computed_values().border_left().color, &layout_node);
-    case PropertyID::BorderRightColor:
-        return resolve_color_style_value(*get_computed_value(property_id), layout_node.computed_values().border_right().color, &layout_node);
-    case PropertyID::BorderTopColor:
-        return resolve_color_style_value(*get_computed_value(property_id), layout_node.computed_values().border_top().color, &layout_node);
-    case PropertyID::BoxShadow:
-        return style_value_for_shadow(ShadowStyleValue::ShadowType::Normal, layout_node.computed_values().box_shadow());
-    case PropertyID::CaretColor:
-        return resolve_color_style_value(*get_computed_value(property_id), layout_node.computed_values().caret_color(), &layout_node);
-    case PropertyID::Color:
-        return resolve_color_style_value(*get_computed_value(property_id), layout_node.computed_values().color(), &layout_node);
-    case PropertyID::OutlineColor:
-        return resolve_color_style_value(*get_computed_value(property_id), layout_node.computed_values().outline_color(), &layout_node);
-    case PropertyID::TextDecorationColor:
-        return resolve_color_style_value(*get_computed_value(property_id), layout_node.computed_values().text_decoration_color(), &layout_node);
-        // NB: text-shadow isn't listed, but is computed the same as box-shadow.
-    case PropertyID::TextShadow:
-        return style_value_for_shadow(ShadowStyleValue::ShadowType::Text, layout_node.computed_values().text_shadow());
-
-        // -> line-height
-        //    The resolved value is normal if the computed value is normal, or the used value otherwise.
-    case PropertyID::LineHeight: {
-        auto line_height = get_computed_value(property_id);
-        if (line_height->is_keyword() && line_height->to_keyword() == Keyword::Normal)
-            return line_height;
-        return LengthStyleValue::create(Length::make_px(layout_node.computed_values().line_height()));
-    }
-
-        // -> block-size
-        // -> height
-        // -> inline-size
-        // -> margin-block-end
-        // -> margin-block-start
-        // -> margin-bottom
-        // -> margin-inline-end
-        // -> margin-inline-start
-        // -> margin-left
-        // -> margin-right
-        // -> margin-top
-        // -> padding-block-end
-        // -> padding-block-start
-        // -> padding-bottom
-        // -> padding-inline-end
-        // -> padding-inline-start
-        // -> padding-left
-        // -> padding-right
-        // -> padding-top
-        // -> width
-        // If the property applies to the element or pseudo-element and the resolved value of the
-        // display property is not none or contents, then the resolved value is the used value.
-        // Otherwise the resolved value is the computed value.
-    case PropertyID::Height: {
-        auto maybe_used_height = used_size_for_property(
-            [](auto const& paintable_box) { return paintable_box.content_height(); },
-            [](auto const& paintable_box) { return paintable_box.absolute_border_box_rect().height(); });
-        if (maybe_used_height.has_value())
-            return style_value_for_size(Size::make_px(maybe_used_height.release_value()));
-        return style_value_for_size(layout_node.computed_values().height());
-    }
-    case PropertyID::MarginBottom:
-        if (auto maybe_used_value = used_value_for_property([](auto const& paintable_box) { return paintable_box.box_model().margin.bottom; }); maybe_used_value.has_value())
-            return LengthStyleValue::create(Length::make_px(maybe_used_value.release_value()));
-        return style_value_for_length_percentage_or_auto(layout_node.computed_values().margin().bottom());
-    case PropertyID::MarginLeft:
-        if (auto maybe_used_value = used_value_for_property([](auto const& paintable_box) { return paintable_box.box_model().margin.left; }); maybe_used_value.has_value())
-            return LengthStyleValue::create(Length::make_px(maybe_used_value.release_value()));
-        return style_value_for_length_percentage_or_auto(layout_node.computed_values().margin().left());
-    case PropertyID::MarginRight:
-        if (auto maybe_used_value = used_value_for_property([](auto const& paintable_box) { return paintable_box.box_model().margin.right; }); maybe_used_value.has_value())
-            return LengthStyleValue::create(Length::make_px(maybe_used_value.release_value()));
-        return style_value_for_length_percentage_or_auto(layout_node.computed_values().margin().right());
-    case PropertyID::MarginTop:
-        if (auto maybe_used_value = used_value_for_property([](auto const& paintable_box) { return paintable_box.box_model().margin.top; }); maybe_used_value.has_value())
-            return LengthStyleValue::create(Length::make_px(maybe_used_value.release_value()));
-        return style_value_for_length_percentage_or_auto(layout_node.computed_values().margin().top());
-    case PropertyID::PaddingBottom:
-        if (auto maybe_used_value = used_value_for_property([](auto const& paintable_box) { return paintable_box.box_model().padding.bottom; }); maybe_used_value.has_value())
-            return LengthStyleValue::create(Length::make_px(maybe_used_value.release_value()));
-        return style_value_for_length_percentage_or_auto(layout_node.computed_values().padding().bottom());
-    case PropertyID::PaddingLeft:
-        if (auto maybe_used_value = used_value_for_property([](auto const& paintable_box) { return paintable_box.box_model().padding.left; }); maybe_used_value.has_value())
-            return LengthStyleValue::create(Length::make_px(maybe_used_value.release_value()));
-        return style_value_for_length_percentage_or_auto(layout_node.computed_values().padding().left());
-    case PropertyID::PaddingRight:
-        if (auto maybe_used_value = used_value_for_property([](auto const& paintable_box) { return paintable_box.box_model().padding.right; }); maybe_used_value.has_value())
-            return LengthStyleValue::create(Length::make_px(maybe_used_value.release_value()));
-        return style_value_for_length_percentage_or_auto(layout_node.computed_values().padding().right());
-    case PropertyID::PaddingTop:
-        if (auto maybe_used_value = used_value_for_property([](auto const& paintable_box) { return paintable_box.box_model().padding.top; }); maybe_used_value.has_value())
-            return LengthStyleValue::create(Length::make_px(maybe_used_value.release_value()));
-        return style_value_for_length_percentage_or_auto(layout_node.computed_values().padding().top());
-    case PropertyID::Width: {
-        auto maybe_used_width = used_size_for_property(
-            [](auto const& paintable_box) { return paintable_box.content_width(); },
-            [](auto const& paintable_box) { return paintable_box.absolute_border_box_rect().width(); });
-        if (maybe_used_width.has_value())
-            return style_value_for_size(Size::make_px(maybe_used_width.release_value()));
-        return style_value_for_size(layout_node.computed_values().width());
-    }
-
-        // -> bottom
-        // -> left
-        // -> inset-block-end
-        // -> inset-block-start
-        // -> inset-inline-end
-        // -> inset-inline-start
-        // -> right
-        // -> top
-        // -> A resolved value special case property like top defined in another specification
-        //    If the property applies to a positioned element and the resolved value of the display property is not
-        //    none or contents, and the property is not over-constrained, then the resolved value is the used value.
-        //    Otherwise the resolved value is the computed value.
-    case PropertyID::Bottom: {
-        auto inset = layout_node.computed_values().inset();
-        if (auto maybe_used_value = used_value_for_inset(inset.bottom(), inset.top(), [](auto const& paintable_box) { return paintable_box.box_model().inset.bottom; }); maybe_used_value.has_value())
-            return LengthStyleValue::create(Length::make_px(maybe_used_value.release_value()));
-
-        return style_value_for_length_percentage_or_auto(inset.bottom());
-    }
-    case PropertyID::Left: {
-        auto inset = layout_node.computed_values().inset();
-        if (auto maybe_used_value = used_value_for_inset(inset.left(), inset.right(), [](auto const& paintable_box) { return paintable_box.box_model().inset.left; }); maybe_used_value.has_value())
-            return LengthStyleValue::create(Length::make_px(maybe_used_value.release_value()));
-        return style_value_for_length_percentage_or_auto(inset.left());
-    }
-    case PropertyID::Right: {
-        auto inset = layout_node.computed_values().inset();
-        if (auto maybe_used_value = used_value_for_inset(inset.right(), inset.left(), [](auto const& paintable_box) { return paintable_box.box_model().inset.right; }); maybe_used_value.has_value())
-            return LengthStyleValue::create(Length::make_px(maybe_used_value.release_value()));
-
-        return style_value_for_length_percentage_or_auto(inset.right());
-    }
-    case PropertyID::Top: {
-        auto inset = layout_node.computed_values().inset();
-        if (auto maybe_used_value = used_value_for_inset(inset.top(), inset.bottom(), [](auto const& paintable_box) { return paintable_box.box_model().inset.top; }); maybe_used_value.has_value())
-            return LengthStyleValue::create(Length::make_px(maybe_used_value.release_value()));
-
-        return style_value_for_length_percentage_or_auto(inset.top());
-    }
-
-        // -> A resolved value special case property defined in another specification
-        //    As defined in the relevant specification.
-    case PropertyID::Transform: {
-        auto transformations = layout_node.computed_values().transformations();
-        if (transformations.is_empty())
-            return KeywordStyleValue::create(Keyword::None);
-
-        // https://drafts.csswg.org/css-transforms-2/#serialization-of-the-computed-value
-        // The transform property is a resolved value special case property. [CSSOM]
-        // When the computed value is a <transform-list>, the resolved value is one <matrix()> function or one <matrix3d()> function computed by the following algorithm:
-        // 1. Let transform be a 4x4 matrix initialized to the identity matrix.
-        //    The elements m11, m22, m33 and m44 of transform must be set to 1; all other elements of transform must be set to 0.
-        auto transform = FloatMatrix4x4::identity();
-
-        // 2. Post-multiply all <transform-function>s in <transform-list> to transform.
-        auto paintable = layout_node.paintable();
-        VERIFY(paintable);
-        auto const& paintable_box = *paintable;
-        for (auto const& transformation : transformations) {
-            transform = transform * transformation->to_matrix(paintable_box);
-        }
-
-        // https://drafts.csswg.org/css-transforms-1/#2d-matrix
-        auto is_2d_matrix = [](Gfx::FloatMatrix4x4 const& matrix) -> bool {
-            // A 3x2 transformation matrix,
-            // or a 4x4 matrix where the items m31, m32, m13, m23, m43, m14, m24, m34 are equal to 0
-            // and m33, m44 are equal to 1.
-            // NB: We only care about 4x4 matrices here.
-            // NB: Our elements are 0-indexed not 1-indexed, and in the opposite order.
-            // NB: We use epsilon comparisons here to account for inaccuracies when doing trigonometric calculations.
-            if (abs(matrix[0, 2]) > AK::NumericLimits<float>::epsilon()     // m31
-                || abs(matrix[1, 2]) > AK::NumericLimits<float>::epsilon()  // m32
-                || abs(matrix[2, 0]) > AK::NumericLimits<float>::epsilon()  // m13
-                || abs(matrix[2, 1]) > AK::NumericLimits<float>::epsilon()  // m23
-                || abs(matrix[2, 3]) > AK::NumericLimits<float>::epsilon()  // m43
-                || abs(matrix[3, 0]) > AK::NumericLimits<float>::epsilon()  // m14
-                || abs(matrix[3, 1]) > AK::NumericLimits<float>::epsilon()  // m24
-                || abs(matrix[3, 2]) > AK::NumericLimits<float>::epsilon()) // m34
-                return false;
-
-            if (abs(matrix[2, 2]) - 1 > AK::NumericLimits<float>::epsilon()     // m33
-                || abs(matrix[3, 3]) - 1 > AK::NumericLimits<float>::epsilon()) // m44
-                return false;
-
-            return true;
-        };
-
-        // 3. Chose between <matrix()> or <matrix3d()> serialization:
-        // -> If transform is a 2D matrix
-        //        Serialize transform to a <matrix()> function.
-        if (is_2d_matrix(transform)) {
-            StyleValueVector parameters {
-                NumberStyleValue::create(transform[0, 0]),
-                NumberStyleValue::create(transform[1, 0]),
-                NumberStyleValue::create(transform[0, 1]),
-                NumberStyleValue::create(transform[1, 1]),
-                NumberStyleValue::create(transform[0, 3]),
-                NumberStyleValue::create(transform[1, 3]),
-            };
-            return TransformationStyleValue::create(PropertyID::Transform, TransformFunction::Matrix, move(parameters));
-        }
-        // -> Otherwise
-        //        Serialize transform to a <matrix3d()> function.
-        else {
-            StyleValueVector parameters {
-                NumberStyleValue::create(transform[0, 0]),
-                NumberStyleValue::create(transform[1, 0]),
-                NumberStyleValue::create(transform[2, 0]),
-                NumberStyleValue::create(transform[3, 0]),
-                NumberStyleValue::create(transform[0, 1]),
-                NumberStyleValue::create(transform[1, 1]),
-                NumberStyleValue::create(transform[2, 1]),
-                NumberStyleValue::create(transform[3, 1]),
-                NumberStyleValue::create(transform[0, 2]),
-                NumberStyleValue::create(transform[1, 2]),
-                NumberStyleValue::create(transform[2, 2]),
-                NumberStyleValue::create(transform[3, 2]),
-                NumberStyleValue::create(transform[0, 3]),
-                NumberStyleValue::create(transform[1, 3]),
-                NumberStyleValue::create(transform[2, 3]),
-                NumberStyleValue::create(transform[3, 3]),
-            };
-            return TransformationStyleValue::create(PropertyID::Transform, TransformFunction::Matrix3d, move(parameters));
-        }
-    }
-    case PropertyID::AnimationDuration: {
-        // https://drafts.csswg.org/css-animations-2/#animation-duration
-        // For backwards-compatibility with Level 1, when the computed value of animation-timeline is auto (i.e. only
-        // one list value, and that value being auto), the resolved value of auto for animation-duration is 0s whenever
-        // its used value would also be 0s.
-        auto animation_timeline_computed_value = get_computed_value(PropertyID::AnimationTimeline);
-        auto animation_duration_computed_value = get_computed_value(PropertyID::AnimationDuration);
-
-        if (animation_timeline_computed_value->as_value_list().size() == 1 && animation_timeline_computed_value->as_value_list().values()[0]->to_keyword() == Keyword::Auto) {
-            StyleValueVector resolved_durations;
-
-            for (auto const& duration : animation_duration_computed_value->as_value_list().values()) {
-                if (duration->to_keyword() == Keyword::Auto) {
-                    resolved_durations.append(TimeStyleValue::create(Time::make_seconds(0)));
-                } else {
-                    resolved_durations.append(duration);
-                }
-            }
-
-            return StyleValueList::create(move(resolved_durations), StyleValueList::Separator::Comma);
-        }
-
-        return animation_duration_computed_value;
-    }
-        // If the border-style corresponding to a given border-width is none or hidden, then the used width is 0.
-        // https://drafts.csswg.org/css-backgrounds/#border-width
-        // NB: We do this adjustment when assigning to ComputedValues, so read from there.
-    case PropertyID::BorderBottomWidth:
-        return style_value_for_size(Size::make_px(layout_node.computed_values().border_bottom().width));
-    case PropertyID::BorderLeftWidth:
-        return style_value_for_size(Size::make_px(layout_node.computed_values().border_left().width));
-    case PropertyID::BorderRightWidth:
-        return style_value_for_size(Size::make_px(layout_node.computed_values().border_right().width));
-    case PropertyID::BorderTopWidth:
-        return style_value_for_size(Size::make_px(layout_node.computed_values().border_top().width));
-
-        // -> Any other property
-        //    The resolved value is the computed value.
-    case PropertyID::Contain: {
-        auto const& contain = layout_node.computed_values().contain();
-        if (contain.layout_containment && contain.style_containment && contain.paint_containment) {
-            if (contain.size_containment)
-                return KeywordStyleValue::create(Keyword::Strict);
-            if (!contain.inline_size_containment)
-                return KeywordStyleValue::create(Keyword::Content);
-        }
-
-        return get_computed_value(property_id);
-    }
-    case PropertyID::WebkitTextFillColor:
-        return resolve_color_style_value(*get_computed_value(property_id), layout_node.computed_values().webkit_text_fill_color(), &layout_node);
-    case PropertyID::LetterSpacing: {
-        // https://drafts.csswg.org/css-text-4/#letter-spacing-property
-        // For legacy reasons, a computed letter-spacing of zero yields a resolved value (getComputedStyle() return value) of normal.
-        if (layout_node.computed_values().letter_spacing() == 0)
-            return KeywordStyleValue::create(Keyword::Normal);
-        return get_computed_value(property_id);
-    }
-    case PropertyID::Custom:
-        dbgln_if(LIBWEB_CSS_DEBUG, "Computed style for custom properties was requested (?)");
-        return nullptr;
-    default:
-        // For grid-template-columns and grid-template-rows the resolved value is the used value.
-        // https://www.w3.org/TR/css-grid-2/#resolved-track-list-standalone
-        if (property_id == PropertyID::GridTemplateColumns) {
-            if (auto paintable = layout_node.paintable(); auto const* paintable_box = paintable.ptr()) {
-                if (auto used_values_for_grid_template_columns = paintable_box->used_values_for_grid_template_columns())
-                    return used_values_for_grid_template_columns;
-            }
-        } else if (property_id == PropertyID::GridTemplateRows) {
-            if (auto paintable = layout_node.paintable(); auto const* paintable_box = paintable.ptr()) {
-                if (auto used_values_for_grid_template_rows = paintable_box->used_values_for_grid_template_rows())
-                    return used_values_for_grid_template_rows;
-            }
-        }
-
-        if (!property_is_shorthand(property_id)) {
-            return get_computed_value(property_id);
-        }
-
-        // Handle shorthands in a generic way
-        auto longhand_ids = longhands_for_shorthand(property_id);
-        StyleValueVector longhand_values;
-        longhand_values.ensure_capacity(longhand_ids.size());
-        for (auto longhand_id : longhand_ids)
-            longhand_values.append(style_value_for_computed_property(layout_node, longhand_id).release_nonnull());
-        return ShorthandStyleValue::create(property_id, move(longhand_ids), move(longhand_values));
-    }
+    return StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_resolved_value_of_box(&resolved_value_box, to_underlying(property_id)));
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-removeproperty
@@ -1195,37 +1199,19 @@ WebIDL::ExceptionOr<Utf16String> CSSStyleProperties::remove_property_internal(Op
         // FIXME: Add an overload that takes PropertyNameAndID?
         value = get_property_value(property->name());
 
-        Function<bool(PropertyNameAndID const&)> remove_declaration = [&](PropertyNameAndID const& property_to_remove) {
-            // 4. Let removed be false.
-            bool removed = false;
+        prepare_to_update_style_attribute();
 
-            // 5. If property is a shorthand property, for each longhand property longhand that property maps to:
-            if (property_is_shorthand(property_to_remove.id())) {
-                for (auto longhand_property_id : longhands_for_shorthand(property_to_remove.id())) {
-                    // 1. If longhand is not a property name of a CSS declaration in the declarations, continue.
-                    // 2. Remove that CSS declaration and let removed be true.
-                    removed |= remove_declaration(PropertyNameAndID::from_id(longhand_property_id));
-                }
-            } else {
-                // 6. Otherwise, if property is a case-sensitive match for a property name of a CSS declaration in the declarations, remove that CSS declaration and let removed be true.
-                if (property_to_remove.is_custom_property()) {
-                    removed = m_custom_properties.remove(property_to_remove.name());
-                } else {
-                    removed = m_properties.remove_first_matching([&](auto& entry) { return entry.property_id == property_to_remove.id(); });
-                }
-            }
-
-            return removed;
-        };
-
-        auto removed = remove_declaration(property.value());
+        // NB: Steps 4 to 6 are implemented in RustDeclarationBlock::remove_expanding_shorthands().
+        auto removed = property->is_custom_property()
+            ? m_declarations.remove_custom(property->name())
+            : m_declarations.remove_expanding_shorthands(property->id());
 
         // 7. If removed is true, Update style attribute for the CSS declaration block.
         if (removed) {
             update_style_attribute();
 
             // Non-standard: Invalidate style for the owners of our containing sheet, if any.
-            invalidate_owners(DOM::StyleInvalidationReason::CSSStylePropertiesRemoveProperty);
+            invalidate_owners();
         }
     }
 
@@ -1239,276 +1225,10 @@ WebIDL::ExceptionOr<Utf16String> CSSStyleProperties::remove_property(PropertyID 
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssstyleproperties-cssfloat
-Utf16String CSSStyleProperties::css_float() const
-{
-    // The cssFloat attribute, on getting, must return the result of invoking getPropertyValue() with float as argument.
-    return get_property_value("float"_utf16_fly_string);
-}
-
-WebIDL::ExceptionOr<void> CSSStyleProperties::set_css_float(Utf16View value)
-{
-    // On setting, the attribute must invoke setProperty() with float as first argument, as second argument the given value,
-    // and no third argument. Any exceptions thrown must be re-thrown.
-    return set_property(PropertyID::Float, value, u""sv);
-}
-
 // https://www.w3.org/TR/cssom/#serialize-a-css-declaration-block
 Utf16String CSSStyleProperties::serialized() const
 {
-    // 1. Let list be an empty array.
-    Vector<Utf16String> list;
-
-    // 2. Let already serialized be an empty array.
-    HashTable<PropertyID> already_serialized;
-
-    Function<void(PropertyID)> append_property_to_already_serialized = [&](auto property) {
-        already_serialized.set(property);
-
-        // AD-HOC: The spec assumes that we only store values against expanded longhands, there are however limited
-        //         circumstances where we store against shorthands directly in addition to the expanded longhands. For
-        //         example if the value of the shorthand is unresolved we store an UnresolvedStyleValue against the
-        //         shorthand directly and a PendingSubstitutionStyleValue against each of the longhands. In the case we
-        //         serialize a shorthand directly we should also mark it's longhands as serialized to avoid serializing
-        //         them separately.
-        if (property_is_shorthand(property)) {
-            for (auto longhand : longhands_for_shorthand(property))
-                append_property_to_already_serialized(longhand);
-        }
-    };
-
-    // NB: The spec treats custom properties the same as any other property, and expects the above loop to handle them.
-    //       However, our implementation separates them from regular properties, so we need to handle them separately here.
-    // FIXME: Is the relative order of custom properties and regular properties supposed to be preserved?
-    for (auto const& declaration : m_custom_properties) {
-        // 1. Let property be declaration’s property name.
-        auto const& property = declaration.key;
-
-        // 2. If property is in already serialized, continue with the steps labeled declaration loop.
-        // NB: It is never in already serialized, as there are no shorthands for custom properties.
-
-        // 3. If property maps to one or more shorthand properties, let shorthands be an array of those shorthand properties, in preferred order.
-        // NB: There are no shorthands for custom properties.
-
-        // 4. Shorthand loop: For each shorthand in shorthands, follow these substeps: ...
-        // NB: There are no shorthands for custom properties.
-
-        // 5. Let value be the result of invoking serialize a CSS value of declaration.
-        auto value = declaration.value.value->to_utf16_string(Web::CSS::SerializationMode::Normal);
-
-        // 6. Let serialized declaration be the result of invoking serialize a CSS declaration with property name property, value value,
-        //    and the important flag set if declaration has its important flag set.
-        auto serialized_declaration = serialize_a_css_declaration_to_utf16(property, value, declaration.value.important);
-
-        // 7. Append serialized declaration to list.
-        list.append(move(serialized_declaration));
-
-        // 8. Append property to already serialized.
-        // NB: We don't need to do this, as we don't have shorthands for custom properties.
-    }
-
-    // 3. Declaration loop: For each CSS declaration declaration in declaration block’s declarations, follow these substeps:
-    for (auto& declaration : m_properties) {
-        // 1. Let property be declaration’s property name.
-        auto property = declaration.property_id;
-
-        // 2. If property is in already serialized, continue with the steps labeled declaration loop.
-        if (already_serialized.contains(property))
-            continue;
-
-        // 3. If property maps to one or more shorthand properties, let shorthands be an array of those shorthand properties, in preferred order.
-        if (property_maps_to_shorthand(property)) {
-            auto shorthands = shorthands_for_longhand(property);
-
-            // 4. Shorthand loop: For each shorthand in shorthands, follow these substeps:
-            for (auto shorthand : shorthands) {
-                // 1. Let longhands be an array consisting of all CSS declarations in declaration block’s declarations
-                //    that are not in already serialized and have a property name that maps to one of the shorthand
-                //    properties in shorthands.
-                Vector<StyleProperty> longhands;
-
-                for (auto const& longhand_declaration : m_properties) {
-                    if (!already_serialized.contains(longhand_declaration.property_id) && shorthands_for_longhand(longhand_declaration.property_id).contains_slow(shorthand))
-                        longhands.append(longhand_declaration);
-                }
-
-                // 2. If not all properties that map to shorthand are present in longhands, continue with the steps labeled shorthand loop.
-                if (any_of(expanded_longhands_for_shorthand(shorthand), [&](auto longhand_id) { return !any_of(longhands, [&](auto const& longhand_declaration) { return longhand_declaration.property_id == longhand_id; }); }))
-                    continue;
-
-                // 3. Let current longhands be an empty array.
-                Vector<StyleProperty> current_longhands;
-
-                // 4. Append all CSS declarations in longhands that have a property name that maps to shorthand to current longhands.
-                for (auto const& longhand : longhands) {
-                    if (shorthands_for_longhand(longhand.property_id).contains_slow(shorthand))
-                        current_longhands.append(longhand);
-                }
-
-                // 5. If there are one or more CSS declarations in current longhands have their important flag set and
-                //    one or more with it unset, continue with the steps labeled shorthand loop.
-                auto all_declarations_have_same_important_flag = true;
-
-                for (size_t i = 1; i < current_longhands.size(); ++i) {
-                    if (current_longhands[i].important != current_longhands[0].important) {
-                        all_declarations_have_same_important_flag = false;
-                        break;
-                    }
-                }
-
-                if (!all_declarations_have_same_important_flag)
-                    continue;
-
-                // 6. If there is any declaration in declaration block in between the first and the last longhand
-                //    in current longhands which belongs to the same logical property group, but has a different
-                //    mapping logic as any of the longhands in current longhands, and is not in current
-                //    longhands, continue with the steps labeled shorthand loop.
-                auto first_current_longhand_index = m_properties.find_first_index_if([&](StyleProperty const& current_declaration) { return current_declaration.property_id == current_longhands[0].property_id; });
-                auto last_current_longhand_index = m_properties.find_first_index_if([&](StyleProperty const& current_declaration) { return current_declaration.property_id == current_longhands[current_longhands.size() - 1].property_id; });
-
-                VERIFY(first_current_longhand_index.has_value());
-                VERIFY(last_current_longhand_index.has_value());
-
-                bool should_continue = false;
-
-                for (auto current_declaration_index = first_current_longhand_index.value(); current_declaration_index <= last_current_longhand_index.value(); ++current_declaration_index) {
-                    // NB: Declaration is in current longhands
-                    if (any_of(current_longhands, [&](auto const& current_longhand) { return current_longhand.property_id == m_properties[current_declaration_index].property_id; }))
-                        continue;
-
-                    auto logical_property_group_for_current_declaration = logical_property_group_for_property(m_properties[current_declaration_index].property_id);
-
-                    if (!logical_property_group_for_current_declaration.has_value())
-                        continue;
-
-                    auto current_declaration_is_logical_alias = property_is_logical_alias(m_properties[current_declaration_index].property_id);
-
-                    // NB: Declaration has any counterpart in current longhands with same logical property group but different mapping logic
-                    if (any_of(current_longhands, [&](auto const& current_longhand) { return logical_property_group_for_property(current_longhand.property_id) == logical_property_group_for_current_declaration && property_is_logical_alias(current_longhand.property_id) != current_declaration_is_logical_alias; })) {
-                        should_continue = true;
-                        break;
-                    }
-                }
-
-                if (should_continue)
-                    continue;
-
-                // 7. Let value be the result of invoking serialize a CSS value with current longhands.
-                auto value = serialize_a_css_value_to_utf16(current_longhands);
-
-                // 8. If value is the empty string, continue with the steps labeled shorthand loop.
-                if (value.is_empty())
-                    continue;
-
-                // 9. Let serialized declaration be the result of invoking serialize a CSS declaration with property
-                //    name shorthand, value value, and the important flag set if the CSS declarations in current
-                //    longhands have their important flag set.
-                auto serialized_declaration = serialize_a_css_declaration_to_utf16(string_from_property_id(shorthand), value, current_longhands.first().important);
-
-                // 10. Append serialized declaration to list.
-                list.append(move(serialized_declaration));
-
-                // 11. Append the property names of all items of current longhands to already serialized.
-                for (auto const& longhand : current_longhands)
-                    append_property_to_already_serialized(longhand.property_id);
-
-                // 12. Continue with the steps labeled declaration loop.
-            }
-        }
-
-        // FIXME: File spec issue that this should only be run if we haven't serialized this declaration in the above shorthand loop.
-        if (!already_serialized.contains(declaration.property_id)) {
-            // 5. Let value be the result of invoking serialize a CSS value of declaration.
-            auto value = serialize_a_css_value_to_utf16(declaration);
-
-            // 6. Let serialized declaration be the result of invoking serialize a CSS declaration with property name property, value value,
-            //    and the important flag set if declaration has its important flag set.
-            auto serialized_declaration = serialize_a_css_declaration_to_utf16(string_from_property_id(property), value, declaration.important);
-
-            // 7. Append serialized declaration to list.
-            list.append(move(serialized_declaration));
-
-            // 8. Append property to already serialized.
-            append_property_to_already_serialized(declaration.property_id);
-        }
-    }
-
-    // 4. Return list joined with " " (U+0020).
-    Utf16StringBuilder builder;
-    for (size_t i = 0; i < list.size(); ++i) {
-        if (i != 0)
-            builder.append_ascii(' ');
-        builder.append(list[i]);
-    }
-    return builder.to_string();
-}
-
-// https://www.w3.org/TR/cssom/#serialize-a-css-value
-Utf16String CSSStyleProperties::serialize_a_css_value_to_utf16(StyleProperty const& declaration) const
-{
-    // 1. If If this algorithm is invoked with a list list:
-    // NOTE: This is handled in other other overload of this method
-
-    // 2. Represent the value of the declaration as a list of CSS component values components that, when parsed
-    //    according to the property’s grammar, would represent that value. Additionally:
-    //    - If certain component values can appear in any order without changing the meaning of the value (a pattern
-    //      typically represented by a double bar || in the value syntax), reorder the component values to use the
-    //      canonical order of component values as given in the property definition table.
-    //    - If component values can be omitted or replaced with a shorter representation without changing the meaning
-    //      of the value, omit/replace them.
-    //    - If either of the above syntactic translations would be less backwards-compatible, do not perform them.
-
-    // Spec Note: The rules described here outlines the general principles of serialization. For legacy reasons, some
-    //            properties serialize in a different manner, which is intentionally undefined here due to lack of
-    //            resources. Please consult your local reverse-engineer for details.
-
-    // 3. Remove any <whitespace-token>s from components.
-    // 4. Replace each component value in components with the result of invoking serialize a CSS component value.
-    // 5. Join the items of components into a single string, inserting " " (U+0020 SPACE) between each pair of items
-    //    unless the second item is a "," (U+002C COMMA) Return the result.
-
-    // AD-HOC: As the spec is vague we don't follow it exactly here.
-    return declaration.value->to_utf16_string(Web::CSS::SerializationMode::Normal);
-}
-
-// https://www.w3.org/TR/cssom/#serialize-a-css-value
-Utf16String CSSStyleProperties::serialize_a_css_value_to_utf16(Vector<StyleProperty> list) const
-{
-    if (list.is_empty())
-        return {};
-
-    // 1. Let shorthand be the first shorthand property, in preferred order, that exactly maps to all of the longhand properties in list.
-    Optional<PropertyID> shorthand = shorthands_for_longhand(list.first().property_id).first_matching([&](PropertyID shorthand) {
-        auto longhands_for_potential_shorthand = expanded_longhands_for_shorthand(shorthand);
-
-        // The potential shorthand exactly maps to all of the longhand properties in list if:
-        // a. The number of longhand properties in the list is equal to the number of longhand properties that the potential shorthand maps to.
-        if (longhands_for_potential_shorthand.size() != list.size())
-            return false;
-
-        // b. All longhand properties in the list are contained in the list of longhands for the potential shorthand.
-        return all_of(longhands_for_potential_shorthand, [&](auto longhand) { return any_of(list, [&](auto const& declaration) { return declaration.property_id == longhand; }); });
-    });
-
-    // 2. If there is no such shorthand or shorthand cannot exactly represent the values of all the properties in list, return the empty string.
-    if (!shorthand.has_value())
-        return {};
-
-    // 3. Otherwise, serialize a CSS value from a hypothetical declaration of the property shorthand with its value representing the combined values of the declarations in list.
-    Function<ValueComparingNonnullRefPtr<ShorthandStyleValue const>(PropertyID)> make_shorthand_value = [&](PropertyID shorthand_id) {
-        auto longhand_ids = longhands_for_shorthand(shorthand_id);
-        Vector<ValueComparingNonnullRefPtr<StyleValue const>> longhand_values;
-
-        for (auto longhand_id : longhand_ids) {
-            if (property_is_shorthand(longhand_id))
-                longhand_values.append(make_shorthand_value(longhand_id));
-            else
-                longhand_values.append(list.first_matching([&](auto declaration) { return declaration.property_id == longhand_id; })->value);
-        }
-
-        return ShorthandStyleValue::create(shorthand_id, longhand_ids, longhand_values);
-    };
-
-    return make_shorthand_value(shorthand.value())->to_utf16_string(SerializationMode::Normal);
+    return Utf16String::adopt_raw(Parser::ValueParserFFI::rust_declaration_block_serialize(m_declarations.handle()));
 }
 
 // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-csstext
@@ -1519,6 +1239,8 @@ WebIDL::ExceptionOr<void> CSSStyleProperties::set_css_text(Utf16View css_text)
         return WebIDL::NoModificationAllowedError::create("Cannot modify properties: CSSStyleProperties is read-only."_utf16);
     }
 
+    prepare_to_update_style_attribute();
+
     // 2. Empty the declarations.
     // 3. Parse the given value and, if the return value is not the empty list, insert the items in the list into the declarations, in specified order.
     set_declarations_from_text(css_text);
@@ -1527,132 +1249,48 @@ WebIDL::ExceptionOr<void> CSSStyleProperties::set_css_text(Utf16View css_text)
     update_style_attribute();
 
     // Non-standard: Invalidate style for the owners of our containing sheet, if any.
-    invalidate_owners(DOM::StyleInvalidationReason::CSSStylePropertiesTextChange);
+    invalidate_owners();
 
     return {};
 }
 
-void CSSStyleProperties::invalidate_owners(DOM::StyleInvalidationReason reason)
+void CSSStyleProperties::invalidate_owners()
 {
     if (auto rule = parent_rule()) {
         if (auto sheet = rule->parent_style_sheet()) {
-            if (rule->type() == CSSRule::Type::Style || rule->type() == CSSRule::Type::NestedDeclarations) {
-                invalidate_style_for_style_sheet_owners(*sheet, reason, ShouldInvalidateRuleCache::No);
+            record_style_rule_declarations_changed(*rule);
+
+            // What a style rule's declarations say is published for the rule itself, so the scope's rule cache is
+            // still good: the rules it holds have not moved. Any other rule kind can change what the cascade builds
+            // from, and the sheet has to say so.
+            if (rule->type() == CSSRule::Type::Style || rule->type() == CSSRule::Type::NestedDeclarations)
                 return;
-            }
 
-            sheet->invalidate_owners(reason);
+            sheet->invalidate_owners();
+            if (rule->type() == CSSRule::Type::FontFace)
+                sheet->synchronize_fonts_after_rule_change();
         }
     }
-}
-
-// https://drafts.csswg.org/cssom/#set-a-css-declaration
-bool CSSStyleProperties::set_a_css_declaration(PropertyID property_id, NonnullRefPtr<StyleValue const> value, Important important)
-{
-    VERIFY(!is_computed());
-
-    // NOTE: The below algorithm is only suggested rather than required by the spec
-    // https://drafts.csswg.org/cssom/#example-a40690cb
-    // 1. If property is a case-sensitive match for a property name of a CSS declaration in declarations, follow these substeps:
-    auto maybe_target_index = m_properties.find_first_index_if([&](auto declaration) { return declaration.property_id == property_id; });
-
-    if (maybe_target_index.has_value()) {
-        // 1. Let target declaration be such CSS declaration.
-        auto target_declaration = m_properties[maybe_target_index.value()];
-
-        // 2. Let needs append be false.
-        bool needs_append = false;
-
-        auto logical_property_group_for_set_property = logical_property_group_for_property(property_id);
-
-        // NOTE: If the property of the declaration being set has no logical property group then it's not possible for
-        //       one of the later declarations to share that logical property group so we can skip checking.
-        if (logical_property_group_for_set_property.has_value()) {
-            auto set_property_is_logical_alias = property_is_logical_alias(property_id);
-
-            // 3. For each declaration in declarations after target declaration:
-            for (size_t i = maybe_target_index.value() + 1; i < m_properties.size(); ++i) {
-                // 1. If declaration’s property name is not in the same logical property group as property, then continue.
-                if (logical_property_group_for_property(m_properties[i].property_id) != logical_property_group_for_set_property)
-                    continue;
-
-                // 2. If declaration’ property name has the same mapping logic as property, then continue.
-                if (property_is_logical_alias(m_properties[i].property_id) == set_property_is_logical_alias)
-                    continue;
-
-                // 3. Let needs append be true.
-                needs_append = true;
-
-                // 4. Break.
-                break;
-            }
-        }
-
-        // 4. If needs append is false, then:
-        if (!needs_append) {
-            // 1. Let needs update be false.
-            bool needs_update = false;
-
-            // 2. If target declaration’s value is not equal to component value list, then let needs update be true.
-            if (*target_declaration.value != *value)
-                needs_update = true;
-
-            // 3. If target declaration’s important flag is not equal to whether important flag is set, then let needs update be true.
-            if (target_declaration.important != important)
-                needs_update = true;
-
-            // 4. If needs update is false, then return false.
-            if (!needs_update)
-                return false;
-
-            // 5. Set target declaration’s value to component value list.
-            m_properties[maybe_target_index.value()].value = move(value);
-
-            // 6. If important flag is set, then set target declaration’s important flag, otherwise unset it.
-            m_properties[maybe_target_index.value()].important = important;
-
-            // 7. Return true.
-            return true;
-        }
-
-        // 5. Otherwise, remove target declaration from declarations.
-        m_properties.remove(maybe_target_index.value());
-    }
-
-    // 2. Append a new CSS declaration with property name property, value component value list, and important flag set
-    //    if important flag is set to declarations.
-    m_properties.append(StyleProperty {
-        .important = important,
-        .property_id = property_id,
-        .value = move(value),
-    });
-
-    // 3. Return true
-    return true;
-}
-
-void CSSStyleProperties::empty_the_declarations()
-{
-    m_properties.clear();
-    m_custom_properties.clear();
-}
-
-void CSSStyleProperties::set_the_declarations(Vector<StyleProperty> properties, OrderedHashMap<Utf16FlyString, StyleProperty> custom_properties)
-{
-    m_properties = convert_declarations_to_specified_order(properties);
-    m_custom_properties = move(custom_properties);
 }
 
 void CSSStyleProperties::set_declarations_from_text(Utf16View css_text)
 {
-    empty_the_declarations();
+    m_declarations.replace(RustDeclarationBlock { {}, {} });
     auto parsing_params = owner_node().has_value()
         ? Parser::ParsingParams(owner_node()->element().document())
         : Parser::ParsingParams();
-    parsing_params.rule_context.append(Parser::RuleContext::Style);
+    // NB: The declarations of an @position-try rule only accept some properties, which its rule context filters for.
+    if (auto rule = parent_rule(); rule && rule->type() == CSSRule::Type::PositionTry)
+        parsing_params.rule_context.append(Parser::RuleContext::AtPositionTry);
+    else
+        parsing_params.rule_context.append(Parser::RuleContext::Style);
 
-    auto style = parse_css_property_declaration_block(parsing_params, css_text);
-    set_the_declarations(style.properties, style.custom_properties);
+    m_declarations.replace(parse_css_property_declaration_block(parsing_params, css_text));
+}
+
+void CSSStyleProperties::set_declarations_from(CSSStyleProperties const& source)
+{
+    m_declarations.replace(source.m_declarations);
 }
 
 }

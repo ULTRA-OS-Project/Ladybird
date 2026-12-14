@@ -18,16 +18,17 @@
 #include <LibWeb/CSS/Units.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/PixelUnits.h>
+#include <LibWebCommon/PixelUnits.h>
 
 namespace Web::CSS {
 
 class WEB_API Length {
 public:
     struct WEB_API FontMetrics {
-        FontMetrics(CSSPixels font_size, Gfx::FontPixelMetrics const&, CSSPixels line_height);
+        FontMetrics(double font_size, Gfx::FontPixelMetrics const&, CSSPixels line_height);
 
-        CSSPixels font_size;
+        // The computed font size, unrounded, so that em and rem lengths scale it exactly.
+        double font_size;
         CSSPixels x_height;
         CSSPixels cap_height;
         CSSPixels zero_advance;
@@ -61,7 +62,7 @@ public:
     struct ResolutionContext {
         [[nodiscard]] static ResolutionContext for_document(DOM::Document const&);
         [[nodiscard]] static ResolutionContext for_element(DOM::AbstractElement const&);
-        [[nodiscard]] static ResolutionContext for_layout_node(Layout::NodeWithStyle const&);
+        [[nodiscard]] static ResolutionContext for_element(DOM::AbstractElement const&, ComputedValues const&);
 
         CSSPixelRect viewport_rect;
         FontMetrics font_metrics;
@@ -69,6 +70,7 @@ public:
         bool font_metrics_depend_on_viewport_metrics { false };
         bool root_font_metrics_depend_on_viewport_metrics { false };
         bool subject_inline_axis_is_horizontal { true };
+        bool subject_is_pseudo_element { false };
         GC::Ptr<DOM::Element const> subject_element { nullptr };
         mutable Optional<GC::Ptr<DOM::Element const>> cached_width_query_container {};
         mutable Optional<GC::Ptr<DOM::Element const>> cached_height_query_container {};
@@ -129,19 +131,10 @@ public:
                 && subject_element == other.subject_element;
         }
 
-        void visit_edges(GC::Cell::Visitor&) const;
-
         mutable bool* m_did_resolve_viewport_relative_length { nullptr };
     };
 
     [[nodiscard]] CSSPixels to_px(ResolutionContext const&) const;
-
-    [[nodiscard]] ALWAYS_INLINE CSSPixels to_px(Layout::NodeWithStyle const& node) const
-    {
-        if (is_absolute())
-            return absolute_length_to_px();
-        return to_px_slow_case(node);
-    }
 
     ALWAYS_INLINE double to_px_without_rounding(ResolutionContext const& context) const
     {
@@ -153,30 +146,10 @@ public:
         }
         if (is_viewport_relative()) {
             context.record_viewport_relative_length_resolution();
-            return viewport_relative_length_to_px_without_rounding(context.viewport_rect);
+            return viewport_relative_length_to_px_without_rounding(context.viewport_rect, context.subject_inline_axis_is_horizontal);
         }
         if (is_container_relative())
             return container_relative_length_to_px_without_rounding(context);
-
-        VERIFY_NOT_REACHED();
-    }
-
-    ALWAYS_INLINE CSSPixels to_px(CSSPixelRect const& viewport_rect, FontMetrics const& font_metrics, FontMetrics const& root_font_metrics) const
-    {
-        if (is_absolute())
-            return absolute_length_to_px();
-        if (is_font_relative())
-            return font_relative_length_to_px(font_metrics, root_font_metrics);
-        if (is_viewport_relative())
-            return viewport_relative_length_to_px(viewport_rect);
-        if (is_container_relative()) {
-            ResolutionContext context {
-                .viewport_rect = viewport_rect,
-                .font_metrics = font_metrics,
-                .root_font_metrics = root_font_metrics,
-            };
-            return CSSPixels::nearest_value_for(container_relative_length_to_px_without_rounding(context));
-        }
 
         VERIFY_NOT_REACHED();
     }
@@ -193,97 +166,24 @@ public:
 
     void serialize(StringBuilder&, SerializationMode = SerializationMode::Normal) const;
     void serialize(Utf16StringBuilder&, SerializationMode = SerializationMode::Normal) const;
-    String to_string(SerializationMode = SerializationMode::Normal) const;
 
     bool operator==(Length const& other) const
     {
         return m_unit == other.m_unit && m_value == other.m_value;
     }
 
-    CSSPixels font_relative_length_to_px(FontMetrics const& font_metrics, FontMetrics const& root_font_metrics) const;
     double font_relative_length_to_px_without_rounding(FontMetrics const& font_metrics, FontMetrics const& root_font_metrics) const;
-    CSSPixels viewport_relative_length_to_px(CSSPixelRect const& viewport_rect) const;
-    double viewport_relative_length_to_px_without_rounding(CSSPixelRect const& viewport_rect) const;
+    double viewport_relative_length_to_px_without_rounding(CSSPixelRect const& viewport_rect, bool inline_axis_is_horizontal) const;
     double container_relative_length_to_px_without_rounding(ResolutionContext const&) const;
-
-    // Returns empty optional if it's already absolute.
-    Optional<Length> absolutize(ResolutionContext const&) const;
 
     static Length from_style_value(NonnullRefPtr<StyleValue const> const&, Optional<Length> percentage_basis);
 
 private:
-    [[nodiscard]] CSSPixels to_px_slow_case(Layout::NodeWithStyle const&) const;
-
     LengthUnit m_unit;
     double m_value { 0 };
 };
 
-// FIXME: This should be CSSPixelsOrAuto since it's only used after computation when lengths have been absolutized
-class LengthOrAuto {
-public:
-    LengthOrAuto(Length length)
-        : m_length(move(length))
-    {
-    }
-
-    static LengthOrAuto make_auto() { return LengthOrAuto { OptionalNone {} }; }
-    static LengthOrAuto from_style_value(NonnullRefPtr<StyleValue const> const& style_value, Optional<Length> percentage_basis);
-
-    bool is_length() const { return m_length.has_value(); }
-    bool is_auto() const { return !m_length.has_value(); }
-
-    Length const& length() const { return m_length.value(); }
-
-    void serialize(StringBuilder& builder, SerializationMode mode = SerializationMode::Normal) const
-    {
-        if (is_auto())
-            builder.append("auto"sv);
-        else
-            m_length->serialize(builder, mode);
-    }
-
-    String to_string(SerializationMode mode = SerializationMode::Normal) const
-    {
-        StringBuilder builder;
-        serialize(builder, mode);
-        return builder.to_string_without_validation();
-    }
-
-    CSSPixels to_px_or_zero() const
-    {
-        if (is_auto())
-            return 0;
-        return m_length->absolute_length_to_px();
-    }
-
-    bool operator==(LengthOrAuto const&) const = default;
-
-private:
-    explicit LengthOrAuto(Optional<Length> maybe_length)
-        : m_length(move(maybe_length))
-    {
-    }
-
-    Optional<Length> m_length;
-};
-
 double ratio_between_font_relative_unit_and_px(LengthUnit font_relative_unit, Length::FontMetrics const& font_metrics, Length::FontMetrics const& root_font_metrics);
-double ratio_between_viewport_relative_unit_and_px(LengthUnit viewport_relative_unit, CSSPixelRect const& viewport_rect);
+double ratio_between_viewport_relative_unit_and_px(LengthUnit viewport_relative_unit, CSSPixelRect const& viewport_rect, bool inline_axis_is_horizontal);
 
 }
-
-template<>
-struct AK::Formatter<Web::CSS::Length> : Formatter<StringView> {
-    ErrorOr<void> format(FormatBuilder& builder, Web::CSS::Length const& length)
-    {
-        return Formatter<StringView>::format(builder, length.to_string());
-    }
-};
-
-template<>
-struct AK::Formatter<Web::CSS::LengthOrAuto> : Formatter<StringView> {
-    ErrorOr<void> format(FormatBuilder& builder, Web::CSS::LengthOrAuto const& length_or_auto)
-    {
-        return Formatter<StringView>::format(builder, length_or_auto.to_string());
-    }
-};

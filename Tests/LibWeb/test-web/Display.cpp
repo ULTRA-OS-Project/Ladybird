@@ -52,8 +52,10 @@ void Display::begin_run()
         return;
 
     size_t terminal_rows = 24;
-    if (auto size = Core::System::terminal_size(::Test::system_fd_for_stream(stdout)); !size.is_error() && size.value().rows > 0)
-        terminal_rows = size.value().rows;
+    if (auto output = Core::File::standard_output(); !output.is_error()) {
+        if (auto size = Core::System::terminal_size(output.value()->handle()); !size.is_error() && size.value().rows > 0)
+            terminal_rows = size.value().rows;
+    }
     s_display_rows = AK::clamp(
         AK::saturating_sub(terminal_rows, LIVE_DISPLAY_TERMINAL_HEADROOM),
         LIVE_DISPLAY_STATUS_LINES + 1,
@@ -71,7 +73,7 @@ void Display::begin_run()
     });
 #endif
 
-    display_timer = Core::Timer::create_repeating(1000, [this] { render_live_display(); });
+    display_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(1000), [this] { render_live_display(); });
     display_timer->start();
 }
 
@@ -235,7 +237,7 @@ void Display::render_live_display() const
                     return;
                 auto const& state = view_states()[i];
                 if (state.active && state.pid > 0) {
-                    auto duration = (now - state.start_time).to_truncated_seconds();
+                    auto duration = (now - state.start_time).to_seconds();
                     auto prefix = ByteString::formatted("⏺ {} ({}s): ", state.pid, duration);
                     t.label(prefix, state.test_name);
                 } else {
@@ -251,7 +253,7 @@ void Display::render_live_display() const
         }
 
         t.lines(
-            [] {},
+            [] { },
             [&] {
                 t.counter({
                     { .label = "Pass"sv, .color = ::Test::LiveDisplay::Green, .value = pass_count },
@@ -261,7 +263,7 @@ void Display::render_live_display() const
                     { .label = "Crashed"sv, .color = ::Test::LiveDisplay::Magenta, .value = crashed_count },
                 });
             },
-            [] {},
+            [] { },
             [&] {
                 if (total_tests() == 0)
                     return;

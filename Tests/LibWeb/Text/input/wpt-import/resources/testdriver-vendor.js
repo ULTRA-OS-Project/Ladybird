@@ -29,7 +29,36 @@ window.test_driver_internal.delete_all_cookies = function(context) {
     return window.internals.deleteAllCookies();
 };
 
-window.test_driver_internal.action_sequence = async function(actions, context) {
+// A WebDriver session performs one action sequence at a time, so a sequence sent while another runs waits for it. And
+// like the WPT runner, release what a pointer sequence left pressed before the next sequence.
+let lastActionSequence = null;
+let pendingActionSequences = 0;
+let actionsMayBePressed = false;
+
+async function releaseActionsIfPressed() {
+    if (!actionsMayBePressed)
+        return;
+    actionsMayBePressed = false;
+    await window.internals.releaseActions();
+}
+
+function queueActionSequence(perform) {
+    const previous = lastActionSequence;
+    ++pendingActionSequences;
+    const sequence = (async () => {
+        try {
+            if (previous)
+                await previous.catch(() => {});
+            return await perform();
+        } finally {
+            --pendingActionSequences;
+        }
+    })();
+    lastActionSequence = sequence;
+    return sequence;
+}
+
+function sendKeyActions(actions) {
     // Modifier key codes from WebDriver spec
     const SHIFT = "\uE008";
     const CTRL = "\uE009";
@@ -45,58 +74,124 @@ window.test_driver_internal.action_sequence = async function(actions, context) {
     let modifiers = 0;
     const target = document.activeElement;
 
-    // Collect all key actions with their tick index
-    const tickActions = [];
-    for (const source of actions) {
-        if (source.type !== "key" || !source.actions) {
-            continue;
-        }
-        for (let tick = 0; tick < source.actions.length; tick++) {
-            const action = source.actions[tick];
-            if (action.type !== "pause") {
-                tickActions.push({ tick, action });
-            }
-        }
-    }
-
-    // Sort by tick index and process
-    tickActions.sort((a, b) => a.tick - b.tick);
-
-    for (const { action } of tickActions) {
-        const key = action.value;
-        const isKeyDown = action.type === "keyDown";
-
-        // Update modifier state
-        if (key === SHIFT) {
-            modifiers = isKeyDown ? (modifiers | MOD_SHIFT) : (modifiers & ~MOD_SHIFT);
-        } else if (key === CTRL) {
-            modifiers = isKeyDown ? (modifiers | MOD_CTRL) : (modifiers & ~MOD_CTRL);
-        } else if (key === ALT) {
-            modifiers = isKeyDown ? (modifiers | MOD_ALT) : (modifiers & ~MOD_ALT);
-        } else if (key === META) {
-            modifiers = isKeyDown ? (modifiers | MOD_SUPER) : (modifiers & ~MOD_SUPER);
-        } else if (isKeyDown) {
-            // For non-modifier keys, only send on keyDown
-            window.internals.sendText(target, key, modifiers);
-        }
-    }
-
-    for (const source of actions) {
-        if (source.type !== "wheel" || !source.actions) {
-            continue;
-        }
-        for (const action of source.actions) {
-            if (action.type !== "scroll") {
+    const tickCount = Math.max(0, ...actions.map(source => source.actions ? source.actions.length : 0));
+    for (let tick = 0; tick < tickCount; tick++) {
+        for (const source of actions) {
+            if (source.type !== "key" || !source.actions || tick >= source.actions.length)
                 continue;
+            const action = source.actions[tick];
+            if (action.type === "pause")
+                continue;
+            const key = action.value;
+            const isKeyDown = action.type === "keyDown";
+
+            // Update modifier state
+            if (key === SHIFT) {
+                modifiers = isKeyDown ? (modifiers | MOD_SHIFT) : (modifiers & ~MOD_SHIFT);
+            } else if (key === CTRL) {
+                modifiers = isKeyDown ? (modifiers | MOD_CTRL) : (modifiers & ~MOD_CTRL);
+            } else if (key === ALT) {
+                modifiers = isKeyDown ? (modifiers | MOD_ALT) : (modifiers & ~MOD_ALT);
+            } else if (key === META) {
+                modifiers = isKeyDown ? (modifiers | MOD_SUPER) : (modifiers & ~MOD_SUPER);
+            } else if (isKeyDown) {
+                // For non-modifier keys, only send on keyDown
+                window.internals.sendText(target, key, modifiers);
             }
-            let x = action.x;
-            let y = action.y;
-            if (action.origin instanceof Element) {
-                const centerPoint = elementCenter(action.origin);
-                x += centerPoint.x;
-                y += centerPoint.y;
-            }
-            await window.internals.wheel(x, y, action.deltaX, action.deltaY);
         }
     }
+}
+
+// Pointer and wheel input goes through the UI process, as it does with WebDriver, so input the page asks for while
+// handling an event (a pointer lock, e.g.) is answered before the next action's events arrive.
+window.test_driver_internal.action_sequence = async function(actions, context) {
+    // A touch or pen source's pauses are its own input, which WebDriver times.
+    const hasPointerInput = source =>
+        (source.type === "pointer" && ["touch", "pen"].includes(source.parameters?.pointerType)) ||
+        ((source.type === "pointer" || source.type === "wheel") && source.actions?.some(action => action.type !== "pause"));
+    if (!actions.some(hasPointerInput)) {
+        if (pendingActionSequences === 0 && !actionsMayBePressed)
+            return sendKeyActions(actions);
+        return queueActionSequence(async () => {
+            await releaseActionsIfPressed();
+            return sendKeyActions(actions);
+        });
+    }
+
+    return queueActionSequence(async () => {
+        await releaseActionsIfPressed();
+        actionsMayBePressed = true;
+        // An element origin goes as a web element reference, so that its position is taken when its action runs.
+        const converted = actions.map(source => ({ ...source, actions: source.actions.map(action => {
+            if (!(action.origin instanceof Element))
+                return action;
+            return { ...action, origin: { "element-6066-11e4-a52e-4f735466cecf": window.internals.webElementReference(action.origin) } };
+        }) }));
+        return window.internals.performActions(JSON.stringify({ actions: converted }));
+    });
+};
+
+window.test_driver_internal.set_permission = function(permission_params, context) {
+    return window.internals.setPermission(permission_params.descriptor.name, permission_params.state);
+};
+
+// The WebDriver BiDi forms of the same, which the geolocation tests use.
+window.test_driver_internal.bidi.permissions.set_permission = function(params) {
+    return window.internals.setPermission(params.descriptor.name, params.state);
+};
+
+// An error override makes every request fail with POSITION_UNAVAILABLE, the one error WebDriver BiDi can emulate.
+// Clearing the override (coordinates: null) puts back the position the harness emulates for every test.
+window.test_driver_internal.bidi.emulation.set_geolocation_override = function(params) {
+    if (params.error) {
+        window.internals.setGeolocationEmulatedPositionUnavailable();
+        return Promise.resolve();
+    }
+    const coordinates = params.coordinates ?? { latitude: 37.7647658, longitude: -122.4345892, accuracy: 100 };
+    window.internals.setGeolocationEmulatedPosition(
+        coordinates.latitude,
+        coordinates.longitude,
+        coordinates.accuracy ?? 100,
+        coordinates.altitude ?? null,
+        coordinates.altitudeAccuracy ?? null,
+        coordinates.heading ?? null,
+        coordinates.speed ?? null
+    );
+    return Promise.resolve();
+};
+
+// https://w3c.github.io/webauthn/#sctn-automation
+function virtualAuthenticatorCommand(command, parameters) {
+    const result = JSON.parse(window.internals.virtualAuthenticatorCommandForTesting(command, JSON.stringify(parameters)));
+    if ("error" in result)
+        return Promise.reject(new Error(result.error));
+    return Promise.resolve(result.value);
+}
+
+window.test_driver_internal.add_virtual_authenticator = function(config, context) {
+    return virtualAuthenticatorCommand("addVirtualAuthenticator", config);
+};
+
+window.test_driver_internal.remove_virtual_authenticator = function(authenticatorId, context) {
+    return virtualAuthenticatorCommand("removeVirtualAuthenticator", { authenticatorId });
+};
+
+window.test_driver_internal.add_credential = function(authenticatorId, credential, context) {
+    return virtualAuthenticatorCommand("addCredential", { ...credential, authenticatorId });
+};
+
+window.test_driver_internal.get_credentials = function(authenticatorId, context) {
+    return virtualAuthenticatorCommand("getCredentials", { authenticatorId });
+};
+
+window.test_driver_internal.remove_credential = function(authenticatorId, credentialId, context) {
+    return virtualAuthenticatorCommand("removeCredential", { authenticatorId, credentialId });
+};
+
+window.test_driver_internal.remove_all_credentials = function(authenticatorId, context) {
+    return virtualAuthenticatorCommand("removeAllCredentials", { authenticatorId });
+};
+
+window.test_driver_internal.set_user_verified = function(authenticatorId, uv, context) {
+    return virtualAuthenticatorCommand("setUserVerified", { authenticatorId, isUserVerified: typeof uv === "boolean" ? uv : uv.isUserVerified });
 };

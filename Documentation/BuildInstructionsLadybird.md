@@ -2,14 +2,14 @@
 
 ## Build Prerequisites
 
-Qt6.9+ development packages, nasm, additional build tools, and a C++23 capable compiler are required.
+Qt6.10+ development packages, nasm, additional build tools, and a C++23 capable compiler are required.
 
 > [!NOTE]
-> Some distributions still package a Qt6 older than 6.9; for example, Debian 13 (trixie) ships Qt 6.8 — so configuring against it fails. If your Qt6 is older than 6.9, install a newer one from a newer distribution release, or directly from the [Qt online installer](https://www.qt.io/download-open-source), and then point the build to it using `CMAKE_PREFIX_PATH`.
+> Some distributions still package a Qt6 older than 6.10; for example, Debian 13 (trixie) ships Qt 6.8 — so configuring against it fails. If your Qt6 is older than 6.10, install a newer one from a newer distribution release, or directly from the [Qt online installer](https://www.qt.io/download-open-source), and then point the build to it using `CMAKE_PREFIX_PATH`.
 
 A Rust toolchain is also required. You can install it via [rustup](https://rustup.rs/).
 
-We currently use gcc-14 and clang-21 in our CI pipeline. If these versions are not available on your system, see
+We currently use gcc-16 and clang-22 in our CI pipeline. If these versions are not available on your system, see
 [`find_compiler.py`](../Meta/Utils/find_compiler.py) for the minimum compatible version.
 
 CMake 3.30 or newer must be available in $PATH.
@@ -20,7 +20,7 @@ CMake 3.30 or newer must be available in $PATH.
 
 <!-- Note: If you change something here, please also change it in the `devcontainer/devcontainer.json` file. -->
 ```bash
-sudo apt install autoconf autoconf-archive automake build-essential ccache cmake curl fonts-liberation2 git glslang-tools libdrm-dev libgl1-mesa-dev libncurses-dev libtool nasm ninja-build pkg-config python3-venv qt6-base-dev qt6-positioning-dev qt6-tools-dev-tools qt6-wayland tar unzip zip
+sudo apt install autoconf autoconf-archive automake build-essential ccache cmake curl fonts-liberation2 git glslang-tools libdrm-dev libgl1-mesa-dev libncurses-dev libpipewire-0.3-dev libpulse-dev libtool libwayland-dev libxcb-icccm4-dev nasm ninja-build pkg-config python3-venv qt6-base-dev qt6-positioning-dev qt6-tools-dev-tools qt6-wayland tar unzip zip
 ```
 
 #### CMake 3.30 or newer:
@@ -54,49 +54,35 @@ sudo wget -O /usr/share/keyrings/llvm-snapshot.gpg.key https://apt.llvm.org/llvm
 # Optional: Verify the GPG key manually
 
 # Use the key to authorize an entry for apt.llvm.org in apt sources list
-echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg.key] https://apt.llvm.org/$(lsb_release -sc)/ llvm-toolchain-$(lsb_release -sc)-21 main" | sudo tee -a /etc/apt/sources.list.d/llvm.list
+echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg.key] https://apt.llvm.org/$(lsb_release -sc)/ llvm-toolchain-$(lsb_release -sc)-22 main" | sudo tee -a /etc/apt/sources.list.d/llvm.list
 
 # Update apt package list and install clang and associated packages
-sudo apt update -y && sudo apt install clang-21 clangd-21 clang-tools-21 clang-format-21 clang-tidy-21 lld-21 -y
+sudo apt update -y && sudo apt install clang-22 clangd-22 clang-tools-22 clang-format-22 clang-tidy-22 lld-22 -y
 ```
 
 - Alternative: Install gcc from [Ubuntu Toolchain PPA](https://launchpad.net/~ubuntu-toolchain-r/+archive/ubuntu/test):
 
 ```bash
 sudo add-apt-repository ppa:ubuntu-toolchain-r/test
-sudo apt update && sudo apt install g++-14 libstdc++-14-dev
-```
-
-#### Audio support:
-
-- Install PulseAudio development package:
-
-```bash
-sudo apt install libpulse-dev
+sudo apt update && sudo apt install g++-16 libstdc++-16-dev
 ```
 
 ### Arch Linux/Manjaro:
 
 ```
-sudo pacman -S --needed autoconf-archive base-devel ccache cmake curl git less libgl nasm ninja python qt6-base qt6-tools ttf-liberation tar unzip zip
-```
-
-Optionally, install the PulseAudio headers for audio playback support:
-
-```
-sudo pacman -S libpulse
+sudo pacman -S --needed autoconf-archive base-devel ccache cmake curl git less libgl libpipewire libpulse nasm ninja python qt6-base qt6-positioning qt6-tools ttf-liberation tar unzip wayland xcb-util-wm zip
 ```
 
 ### Fedora or derivatives:
 
 ```
-sudo dnf install autoconf-archive automake ccache cmake curl git libdrm-devel liberation-sans-fonts libglvnd-devel libtool nasm ncurses-devel ninja-build patchelf perl-FindBin perl-IPC-Cmd perl-lib perl-Time-Piece qt6-qtbase-devel qt6-qttools-devel qt6-qtwayland-devel tar unzip zip zlib-ng-compat-static
+sudo dnf install autoconf-archive automake ccache cmake curl git glslang libdrm-devel liberation-sans-fonts libglvnd-devel libtool nasm ncurses-devel ninja-build patchelf perl-FindBin perl-IPC-Cmd perl-lib perl-Time-Piece pipewire-devel pulseaudio-libs-devel qt6-qtbase-devel qt6-qtpositioning-devel qt6-qttools-devel qt6-qtwayland-devel tar unzip xcb-util-wm-devel zip zlib-ng-compat-static
 ```
 
 ### openSUSE:
 
 ```
-sudo zypper install autoconf-archive automake ccache cmake curl gcc14 gcc14-c++ git liberation-fonts libglvnd-devel libtool nasm ncurses-devel ninja qt6-base-devel qt6-tools-devel qt6-wayland-devel tar unzip zip
+sudo zypper install autoconf-archive automake ccache cmake curl gcc16 gcc16-c++ git liberation-fonts libglvnd-devel libpulse-devel libtool nasm ncurses-devel ninja pipewire-devel qt6-base-devel qt6-positioning-devel qt6-tools-devel qt6-wayland-devel tar unzip xcb-util-wm-devel zip
 ```
 
 If one or more of the base repository packages are flagged as having an out-of-date version during the build process, you may need add the `devel:tools:building` repository. For example, on Leap 15.6, the `autoconf` package might be version 2.69, whereas the `gperf` package requires 2.70 to build.
@@ -121,12 +107,6 @@ Nothing to do.
 > sudo zypper install autoconf-2.72-80.d_t_b.1.noarch
 ```
 
-It is necessary to install the `libpulse-devel` package to enable audio playback:
-
-```
-sudo zypper install libpulse-devel
-```
-
 The build process requires at least python3.7; openSUSE Leap only features Python 3.6 as default, so it is recommendable to install the package `python312` and create a virtual environment (venv) in this case.
 
 A virtual environment can be created in your home directory and once the `source` command is issued `python3 --version` will show that the current version is python 3.12 within the virtual environment shell session.
@@ -142,7 +122,7 @@ This virtual environment can be created once and reused in future shell sessions
 
 ```
 sudo xbps-install -Su # (optional) ensure packages are up to date to avoid "Transaction aborted due to unresolved dependencies."
-sudo xbps-install -S git bash gcc python3 curl cmake libtool zip unzip linux-headers make pkg-config autoconf automake autoconf-archive nasm ncurses-devel MesaLib-devel ninja qt6-base-devel qt6-tools-devel qt6-wayland-devel
+sudo xbps-install -S git bash gcc python3 curl cmake libtool zip unzip linux-headers make pkg-config autoconf automake autoconf-archive nasm ncurses-devel MesaLib-devel ninja pipewire-devel pulseaudio-devel qt6-base-devel qt6-position-devel qt6-tools-devel qt6-wayland-devel xcb-util-wm-devel
 ```
 
 ### NixOS or with Nix:
@@ -153,21 +133,16 @@ building with Nix, please create an issue there.
 
 ### macOS:
 
-Xcode 15 or clang from homebrew is required to successfully build ladybird.
+Xcode 26 or newer is required to build Ladybird. Install it from the App Store, open it once to finish its setup, and
+then install the other dependencies:
 
 ```
-xcode-select --install
-brew install autoconf autoconf-archive automake ccache cmake libtool nasm ninja pkg-config
+brew install autoconf autoconf-archive automake ccache cmake libtool make nasm ninja pkg-config
 ```
 
-If you wish to use clang from homebrew instead:
+If you wish to build with clang from homebrew instead of the one of Xcode:
 ```
-brew install llvm@21
-```
-
-If you also plan to use the Qt UI on macOS:
-```
-brew install qt
+brew install llvm@22
 ```
 
 > [!NOTE]
@@ -206,15 +181,14 @@ In a VS command prompt build using ladybird.py:
 py Meta\ladybird.py build
 ```
 
-### Android:
-
-On a Unix-like platform, install the prerequisites for that platform and then see the [Android Studio guide](EditorConfiguration/AndroidStudioConfiguration.md).
-Or, download a version of Gradle >= 8.0.0, and run the ``gradlew`` program in ``UI/Android``
+Windows gives the browser no console, so one that is started directly prints nothing to the terminal it was started
+from. `ladybird.py run` has it print there by setting `LADYBIRD_ATTACH_CONSOLE` for it. To see the output of a browser
+that is started another way, set that variable as well, or redirect the output to a file or a pipe.
 
 ### FreeBSD
 
 ```
-pkg install autoconf-archive automake autoconf bash cmake ccache curl gmake gn libdrm libtool libxcb libxkbcommon libX11 libXrender libXi nasm ninja patchelf pkgconf python3 qt6-base tar unzip zip
+pkg install autoconf-archive automake autoconf bash cmake ccache curl gmake gn libdrm libtool libxcb libxkbcommon libX11 libXrender libXi nasm ninja patchelf pkgconf pulseaudio python3 qt6-base qt6-positioning tar unzip zip
 ```
 > [!NOTE]
 > `zip`, `unzip`, and `tar` are required by the vcpkg bootstrap step. If any of these are missing,
@@ -253,22 +227,21 @@ Note that debug symbols are available in both Release and Debug builds.
 If you want to run other applications, such as the JS REPL or the WebAssembly REPL, specify an executable with
 `./Meta/ladybird.py run <executable_name>`.
 
-### The User Interfaces
-
-Ladybird will be built with one of the following browser frontends, depending on the platform:
-* [AppKit](https://developer.apple.com/documentation/appkit?language=objc) - The native UI on macOS.
-* [Qt](https://doc.qt.io/qt-6/) - The UI used on all other platforms.
-* [Android UI](https://developer.android.com/develop/ui) - The native UI on Android.
-
-You can pick the UI using the `LADYBIRD_GUI_FRAMEWORK` option, or the `--gui` argument to ladybird.py.
-For example, to force building with the Qt UI:
+To launch an existing binary without configuring, preparing dependencies, or building, use `--no-build`:
 
 ```bash
-# From /path/to/ladybird
-cmake --preset Release -DLADYBIRD_GUI_FRAMEWORK=Qt
-# Or
-./Meta/ladybird.py run --gui=Qt
+./Meta/ladybird.py run --no-build
+./Meta/ladybird.py run --no-build js --evaluate 'console.log(1 + 1)'
+./Meta/ladybird.py run --no-build --preset Debug js
 ```
+
+Put `--no-build` before the executable name; arguments after the name are passed to the executable.
+The command uses the selected preset's existing build and retains the usual runtime environment,
+including sanitizer options. It does not update the binary or change its build configuration.
+
+### The User Interfaces
+
+Ladybird is built with a [Qt](https://doc.qt.io/qt-6/) browser frontend on all platforms.
 
 ### Build error messages you may encounter
 
@@ -307,6 +280,15 @@ icons, fonts, and other theming information. These files are copied into the bui
 special CMake rules. The expected location of resource files can be tweaked by packagers using
 the standard CMAKE_INSTALL_DATADIR variable. CMAKE_INSTALL_DATADIR is expected to be a path relative
 to CMAKE_INSTALL_PREFIX. If it is not, things will break.
+
+PDF viewing also requires the PDF.js distribution. The vcpkg port and Flatpak module provide it.
+For other builds, use the version pinned in `vcpkg.json` and apply
+[`0001-ladybird-embed.patch`](../Meta/CMake/vcpkg/overlay-ports/pdfjs/0001-ladybird-embed.patch).
+Install the patched distribution under `<prefix>/share/pdfjs` and add that prefix to `CMAKE_PREFIX_PATH`,
+or set `PDFJS_DIR` directly to the directory containing `build/pdf.mjs` and `web/`.
+If PDF.js is unavailable, PDF-dependent tests are skipped. In a build configured with PDF.js, the JBIG2
+test checks that its Wasm decoder is present and valid, and renders an image with both Wasm enabled and
+the JavaScript fallback forced.
 
 ### Custom CMake build directory
 
@@ -351,7 +333,7 @@ ninja -C Build/release debug-ladybird
 
 To run without ninja rule on non-macOS systems:
 ```
-./Build/release/bin/Ladybird
+./Build/release/bin/ladybird
 ```
 
 To run without ninja rule on macOS:
@@ -367,7 +349,7 @@ open -W --stdout $(tty) --stderr $(tty) ./Build/release/bin/Ladybird.app --args 
 Ladybird should be built with debug symbols first. This can be done by adding `-DCMAKE_BUILD_TYPE=Debug` to the cmake command line,
 or selecting the Build Type Debug in the CLion CMake profile.
 
-After running Ladybird as suggested above with `./Meta/ladybird.py run ladybird`, you can now in CLion use Run -> Attach to Process to connect. If debugging layout or rendering issues, filter the listing that opens for `WebContent` and attach to that.
+After running Ladybird as suggested above with `./Meta/ladybird.py run ladybird`, you can now in CLion use Run -> Attach to Process to connect. If debugging layout or rendering issues, filter the listing that opens for `ladybird-render` and attach to that.
 
 Now breakpoints, stepping and variable inspection will work.
 

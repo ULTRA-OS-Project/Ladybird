@@ -5,11 +5,11 @@
  */
 
 #include <AK/Debug.h>
+#include <AK/Mutex.h>
 #include <AK/OwnPtr.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/EventLoop.h>
 #include <LibDatabase/Database.h>
-#include <LibSync/Mutex.h>
 #include <LibWebView/AutocompleteRanker.h>
 #include <LibWebView/AutocompleteService.h>
 #include <LibWebView/HistoryStore.h>
@@ -28,7 +28,7 @@ AutocompleteService::AutocompleteService(Core::EventLoop& main_event_loop, Optio
 AutocompleteService::~AutocompleteService()
 {
     {
-        Sync::MutexLocker locker(m_worker_mutex);
+        MutexLocker locker(m_worker_mutex);
         m_stopping = true;
         m_pending_queries.clear();
         if (m_interruptible_database)
@@ -53,15 +53,15 @@ void AutocompleteService::unregister_client(ClientID client_id)
     m_clients.remove(client_id);
 }
 
-void AutocompleteService::query(ClientID client_id, AutocompleteQueryID query_id, String input, size_t max_suggestions)
+void AutocompleteService::query(ClientID client_id, AutocompleteQueryID query_id, String input, size_t max_suggestions, Vector<AutocompleteSuggestion> additional_suggestions)
 {
     auto client = m_clients.find(client_id);
     if (client == m_clients.end())
         return;
     client->value->active_query_id = query_id;
 
-    Query query { client_id, query_id, move(input), max_suggestions };
-    Sync::MutexLocker locker(m_worker_mutex);
+    Query query { client_id, query_id, move(input), max_suggestions, move(additional_suggestions) };
+    MutexLocker locker(m_worker_mutex);
     m_active_queries.set(client_id, query);
     m_pending_queries.remove_all_matching([&](auto const& query) {
         return query.client_id == client_id;
@@ -77,7 +77,7 @@ void AutocompleteService::cancel(ClientID client_id)
     if (auto client = m_clients.find(client_id); client != m_clients.end())
         client->value->active_query_id = {};
 
-    Sync::MutexLocker locker(m_worker_mutex);
+    MutexLocker locker(m_worker_mutex);
     m_active_queries.remove(client_id);
     m_pending_queries.remove_all_matching([&](auto const& query) {
         return query.client_id == client_id;
@@ -86,30 +86,16 @@ void AutocompleteService::cancel(ClientID client_id)
         m_interruptible_database->interrupt();
 }
 
-void AutocompleteService::update_bookmarks(Vector<AutocompleteBookmark> bookmarks)
-{
-    Sync::MutexLocker locker(m_worker_mutex);
-    m_pending_bookmarks = move(bookmarks);
-
-    for (auto const& active_query : m_active_queries) {
-        m_pending_queries.remove_all_matching([&](auto const& query) {
-            return query.client_id == active_query.key;
-        });
-        m_pending_queries.append(active_query.value);
-    }
-    m_worker_condition.signal();
-}
-
 void AutocompleteService::record_engagement(OmniboxEngagement engagement)
 {
-    Sync::MutexLocker locker(m_worker_mutex);
+    MutexLocker locker(m_worker_mutex);
     m_pending_engagements.append(move(engagement));
     m_worker_condition.signal();
 }
 
 bool AutocompleteService::query_is_current(Query const& query)
 {
-    Sync::MutexLocker locker(m_worker_mutex);
+    MutexLocker locker(m_worker_mutex);
     if (m_stopping)
         return false;
     auto active_query = m_active_queries.find(query.client_id);
@@ -138,40 +124,33 @@ intptr_t AutocompleteService::worker_main(Optional<ByteString> history_database_
     if (!history_store)
         history_store = HistoryStore::create();
 
-    Vector<AutocompleteBookmark> bookmarks;
-
     while (true) {
         Optional<Query> query;
-        Optional<Vector<AutocompleteBookmark>> bookmark_update;
         Vector<OmniboxEngagement> engagements;
         {
-            Sync::MutexLocker locker(m_worker_mutex);
+            MutexLocker locker(m_worker_mutex);
             m_worker_condition.wait_while([&] {
-                return !m_stopping && m_pending_queries.is_empty() && !m_pending_bookmarks.has_value() && m_pending_engagements.is_empty();
+                return !m_stopping && m_pending_queries.is_empty() && m_pending_engagements.is_empty();
             });
             if (m_stopping && m_pending_engagements.is_empty())
                 return 0;
-            if (!m_stopping && m_pending_bookmarks.has_value())
-                bookmark_update = m_pending_bookmarks.release_value();
             if (!m_stopping && !m_pending_queries.is_empty())
                 query = m_pending_queries.take_first();
             engagements = move(m_pending_engagements);
         }
 
-        if (bookmark_update.has_value())
-            bookmarks = bookmark_update.release_value();
         for (auto const& engagement : engagements)
             history_store->record_omnibox_engagement(engagement, engagement.used_at);
         if (!query.has_value())
             continue;
 
         {
-            Sync::MutexLocker locker(m_worker_mutex);
+            MutexLocker locker(m_worker_mutex);
             m_running_query_client_id = query->client_id;
             m_interruptible_database = database.ptr();
         }
         ScopeGuard clear_running_query = [&] {
-            Sync::MutexLocker locker(m_worker_mutex);
+            MutexLocker locker(m_worker_mutex);
             m_running_query_client_id = {};
             m_interruptible_database = nullptr;
         };
@@ -179,16 +158,14 @@ intptr_t AutocompleteService::worker_main(Optional<ByteString> history_database_
         if (!query_is_current(*query))
             continue;
 
-        auto preliminary_limit = max(query->max_suggestions * 4, 32uz);
+        auto preliminary_limit = autocomplete_preliminary_limit(query->max_suggestions);
         auto history_entries = history_store->autocomplete_entries(query->input, preliminary_limit);
         if (!query_is_current(*query))
             continue;
         auto suggestions = rank_history_suggestions(query->input, move(history_entries), preliminary_limit);
         if (!query_is_current(*query))
             continue;
-        suggestions.extend(rank_bookmark_suggestions(query->input, bookmarks, preliminary_limit));
-        if (!query_is_current(*query))
-            continue;
+        suggestions.extend(query->additional_suggestions);
         auto engagements_for_query = history_store->omnibox_engagements(query->input, 200);
         if (!query_is_current(*query))
             continue;

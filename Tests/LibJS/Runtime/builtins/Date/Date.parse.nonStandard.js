@@ -188,6 +188,8 @@ test("canonical format: Date.toString", () => {
 test("canonical format: Date.toUTCString", () => {
     expect("1999-12-08T08:00:00.000Z").toBe(new Date("Wed, 08 Dec 1999 08:00:00 GMT").toISOString());
     expect("1999-12-08T08:00:00.000Z").toBe(new Date("Thu, 08 Dec 1999 08:00:00 GMT").toISOString()); // Wrong weekday is ignored
+    expect("2000-01-01T00:00:00.000Z").toBe(new Date("Sat, 01 Jan 2000 00:00:0 GMT").toISOString());
+    expect("2000-01-01T01:02:03.000Z").toBe(new Date("Sat, 01 Jan 2000 1:2:3 GMT").toISOString());
 });
 
 test("ambiguous date: 1 number", () => {
@@ -326,10 +328,11 @@ test("ambiguous date: 3 numbers", () => {
 
     expect(Date.parse("40 18 10")).toBeNaN(); // YDM fails
 
-    expect(Date.parse("7 8 9 Feb")).toBeNaN(); // Introducing an explicit month fails (too many numbers).
-    expect(Date.parse("7 8 Feb 9")).toBeNaN();
-    expect(Date.parse("7 Feb 8 9")).toBeNaN();
-    expect(Date.parse("Feb 7 8 9")).toBeNaN();
+    // With an explicit month, the first two numbers are the day and the year, and the third is ignored.
+    expect("2008-02-07T08:00:00.000Z").toBe(new Date("7 8 9 Feb").toISOString());
+    expect("2008-02-07T08:00:00.000Z").toBe(new Date("7 8 Feb 9").toISOString());
+    expect("2008-02-07T08:00:00.000Z").toBe(new Date("7 Feb 8 9").toISOString());
+    expect("2008-02-07T08:00:00.000Z").toBe(new Date("Feb 7 8 9").toISOString());
 
     expect(Date.parse("0 0")).toBeNaN(); // YM with M=0
     expect(Date.parse("2000 0")).toBeNaN();
@@ -415,6 +418,9 @@ test("time with colon", () => {
 
     expect("2048-12-24T09:23:00.000Z").toBe(new Date("12/24/2048 1:23").toISOString());
     expect("2048-12-24T09:23:45.000Z").toBe(new Date("12/24/2048 1:23:45").toISOString());
+    expect("2048-12-24T09:02:00.000Z").toBe(new Date("12/24/2048 1:2").toISOString()); // Single-digit minutes and seconds.
+    expect("2048-12-24T09:23:04.000Z").toBe(new Date("12/24/2048 1:23:4").toISOString());
+    expect("2048-12-24T09:02:03.000Z").toBe(new Date("12/24/2048 1:2:3").toISOString());
     expect("2048-12-24T09:23:45.600Z").toBe(new Date("12/24/2048 1:23:45.6").toISOString());
     expect("2048-12-24T09:23:45.670Z").toBe(new Date("12/24/2048 1:23:45.67").toISOString());
     expect("2048-12-24T09:23:45.678Z").toBe(new Date("12/24/2048 1:23:45.678").toISOString());
@@ -442,8 +448,6 @@ test("time with colon", () => {
 
     expect(Date.parse("12/24/2048 1")).toBeNaN(); // Bare hours fail. At a minimum, time needs a colon ':'.
     expect(Date.parse("12/24/2048 01")).toBeNaN();
-    expect(Date.parse("12/24/2048 1:2")).toBeNaN(); // Two digits needed for minutes.
-    expect(Date.parse("12/24/2048 1:23:4")).toBeNaN(); // Two digits needed for seconds
 
     expect(Date.parse("12/24/2048 24:01")).toBeNaN(); // '24' hour needs 0 min 0 sec
     expect(Date.parse("12/24/2048 24:01:00")).toBeNaN();
@@ -459,6 +463,7 @@ test("time with colon", () => {
 
     // Time before date.
     expect("2048-12-24T09:23:00.000Z").toBe(new Date("1:23 12/24/2048").toISOString());
+    expect("2048-12-24T09:02:03.000Z").toBe(new Date("1:2:3 12/24/2048").toISOString());
     expect("2048-12-24T21:23:00.000Z").toBe(new Date("1:23PM 12/24/2048").toISOString());
     expect("2048-12-24T09:23:45.000Z").toBe(new Date("1:23:45 12/24/2048").toISOString());
     expect("2048-12-24T09:23:45.678Z").toBe(new Date("1:23:45.678 12/24/2048").toISOString());
@@ -633,7 +638,7 @@ test("weekdays", () => {
 });
 
 test("timezone name", () => {
-    // Compatible with Chrome and Firefox. Anything that is not a closing bracket following an open bracket is ignored.
+    // Compatible with Chrome and Firefox. Anything up to the bracket that closes an open bracket is ignored.
     const originalTimeZone = setTimeZone("America/Vancouver");
 
     expect("2020-12-05T20:23:00.000Z").toBe(new Date("Thu Dec 5 2020 12:23 -0800 (America/Vancouver)").toISOString());
@@ -643,6 +648,13 @@ test("timezone name", () => {
         new Date(
             "Thu Dec 5 2020 12:23 -0800 (Whatever alpha 123 numerics or punctuation $# ({}[] works )"
         ).toISOString()
+    );
+
+    expect("2020-12-05T20:23:00.000Z").toBe(
+        new Date("Thu Dec 5 2020 12:23 -0800 (Pacific (Standard) Time)").toISOString()
+    );
+    expect("2020-12-05T20:23:00.000Z").toBe(
+        new Date("Thu Dec 5 (Pacific (Standard) Time) 2020 12:23 -0800").toISOString()
     );
 
     expect(Date.parse("Mon Dec Tue 5 Wed 2024 (Cannot close a bracket ) twice)")).toBeNaN();
@@ -707,4 +719,28 @@ test("non-ASCII input", () => {
     expect(Date.parse("Jan 01 2024 12:34\u00a0PM")).toBeNaN();
     expect(Date.parse("Jan 01 2024 GMT\u00a0")).toBeNaN();
     expect(Date.parse("Jan 01 2024 (UTC)\u00a0")).toBeNaN();
+
+    // A time zone name may hold any character.
+    expect("2026-12-01T10:00:00.000Z").toBe(
+        new Date("Tue Dec 01 2026 12:00:00 GMT+0200 (Itä-Euroopan normaaliaika)").toISOString()
+    );
+
+    // A narrow no-break space separates date components as a space does.
+    expect(Date.parse("12/1/2026, 3:45:00\u202fPM")).toBe(Date.parse("12/1/2026, 3:45:00 PM"));
+    expect(Date.parse("Dec\u202f1\u202f2026")).toBe(Date.parse("Dec 1 2026"));
+});
+
+test("named month followed by three numbers", () => {
+    const originalTimeZone = setTimeZone("UTC");
+
+    // The first two numbers are the day and the year, and the third is ignored.
+    expect("2022-11-16T00:00:00.000Z").toBe(new Date("November 16-22, 2026").toISOString());
+    expect("2022-11-16T00:00:00.000Z").toBe(new Date("Nov 16 22 2026").toISOString());
+    expect("2022-11-16T00:00:00.000Z").toBe(new Date("16 November 22 2026").toISOString());
+    expect("2022-11-16T10:00:00.000Z").toBe(new Date("Nov 16 22 2026 10:00").toISOString());
+    expect("2040-11-22T00:00:00.000Z").toBe(new Date("Nov 40 22 2026").toISOString());
+
+    expect(Date.parse("Nov 1 2 3 4")).toBeNaN();
+
+    setTimeZone(originalTimeZone);
 });

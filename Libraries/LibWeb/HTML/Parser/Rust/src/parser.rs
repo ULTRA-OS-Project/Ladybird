@@ -5,11 +5,26 @@
  */
 
 use crate::RustFfiTokenizerHandle;
+use crate::code_units::CodeUnits;
+use crate::code_units::InputRun;
+use crate::code_units::RustFfiHtmlUtf16View;
+use crate::code_units::contains_non_whitespace;
+use crate::known_names::attribute_name;
+use crate::known_names::tag_id;
+use crate::known_names::tag_name;
+use crate::token::AttributeList;
+use crate::token::HtmlName;
+use crate::token::KnownName;
+use crate::token::TagId;
+use crate::token::TagSet;
 use crate::token::Token;
 use crate::token::TokenPayload;
 use crate::token::TokenType;
+use crate::token::tag_set;
 use crate::tokenizer::HtmlTokenizer;
 use crate::tokenizer::State;
+use ak::Utf16View;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ops::DerefMut;
@@ -78,19 +93,15 @@ pub enum RustFfiHtmlAttributeNamespace {
 
 #[repr(C)]
 pub struct RustFfiHtmlParserAttribute {
-    pub local_name_ptr: *const u16,
-    pub local_name_len: usize,
-    pub prefix_ptr: *const u16,
-    pub prefix_len: usize,
+    pub local_name: usize,
+    pub prefix: RustFfiHtmlUtf16View,
     pub namespace_: RustFfiHtmlAttributeNamespace,
-    pub value_ptr: *const u16,
-    pub value_len: usize,
+    pub value: RustFfiHtmlUtf16View,
 }
 
 #[repr(C)]
 pub struct RustFfiHtmlParserContextAttribute {
-    pub local_name_ptr: *const u16,
-    pub local_name_len: usize,
+    pub local_name: usize,
     pub prefix_ptr: *const u16,
     pub prefix_len: usize,
     pub namespace_: RustFfiHtmlAttributeNamespace,
@@ -102,34 +113,32 @@ unsafe extern "C" {
     fn ladybird_html_parser_document_node(parser: *mut c_void) -> usize;
     fn ladybird_html_parser_document_html_element(parser: *mut c_void) -> usize;
     fn ladybird_html_parser_set_document_quirks_mode(parser: *mut c_void, mode: RustFfiHtmlQuirksMode);
+    fn ladybird_html_parser_document_is_iframe_srcdoc_document(parser: *mut c_void) -> bool;
     fn ladybird_html_parser_log_parse_error(parser: *mut c_void, message_ptr: *const u8, message_len: usize);
     fn ladybird_html_parser_stop_parsing(parser: *mut c_void);
     fn ladybird_html_parser_parse_errors_enabled() -> bool;
     fn ladybird_html_parser_visit_node(visitor: *mut c_void, node: usize);
     fn ladybird_html_parser_create_document_type(
         parser: *mut c_void,
-        name_ptr: *const u16,
-        name_len: usize,
-        public_id_ptr: *const u16,
-        public_id_len: usize,
-        system_id_ptr: *const u16,
-        system_id_len: usize,
+        name: RustFfiHtmlUtf16View,
+        public_id: RustFfiHtmlUtf16View,
+        system_id: RustFfiHtmlUtf16View,
     ) -> usize;
-    fn ladybird_html_parser_create_comment(parser: *mut c_void, data_ptr: *const u16, data_len: usize) -> usize;
-    fn ladybird_html_parser_insert_text(parent: usize, offset: usize, data_ptr: *const u16, data_len: usize);
+    fn ladybird_html_parser_create_comment(parser: *mut c_void, data: RustFfiHtmlUtf16View) -> usize;
+    fn ladybird_html_parser_insert_text(parent: usize, offset: usize, text: RustFfiHtmlUtf16View, is_ascii: bool);
     fn ladybird_html_parser_add_missing_attribute(
+        parser: *mut c_void,
         element: usize,
-        local_name_ptr: *const u16,
-        local_name_len: usize,
-        value_ptr: *const u16,
-        value_len: usize,
+        local_name: usize,
+        value: RustFfiHtmlUtf16View,
     );
     fn ladybird_html_parser_remove_node(node: usize);
     fn ladybird_html_parser_handle_element_popped(element: usize);
-    fn ladybird_html_parser_prepare_svg_script(parser: *mut c_void, element: usize, source_line_number: usize);
     fn ladybird_html_parser_set_script_source_line(parser: *mut c_void, element: usize, source_line_number: usize);
     fn ladybird_html_parser_mark_script_already_started(parser: *mut c_void, element: usize);
+    fn ladybird_html_parser_process_meta_element(parser: *mut c_void, element: usize);
     fn ladybird_html_parser_parent_node(node: usize) -> usize;
+    fn ladybird_html_parser_element_cannot_be_inserted(target_parent: usize, element: usize) -> bool;
     fn ladybird_html_parser_node_index(node: usize) -> usize;
     fn ladybird_html_parser_create_element(
         parser: *mut c_void,
@@ -137,13 +146,12 @@ unsafe extern "C" {
         namespace_: RustFfiHtmlNamespace,
         namespace_uri_ptr: *const u16,
         namespace_uri_len: usize,
-        local_name_ptr: *const u16,
-        local_name_len: usize,
+        local_name: usize,
         attributes: *const RustFfiHtmlParserAttribute,
         attribute_count: usize,
         had_duplicate_attribute: bool,
         form_element: usize,
-        has_template_element_on_stack: bool,
+        parsing_template_contents: bool,
     ) -> usize;
     fn ladybird_html_parser_append_child(parent: usize, child: usize);
     fn ladybird_html_parser_insert_node(
@@ -152,6 +160,7 @@ unsafe extern "C" {
         child: usize,
         queue_custom_element_reactions: bool,
     );
+    fn ladybird_html_parser_reinsert_last_node(parent: usize, offset: usize, last_node: usize);
     fn ladybird_html_parser_move_all_children(from: usize, to: usize);
     fn ladybird_html_parser_template_content(element: usize) -> usize;
     fn ladybird_html_parser_attach_declarative_shadow_root(
@@ -165,11 +174,39 @@ unsafe extern "C" {
     ) -> usize;
     fn ladybird_html_parser_set_template_content(element: usize, content: usize);
     fn ladybird_html_parser_is_shadow_host(node: usize) -> bool;
+    fn ladybird_html_parser_sanitizer_action(parser: *mut c_void, element: usize) -> u8;
+    fn ladybird_html_parser_child_at_index(parent: usize, index: usize) -> usize;
+    fn ladybird_html_parser_declarative_shadow_root_attributes(element: usize) -> u32;
+    fn ladybird_html_parser_set_script_text_from_parser(element: usize);
+}
+
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#sanitizer-action
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SanitizerAction {
+    Keep,
+    Remove,
+    ReplaceWithChildren,
+}
+
+// NB: Bit flags returned by ladybird_html_parser_declarative_shadow_root_attributes().
+const SHADOW_ROOT_MODE_OPEN: u32 = 1;
+const SHADOW_ROOT_MODE_CLOSED: u32 = 1 << 1;
+const SHADOW_ROOT_DELEGATES_FOCUS: u32 = 1 << 2;
+const SHADOW_ROOT_SERIALIZABLE: u32 = 1 << 3;
+const SHADOW_ROOT_SLOT_ASSIGNMENT_MANUAL: u32 = 1 << 4;
+const SHADOW_ROOT_CLONABLE: u32 = 1 << 5;
+const SHADOW_ROOT_CUSTOM_ELEMENT_REGISTRY: u32 = 1 << 6;
+
+// NB: An insertion location whose reference child is stored as a node, so that it stays valid while nodes are inserted
+//     before it. A null reference child is represented by 0.
+#[derive(Clone, Copy, Debug)]
+struct RedirectedInsertionLocation {
+    parent: usize,
+    reference_child: usize,
 }
 
 /// Opaque handle for the Rust HTML parser, passed across the FFI boundary.
 pub struct RustFfiHtmlParserHandle {
-    run_count: u64,
     state: ParserState,
 }
 
@@ -200,20 +237,78 @@ enum InsertionMode {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct OwnedAttribute {
-    local_name: String,
-    prefix: Option<String>,
+    local_name: HtmlName,
+    prefix: Option<CodeUnits>,
     namespace_: RustFfiHtmlAttributeNamespace,
-    value: String,
+    value: CodeUnits,
+}
+
+/// The attributes a tag token had, kept for as long as an element made of it can be made again. Every copy shares
+/// them, and a tag without attributes keeps nothing.
+#[derive(Clone, Debug, Default)]
+struct OwnedAttributes(Option<std::rc::Rc<[OwnedAttribute]>>);
+
+impl From<Vec<OwnedAttribute>> for OwnedAttributes {
+    fn from(attributes: Vec<OwnedAttribute>) -> Self {
+        Self((!attributes.is_empty()).then(|| attributes.into()))
+    }
+}
+
+impl std::ops::Deref for OwnedAttributes {
+    type Target = [OwnedAttribute];
+
+    fn deref(&self) -> &[OwnedAttribute] {
+        self.0.as_deref().unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug)]
 struct StackNode {
     handle: usize,
-    local_name: String,
+    local_name: HtmlName,
     namespace_: RustFfiHtmlNamespace,
-    namespace_uri: Option<String>,
-    attributes: Vec<OwnedAttribute>,
+    namespace_uri: Option<Vec<u16>>,
+    attributes: OwnedAttributes,
     template_content: Option<usize>,
+}
+
+fn requires_element_popped_callback(node: &StackNode) -> bool {
+    node.local_name == tag_name!("style")
+        || (node.namespace_ == RustFfiHtmlNamespace::Html && node.local_name == tag_name!("option"))
+}
+
+trait HtmlNameMatcher {
+    fn matches(&self, name: &HtmlName) -> bool;
+}
+
+impl HtmlNameMatcher for str {
+    fn matches(&self, name: &HtmlName) -> bool {
+        name.equals(self)
+    }
+}
+
+impl HtmlNameMatcher for &str {
+    fn matches(&self, name: &HtmlName) -> bool {
+        name.equals(self)
+    }
+}
+
+impl HtmlNameMatcher for HtmlName {
+    fn matches(&self, name: &HtmlName) -> bool {
+        self == name
+    }
+}
+
+impl HtmlNameMatcher for &HtmlName {
+    fn matches(&self, name: &HtmlName) -> bool {
+        *self == name
+    }
+}
+
+impl HtmlNameMatcher for KnownName {
+    fn matches(&self, name: &HtmlName) -> bool {
+        name == self
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -236,8 +331,8 @@ struct FragmentParsingContext {
 #[derive(Clone, Debug)]
 struct ActiveFormattingElement {
     handle: usize,
-    local_name: String,
-    attributes: Vec<OwnedAttribute>,
+    local_name: HtmlName,
+    attributes: OwnedAttributes,
     is_marker: bool,
 }
 
@@ -314,14 +409,23 @@ struct ParserState {
     allow_declarative_shadow_roots: bool,
     scripting_enabled: bool,
     next_line_feed_can_be_ignored: bool,
-    pending_text: String,
-    pending_table_text: String,
+    pending_text: PendingText,
+    attribute_buffers: AttributeBuffers,
+    pending_table_text: Vec<u32>,
     pending_table_text_contains_non_whitespace: bool,
     pending_script: Option<usize>,
     pending_svg_script: Option<usize>,
     parser_pause_requested: bool,
     foster_parenting_enabled: bool,
     frameset_ok: bool,
+    // https://html.spec.whatwg.org/multipage/parsing.html#parser-sanitizer-configuration
+    // NB: The configuration itself lives on the C++ side. These record whether it is non-null and whether it allows
+    //     comments.
+    sanitizing: bool,
+    sanitizer_allows_comments: bool,
+    // https://html.spec.whatwg.org/multipage/parsing.html#insertion-target-redirection-map
+    // NB: The entry for the root element of the HTML fragment parsing algorithm is represented by root_insertion_target.
+    insertion_target_redirection_map: HashMap<usize, RedirectedInsertionLocation>,
 }
 
 impl ParserState {
@@ -341,14 +445,18 @@ impl ParserState {
             allow_declarative_shadow_roots: false,
             scripting_enabled: true,
             next_line_feed_can_be_ignored: false,
-            pending_text: String::new(),
-            pending_table_text: String::new(),
+            pending_text: PendingText::default(),
+            attribute_buffers: AttributeBuffers::default(),
+            pending_table_text: Vec::new(),
             pending_table_text_contains_non_whitespace: false,
             pending_script: None,
             pending_svg_script: None,
             parser_pause_requested: false,
             foster_parenting_enabled: false,
             frameset_ok: true,
+            sanitizing: false,
+            sanitizer_allows_comments: false,
+            insertion_target_redirection_map: HashMap::new(),
         }
     }
 
@@ -366,25 +474,27 @@ impl ParserState {
         // 13. Set up the HTML parser's stack of open elements so that it contains just the single element root.
         self.stack_of_open_elements.push(StackNode {
             handle: fragment_context.root,
-            local_name: "html".to_string(),
+            local_name: HtmlName::from_utf8("html"),
             namespace_: RustFfiHtmlNamespace::Html,
             namespace_uri: None,
-            attributes: Vec::new(),
+            attributes: OwnedAttributes::default(),
             template_content: None,
         });
         if fragment_context.form_element != 0 {
             self.form_element = Some(fragment_context.form_element);
         }
-        // 14. If context is a template element, then push "in template" onto the stack of template insertion modes
+        // 16. If context is a template element, then push "in template" onto the stack of template insertion modes
         //     so that it is the new current template insertion mode.
-        if context_namespace == RustFfiHtmlNamespace::Html && context_local_name == "template" {
+        if context_namespace == RustFfiHtmlNamespace::Html && context_local_name == tag_name!("template") {
             self.stack_of_template_insertion_modes.push(InsertionMode::InTemplate);
         }
-        // 15. Create a start tag token whose name is the local name of context and whose attributes are the attributes
+        // 17. Create a start tag token whose name is the local name of context and whose attributes are the attributes
         //     of context.
-        // The synthetic context token is represented by ParserState::context_element.
+        //     Let this start tag token be the start tag token of context; e.g. for the purposes of determining if it is
+        //     an HTML integration point.
+        // NB: The synthetic context token is represented by ParserState::context_element.
 
-        // 16. Reset the parser's insertion mode appropriately.
+        // 18. Reset the parser's insertion mode appropriately.
         self.reset_the_insertion_mode_appropriately();
         self.original_insertion_mode = self.insertion_mode;
     }
@@ -409,6 +519,11 @@ impl ParserState {
         }
         visit_node(visitor, self.pending_script.unwrap_or(0));
         visit_node(visitor, self.pending_svg_script.unwrap_or(0));
+        for (element, location) in &self.insertion_target_redirection_map {
+            visit_node(visitor, *element);
+            visit_node(visitor, location.parent);
+            visit_node(visitor, location.reference_child);
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#reset-the-insertion-mode-appropriately
@@ -429,37 +544,40 @@ impl ParserState {
             };
 
             if node.namespace_ == RustFfiHtmlNamespace::Html {
-                if !last && matches!(node.local_name.as_str(), "td" | "th") {
+                if !last && node.local_name.is_one_of(&[tag_name!("td"), tag_name!("th")]) {
                     self.insertion_mode = InsertionMode::InCell;
                     return;
                 }
 
-                if node.local_name == "tr" {
+                if node.local_name == tag_name!("tr") {
                     self.insertion_mode = InsertionMode::InRow;
                     return;
                 }
 
-                if matches!(node.local_name.as_str(), "tbody" | "thead" | "tfoot") {
+                if node
+                    .local_name
+                    .is_one_of(&[tag_name!("tbody"), tag_name!("thead"), tag_name!("tfoot")])
+                {
                     self.insertion_mode = InsertionMode::InTableBody;
                     return;
                 }
 
-                if node.local_name == "caption" {
+                if node.local_name == tag_name!("caption") {
                     self.insertion_mode = InsertionMode::InCaption;
                     return;
                 }
 
-                if node.local_name == "colgroup" {
+                if node.local_name == tag_name!("colgroup") {
                     self.insertion_mode = InsertionMode::InColumnGroup;
                     return;
                 }
 
-                if node.local_name == "table" {
+                if node.local_name == tag_name!("table") {
                     self.insertion_mode = InsertionMode::InTable;
                     return;
                 }
 
-                if node.local_name == "template" {
+                if node.local_name == tag_name!("template") {
                     self.insertion_mode = self
                         .stack_of_template_insertion_modes
                         .last()
@@ -468,22 +586,22 @@ impl ParserState {
                     return;
                 }
 
-                if !last && node.local_name == "head" {
+                if !last && node.local_name == tag_name!("head") {
                     self.insertion_mode = InsertionMode::InHead;
                     return;
                 }
 
-                if node.local_name == "body" {
+                if node.local_name == tag_name!("body") {
                     self.insertion_mode = InsertionMode::InBody;
                     return;
                 }
 
-                if node.local_name == "frameset" {
+                if node.local_name == tag_name!("frameset") {
                     self.insertion_mode = InsertionMode::InFrameset;
                     return;
                 }
 
-                if node.local_name == "html" {
+                if node.local_name == tag_name!("html") {
                     if self.head_element.is_none() {
                         self.insertion_mode = InsertionMode::BeforeHead;
                     } else {
@@ -543,14 +661,24 @@ impl TreeBuilder {
         }
     }
 
-    fn next_token(&mut self, stop_at_insertion_point: bool, cdata_allowed: bool) -> Option<Token> {
+    fn next_token(&mut self, token: &mut Token, stop_at_insertion_point: bool, cdata_allowed: bool) -> bool {
         // SAFETY: TreeBuilder is only constructed with a tokenizer pointer owned by the C++
         // HTMLParser's Rust tokenizer handle, and the handle outlives each parser run.
         unsafe {
-            self.tokenizer
-                .as_mut()
-                .next_token(stop_at_insertion_point, cdata_allowed)
+            let tokenizer = self.tokenizer.as_mut();
+            if !stop_at_insertion_point && let Some(code_point) = tokenizer.try_fast_data_char() {
+                *token = Token::new_character(code_point);
+                return true;
+            }
+            tokenizer.next_token_into(token, stop_at_insertion_point, cdata_allowed)
         }
+    }
+
+    fn source_line_number_for_script_token(&mut self, token: &Token) -> usize {
+        // SAFETY: TreeBuilder is only constructed with a tokenizer pointer owned by the C++
+        // HTMLParser's Rust tokenizer handle, and the handle outlives each parser run.
+        let end_position = unsafe { self.tokenizer.as_mut().position_at(token.end_offset) };
+        end_position.line.saturating_add(1).min(usize::MAX as u64) as usize
     }
 
     fn switch_tokenizer_to(&mut self, state: State) {
@@ -560,13 +688,60 @@ impl TreeBuilder {
     }
 
     fn run(&mut self, stop_at_insertion_point: bool) {
+        // NB: The tokenizer puts every token here, and the rules below read it where it is.
+        let mut token = Token::default();
         loop {
+            if !stop_at_insertion_point
+                && !self.next_line_feed_can_be_ignored
+                && self.insertion_mode == InsertionMode::InBody
+                && self
+                    .adjusted_current_node()
+                    .is_some_and(|node| node.namespace_ == RustFfiHtmlNamespace::Html)
+            {
+                // SAFETY: TreeBuilder is only constructed with a tokenizer pointer owned by the
+                // C++ HTMLParser's Rust tokenizer handle, and the handle outlives each parser run.
+                let has_fast_data_run = unsafe { self.tokenizer.as_ref().has_fast_data_run() };
+                if has_fast_data_run {
+                    self.reconstruct_the_active_formatting_elements();
+                    // SAFETY: See above.
+                    // FIXME: Recheck the tokenizer state after reconstruction; custom element reactions can abort
+                    //        the parser, invalidating the previously available Data-state run.
+                    let run = unsafe { self.tokenizer.as_mut().try_fast_data_run().unwrap() };
+                    // SAFETY: See above.
+                    let input = unsafe { &self.tokenizer.as_ref().input };
+                    if self.frameset_ok && contains_non_whitespace(input.slice(run.range.clone())) {
+                        self.frameset_ok = false;
+                    }
+                    self.pending_text.push_input_run(run, input);
+                    continue;
+                }
+            }
+
+            // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-incdata
+            // OPTIMIZATION: Text of a script, a style element and the like is inserted a run of input at a time, which
+            //               is what "insert the token's character" does for each character of it.
+            if !stop_at_insertion_point
+                && !self.next_line_feed_can_be_ignored
+                && self.insertion_mode == InsertionMode::Text
+                && self
+                    .adjusted_current_node()
+                    .is_some_and(|node| node.namespace_ == RustFfiHtmlNamespace::Html)
+            {
+                // SAFETY: See above.
+                if let Some(run) = unsafe { self.tokenizer.as_mut().try_fast_element_text_run() } {
+                    // SAFETY: See above.
+                    let input = unsafe { &self.tokenizer.as_ref().input };
+                    self.pending_text.push_input_run(run, input);
+                    continue;
+                }
+            }
+
             let cdata_allowed = self
                 .adjusted_current_node()
                 .is_some_and(|node| node.namespace_ != RustFfiHtmlNamespace::Html);
-            let Some(token) = self.next_token(stop_at_insertion_point, cdata_allowed) else {
+            if !self.next_token(&mut token, stop_at_insertion_point, cdata_allowed) {
                 break;
-            };
+            }
             if self.next_line_feed_can_be_ignored {
                 self.next_line_feed_can_be_ignored = false;
                 if token.token_type == TokenType::Character && token.code_point == '\n' as u32 {
@@ -579,9 +754,9 @@ impl TreeBuilder {
             }
             let is_eof = token.token_type == TokenType::EndOfFile;
             if self.should_process_token_using_html_rules(&token) {
-                self.process_using_the_rules_for(self.insertion_mode, token);
+                self.process_using_the_rules_for(self.insertion_mode, &mut token);
             } else {
-                self.process_using_the_rules_for_foreign_content(token);
+                self.process_using_the_rules_for_foreign_content(&mut token);
             }
             if self.pending_script.is_some() || self.pending_svg_script.is_some() || self.parser_pause_requested {
                 break;
@@ -593,7 +768,7 @@ impl TreeBuilder {
         self.flush_character_insertions();
     }
 
-    fn process_using_the_rules_for(&mut self, mode: InsertionMode, token: Token) {
+    fn process_using_the_rules_for(&mut self, mode: InsertionMode, token: &mut Token) {
         match mode {
             InsertionMode::Initial => self.handle_initial(token),
             InsertionMode::BeforeHtml => self.handle_before_html(token),
@@ -634,7 +809,7 @@ impl TreeBuilder {
         }
 
         if is_mathml_text_integration_point(adjusted_current_node) {
-            if token.is_start_tag() && !token.is_start_tag_one_of(&["mglyph", "malignmark"]) {
+            if token.is_start_tag() && !token.is_start_tag_one_of(tag_set!["mglyph", "malignmark"]) {
                 return true;
             }
             if token.token_type == TokenType::Character {
@@ -643,8 +818,8 @@ impl TreeBuilder {
         }
 
         if adjusted_current_node.namespace_ == RustFfiHtmlNamespace::MathMl
-            && adjusted_current_node.local_name == "annotation-xml"
-            && token.is_start_tag_named("svg")
+            && adjusted_current_node.local_name == tag_name!("annotation-xml")
+            && token.is_start_tag_named(tag_id!("svg"))
         {
             return true;
         }
@@ -659,7 +834,7 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode
-    fn handle_initial(&mut self, token: Token) {
+    fn handle_initial(&mut self, token: &mut Token) {
         // -> A character token that is one of U+0009 CHARACTER TABULATION, U+000A LINE FEED (LF),
         //    U+000C FORM FEED (FF), U+000D CARRIAGE RETURN (CR), or U+0020 SPACE
         if token.is_parser_whitespace() {
@@ -685,43 +860,50 @@ impl TreeBuilder {
                 self.parse_error("unexpected DOCTYPE token");
             }
 
-            // Append a DocumentType node to the Document node, with its name set to the name given in the DOCTYPE token,
-            // or the empty string if the name was missing; its public ID set to the public identifier given in the DOCTYPE token,
-            // or the empty string if the public identifier was missing; and its system ID set to the system identifier
-            // given in the DOCTYPE token, or the empty string if the system identifier was missing.
-            let name = if doctype.missing_name {
-                ""
-            } else {
-                doctype.name.as_str()
-            };
-            let public_id = if doctype.missing_public_identifier {
-                ""
-            } else {
-                doctype.public_identifier.as_str()
-            };
-            let system_id = if doctype.missing_system_identifier {
-                ""
-            } else {
-                doctype.system_identifier.as_str()
-            };
+            // Let doctype be the result of creating a doctype given the Document node, the name given in the DOCTYPE
+            // token (or the empty string if the name was missing), the public identifier given in the DOCTYPE token
+            // (or the empty string if the public identifier was missing), and the system identifier given in the DOCTYPE
+            // token (or the empty string if the system identifier was missing). Then, if the Document node has neither
+            // a DocumentType child nor an element child, append doctype to the Document node.
+            // FIXME: Check for an existing DocumentType or element child before appending the new doctype.
+            fn present(missing: bool, string: &CodeUnits) -> Utf16View<'_> {
+                if missing {
+                    Utf16View::Latin1(&[])
+                } else {
+                    string.as_slice()
+                }
+            }
+            let name = present(doctype.missing_name, &doctype.name);
+            let public_id = present(doctype.missing_public_identifier, &doctype.public_identifier);
+            let system_id = present(doctype.missing_system_identifier, &doctype.system_identifier);
             let document_type = self.create_document_type(name, public_id, system_id);
             let document = self.document_node();
             self.append_child(document, document_type);
-            self.set_document_quirks_mode(self.which_quirks_mode(&token));
+
+            // Then, if the document is not an iframe srcdoc document, and the parser cannot change the mode flag is
+            // false, set the Document to quirks or limited-quirks mode where the DOCTYPE token calls for it.
+            if !self.document_is_iframe_srcdoc_document() {
+                self.set_document_quirks_mode(self.which_quirks_mode(token));
+            }
             self.insertion_mode = InsertionMode::BeforeHtml;
             return;
         }
 
         // -> Anything else
-        // FIXME: Expose whether the document is an iframe srcdoc document so this parse error can be conditional.
-        self.parse_error("anything else in initial insertion mode");
-        self.set_document_quirks_mode(RustFfiHtmlQuirksMode::Yes);
+        // If the document is not an iframe srcdoc document, then this is a parse error; if the parser cannot change the
+        // mode flag is false, set the Document to quirks mode.
+        if !self.document_is_iframe_srcdoc_document() {
+            self.parse_error("anything else in initial insertion mode");
+            self.set_document_quirks_mode(RustFfiHtmlQuirksMode::Yes);
+        }
+
+        // In any case, switch the insertion mode to "before html", then reprocess the token.
         self.insertion_mode = InsertionMode::BeforeHtml;
         self.process_using_the_rules_for(InsertionMode::BeforeHtml, token);
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-before-html-insertion-mode
-    fn handle_before_html(&mut self, token: Token) {
+    fn handle_before_html(&mut self, token: &mut Token) {
         // -> A DOCTYPE token
         if token.token_type == TokenType::Doctype {
             // Parse error. Ignore the token.
@@ -741,22 +923,22 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_named("html") {
+        if token.is_start_tag_named(tag_id!("html")) {
             let document = self.document_node();
-            self.insert_html_element_for_document(&token, document);
+            self.insert_html_element_for_document(token, document);
             self.insertion_mode = InsertionMode::BeforeHead;
             return;
         }
 
-        if token.is_end_tag_one_of(&["head", "body", "html", "br"]) || !token.is_end_tag() {
+        if token.is_end_tag_one_of(tag_set!["head", "body", "html", "br"]) || !token.is_end_tag() {
             let document = self.document_node();
             if let Some(html_element) = self.document_html_element() {
                 self.stack_of_open_elements.push(StackNode {
                     handle: html_element,
-                    local_name: "html".to_string(),
+                    local_name: HtmlName::from_utf8("html"),
                     namespace_: RustFfiHtmlNamespace::Html,
                     namespace_uri: None,
-                    attributes: Vec::new(),
+                    attributes: OwnedAttributes::default(),
                     template_content: None,
                 });
             } else {
@@ -775,7 +957,7 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-before-head-insertion-mode
-    fn handle_before_head(&mut self, token: Token) {
+    fn handle_before_head(&mut self, token: &mut Token) {
         // -> A character token that is one of U+0009 CHARACTER TABULATION, U+000A LINE FEED (LF),
         //    U+000C FORM FEED (FF), U+000D CARRIAGE RETURN (CR), or U+0020 SPACE
         if token.is_parser_whitespace() {
@@ -794,19 +976,19 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_named("html") {
+        if token.is_start_tag_named(tag_id!("html")) {
             self.process_using_the_rules_for(InsertionMode::InBody, token);
             return;
         }
 
-        if token.is_start_tag_named("head") {
-            let head = self.insert_html_element_for(&token);
+        if token.is_start_tag_named(tag_id!("head")) {
+            let head = self.insert_html_element_for(token);
             self.head_element = Some(head);
             self.insertion_mode = InsertionMode::InHead;
             return;
         }
 
-        if token.is_end_tag_one_of(&["head", "body", "html", "br"]) || !token.is_end_tag() {
+        if token.is_end_tag_one_of(tag_set!["head", "body", "html", "br"]) || !token.is_end_tag() {
             let head = self.insert_html_element_named("head");
             self.head_element = Some(head);
             self.insertion_mode = InsertionMode::InHead;
@@ -822,119 +1004,188 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inhead
-    fn handle_in_head(&mut self, token: Token) {
+    fn handle_in_head(&mut self, token: &mut Token) {
+        // -> A character token that is one of U+0009 CHARACTER TABULATION, U+000A LINE FEED (LF), U+000C FORM FEED (FF),
+        //    U+000D CARRIAGE RETURN (CR), or U+0020 SPACE
         if token.is_parser_whitespace() {
+            // Insert the character.
             self.insert_character(token.code_point);
             return;
         }
 
+        // -> A comment token
         if token.token_type == TokenType::Comment {
+            // Insert a comment.
             self.insert_comment(token.comment_data(), None);
             return;
         }
 
+        // FIXME: -> A processing instruction token
+        //     Insert a processing instruction.
+
+        // -> A DOCTYPE token
         if token.token_type == TokenType::Doctype {
             // Parse error. Ignore the token.
             self.parse_error("DOCTYPE token in in head insertion mode");
             return;
         }
 
-        if token.is_start_tag_named("html") {
+        // -> A start tag whose tag name is "html"
+        if token.is_start_tag_named(tag_id!("html")) {
+            // Process the token using the rules for the "in body" insertion mode.
             self.process_using_the_rules_for(InsertionMode::InBody, token);
             return;
         }
 
-        if token.is_start_tag_one_of(&["base", "basefont", "bgsound", "link", "meta"]) {
-            self.insert_html_element_for(&token);
+        // -> A start tag whose tag name is one of: "base", "basefont", "bgsound", "link"
+        if token.is_start_tag_one_of(tag_set!["base", "basefont", "bgsound", "link"]) {
+            // Insert an HTML element for the token. Immediately pop the current node off the stack of open elements.
+            self.insert_html_element_for(token);
             self.pop_current_node();
+
+            // FIXME: Acknowledge the token's self-closing flag, if it is set.
             return;
         }
 
-        if token.is_start_tag_named("title") {
+        // -> A start tag whose tag name is "meta"
+        if token.is_start_tag_named(tag_id!("meta")) {
+            // Insert an HTML element for the token. Immediately pop the current node off the stack of open elements.
+            let element = self.insert_html_element_for(token);
+            self.pop_current_node();
+
+            // FIXME: Acknowledge the token's self-closing flag, if it is set.
+
+            unsafe { ladybird_html_parser_process_meta_element(self.host, element) };
+            return;
+        }
+
+        // -> A start tag whose tag name is "title"
+        if token.is_start_tag_named(tag_id!("title")) {
+            // Follow the generic RCDATA element parsing algorithm.
             self.parse_generic_rcdata_element(token);
             return;
         }
 
-        if token.is_start_tag_one_of(&["style", "noframes"])
-            || (token.is_start_tag_named("noscript") && self.scripting_enabled)
+        // -> A start tag whose tag name is "noscript", if scripting mode is not Disabled
+        // -> A start tag whose tag name is one of: "noframes", "style"
+        if token.is_start_tag_one_of(tag_set!["style", "noframes"])
+            || (token.is_start_tag_named(tag_id!("noscript")) && self.scripting_enabled)
         {
+            // Follow the generic raw text element parsing algorithm.
             self.parse_generic_raw_text_element(token);
             return;
         }
 
-        if token.is_start_tag_named("noscript") && !self.scripting_enabled {
-            self.insert_html_element_for(&token);
+        // -> A start tag whose tag name is "noscript", if scripting mode is Disabled
+        if token.is_start_tag_named(tag_id!("noscript")) && !self.scripting_enabled {
+            // Insert an HTML element for the token.
+            self.insert_html_element_for(token);
+
+            // Switch the insertion mode to "in head noscript".
             self.insertion_mode = InsertionMode::InHeadNoscript;
             return;
         }
 
-        if token.is_start_tag_named("template") {
-            self.handle_template_start_tag(&token);
-            return;
-        }
-
-        if token.is_start_tag_named("script") {
+        // -> A start tag whose tag name is "script"
+        if token.is_start_tag_named(tag_id!("script")) {
             // Run these steps:
             //
-            // 1. Let the adjustedInsertionLocation be the appropriate place for inserting a node.
-            // 2. Create an element for the token in the HTML namespace, with the intended parent being the element in
-            //    which the adjustedInsertionLocation finds itself.
-            self.insert_html_element_for(&token);
-            // 9. Switch the tokenizer to the script data state.
+            // 1. Create an element for the token in the HTML namespace, with the intended parent being the target parent
+            //    of the appropriate place for inserting a node.
+            // 2. If the scripting mode is not Fragment, then set the element's parser document to the Document and set
+            //    its force async to false.
+            // NOTE: The Fragment scripting mode treats parser-inserted scripts as if they were not parser-inserted
+            //       (so external scripts execute asynchronously), allowing, for example, executing scripts when applying
+            //       a fragment created by createContextualFragment().
+            // NOTE: Setting force async to false ensures that, if the script is external, any document.write() calls
+            //       in the script will execute in-line, instead of blowing the document away, as would happen in most
+            //       other cases. It also prevents the script from executing until the end tag is seen.
+            // 3. If the parser's scripting mode is Inert, then set the script element's already started to true.
+            //    (fragment case)
+            // 4. If the parser was invoked via the document.write() or document.writeln() methods, then optionally set
+            //    the script element's already started to true. (For example, the user agent might use this clause to
+            //    prevent execution of cross-origin scripts inserted via document.write() under slow network conditions,
+            //    or when the page has already taken a long time to load.)
+            // 5. Insert an element at the adjusted insertion location with the newly created element.
+            // 6. Push the newly created element onto the stack of open elements so that it is the new current node.
+            // NB: Creation, configuration, insertion, and the stack push are performed by the insertion helper.
+            self.insert_html_element_for(token);
+
+            // 7. Switch the tokenizer to the script data state.
             self.switch_tokenizer_to(State::ScriptData);
-            // 10. Set the original insertion mode to the current insertion mode.
+
+            // 8. Set the original insertion mode to the current insertion mode.
             self.original_insertion_mode = self.insertion_mode;
-            // 11. Switch the insertion mode to "text".
+
+            // 9. Switch the insertion mode to "text".
             self.insertion_mode = InsertionMode::Text;
             return;
         }
 
-        if token.is_end_tag_named("head") {
+        // -> An end tag whose tag name is "head"
+        if token.is_end_tag_named(tag_id!("head")) {
+            // Pop the current node (which will be the head element) off the stack of open elements.
             self.pop_current_node();
+
+            // Switch the insertion mode to "after head".
             self.insertion_mode = InsertionMode::AfterHead;
             return;
         }
 
-        if token.is_end_tag_named("template") {
-            self.handle_template_end_tag();
-            return;
-        }
-
-        if token.is_end_tag_one_of(&["body", "html", "br"]) {
+        // -> An end tag whose tag name is one of: "body", "html", "br"
+        if token.is_end_tag_one_of(tag_set!["body", "html", "br"]) {
+            // Act as described in the "anything else" entry below.
             self.pop_current_node();
             self.insertion_mode = InsertionMode::AfterHead;
             self.process_using_the_rules_for(InsertionMode::AfterHead, token);
             return;
         }
 
-        if token.is_start_tag_named("head") || token.is_end_tag() {
+        // -> A start tag whose tag name is "template"
+        if token.is_start_tag_named(tag_id!("template")) {
+            self.handle_template_start_tag(token);
+            return;
+        }
+
+        // -> An end tag whose tag name is "template"
+        if token.is_end_tag_named(tag_id!("template")) {
+            self.handle_template_end_tag();
+            return;
+        }
+
+        // -> A start tag whose tag name is "head"
+        // -> Any other end tag
+        if token.is_start_tag_named(tag_id!("head")) || token.is_end_tag() {
             // Parse error. Ignore the token.
             self.parse_error("unexpected tag in in head insertion mode");
             return;
         }
 
+        // -> Anything else
         // Pop the current node (which will be the head element) off the stack of open elements.
         self.pop_current_node();
+
         // Switch the insertion mode to "after head".
         self.insertion_mode = InsertionMode::AfterHead;
+
         // Reprocess the token.
         self.process_using_the_rules_for(InsertionMode::AfterHead, token);
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inheadnoscript
-    fn handle_in_head_noscript(&mut self, token: Token) {
+    fn handle_in_head_noscript(&mut self, token: &mut Token) {
         if token.token_type == TokenType::Doctype {
             // Parse error. Ignore the token.
             self.parse_error("DOCTYPE token in in head noscript insertion mode");
             return;
         }
 
-        if token.is_start_tag_named("html") {
+        if token.is_start_tag_named(tag_id!("html")) {
             self.process_using_the_rules_for(InsertionMode::InBody, token);
             return;
         }
 
-        if token.is_end_tag_named("noscript") {
+        if token.is_end_tag_named(tag_id!("noscript")) {
             self.pop_current_node();
             self.insertion_mode = InsertionMode::InHead;
             return;
@@ -942,13 +1193,15 @@ impl TreeBuilder {
 
         if token.is_parser_whitespace()
             || token.token_type == TokenType::Comment
-            || token.is_start_tag_one_of(&["basefont", "bgsound", "link", "meta", "noframes", "style"])
+            || token.is_start_tag_one_of(tag_set!["basefont", "bgsound", "link", "meta", "noframes", "style"])
         {
             self.process_using_the_rules_for(InsertionMode::InHead, token);
             return;
         }
 
-        if token.is_start_tag_one_of(&["head", "noscript"]) || (token.is_end_tag() && !token.is_end_tag_named("br")) {
+        if token.is_start_tag_one_of(tag_set!["head", "noscript"])
+            || (token.is_end_tag() && !token.is_end_tag_named(tag_id!("br")))
+        {
             // Parse error. Ignore the token.
             self.parse_error("unexpected tag in in head noscript insertion mode");
             return;
@@ -966,7 +1219,7 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-after-head-insertion-mode
-    fn handle_after_head(&mut self, token: Token) {
+    fn handle_after_head(&mut self, token: &mut Token) {
         if token.is_parser_whitespace() {
             self.insert_character(token.code_point);
             return;
@@ -983,36 +1236,36 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_named("html") {
+        if token.is_start_tag_named(tag_id!("html")) {
             self.process_using_the_rules_for(InsertionMode::InBody, token);
             return;
         }
 
-        if token.is_start_tag_named("body") {
-            self.insert_html_element_for(&token);
+        if token.is_start_tag_named(tag_id!("body")) {
+            self.insert_html_element_for(token);
             self.frameset_ok = false;
             self.insertion_mode = InsertionMode::InBody;
             return;
         }
 
-        if token.is_start_tag_named("frameset") {
-            self.insert_html_element_for(&token);
+        if token.is_start_tag_named(tag_id!("frameset")) {
+            self.insert_html_element_for(token);
             self.insertion_mode = InsertionMode::InFrameset;
             return;
         }
 
-        if token.is_start_tag_one_of(&[
-            "base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "template", "title",
+        if token.is_start_tag_one_of(tag_set![
+            "base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "template", "title"
         ]) {
             // Parse error.
             self.parse_error("head-only start tag in after head insertion mode");
             if let Some(head) = self.head_element {
                 self.stack_of_open_elements.push(StackNode {
                     handle: head,
-                    local_name: "head".to_string(),
+                    local_name: HtmlName::from_utf8("head"),
                     namespace_: RustFfiHtmlNamespace::Html,
                     namespace_uri: None,
-                    attributes: Vec::new(),
+                    attributes: OwnedAttributes::default(),
                     template_content: None,
                 });
                 self.process_using_the_rules_for(InsertionMode::InHead, token);
@@ -1021,14 +1274,16 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_end_tag_named("template") {
+        if token.is_end_tag_named(tag_id!("template")) {
             self.process_using_the_rules_for(InsertionMode::InHead, token);
             return;
         }
 
         // An end tag whose tag name is one of: "body", "html", "br"
-        if token.is_end_tag_one_of(&["body", "html", "br"]) {
+        if token.is_end_tag_one_of(tag_set!["body", "html", "br"]) {
+            // Act as described in the "anything else" entry below.
             self.insert_html_element_named("body");
+            self.frameset_ok = true;
             self.insertion_mode = InsertionMode::InBody;
             self.process_using_the_rules_for(InsertionMode::InBody, token);
             return;
@@ -1036,7 +1291,7 @@ impl TreeBuilder {
 
         // A start tag whose tag name is "head"
         // Any other end tag
-        if token.is_start_tag_named("head") || token.is_end_tag() {
+        if token.is_start_tag_named(tag_id!("head")) || token.is_end_tag() {
             // Parse error. Ignore the token.
             self.parse_error("unexpected tag in after head insertion mode");
             return;
@@ -1046,6 +1301,8 @@ impl TreeBuilder {
         {
             // Insert an HTML element for a "body" start tag token with no attributes.
             self.insert_html_element_named("body");
+            // Set the frameset-ok flag to "ok".
+            self.frameset_ok = true;
             // Switch the insertion mode to "in body".
             self.insertion_mode = InsertionMode::InBody;
             // Reprocess the current token.
@@ -1054,7 +1311,7 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inbody
-    fn handle_in_body(&mut self, token: Token) {
+    fn handle_in_body(&mut self, token: &mut Token) {
         if token.token_type == TokenType::Character {
             if token.code_point == 0 {
                 // Parse error. Ignore the token.
@@ -1090,75 +1347,77 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_named("html") {
+        if token.is_start_tag_named(tag_id!("html")) {
             // Parse error.
             self.parse_error("html start tag in in body insertion mode");
 
             if !self.has_template_element_on_stack_of_open_elements() && !self.stack_of_open_elements.is_empty() {
                 let html = self.stack_of_open_elements[0].handle;
-                self.add_missing_attributes_to_element(html, &token);
+                self.add_missing_attributes_to_element(html, token);
             }
             return;
         }
 
-        if token.is_start_tag_named("body") {
+        if token.is_start_tag_named(tag_id!("body")) {
             // Parse error.
             self.parse_error("body start tag in in body insertion mode");
 
             if self.stack_of_open_elements.len() > 1
-                && self
-                    .stack_of_open_elements
-                    .get(1)
-                    .is_some_and(|node| node.local_name == "body" && node.namespace_ == RustFfiHtmlNamespace::Html)
+                && self.stack_of_open_elements.get(1).is_some_and(|node| {
+                    node.local_name == tag_name!("body") && node.namespace_ == RustFfiHtmlNamespace::Html
+                })
                 && !self.has_template_element_on_stack_of_open_elements()
             {
                 let body = self.stack_of_open_elements[1].handle;
-                self.add_missing_attributes_to_element(body, &token);
+                self.add_missing_attributes_to_element(body, token);
                 self.frameset_ok = false;
             }
             return;
         }
 
-        if token.is_start_tag_named("frameset") {
+        if token.is_start_tag_named(tag_id!("frameset")) {
             // Parse error.
             self.parse_error("frameset start tag in in body insertion mode");
 
             if self.stack_of_open_elements.len() == 1
-                || !self
-                    .stack_of_open_elements
-                    .get(1)
-                    .is_some_and(|node| node.local_name == "body" && node.namespace_ == RustFfiHtmlNamespace::Html)
+                || !self.stack_of_open_elements.get(1).is_some_and(|node| {
+                    node.local_name == tag_name!("body") && node.namespace_ == RustFfiHtmlNamespace::Html
+                })
                 || self.has_template_element_on_stack_of_open_elements()
                 || !self.frameset_ok
             {
                 return;
             }
 
+            // 1. Remove the second element on the stack of open elements from its parent node, if it has one.
+            // NB: The body element can have been removed from its parent, for example by script.
             let body = self.stack_of_open_elements[1].handle;
-            unsafe {
-                ladybird_html_parser_remove_node(body);
+            if self.parent_node(body) != 0 {
+                unsafe {
+                    ladybird_html_parser_remove_node(body);
+                }
             }
-            while self.stack_of_open_elements.len() > 1 && !self.current_node_named("html") {
+            while self.stack_of_open_elements.len() > 1 && !self.current_node_named(tag_name!("html")) {
                 self.pop_stack_node();
             }
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.insertion_mode = InsertionMode::InFrameset;
             return;
         }
 
-        if token.is_start_tag_one_of(&[
-            "base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "title",
+        if token.is_start_tag_one_of(tag_set![
+            "base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "title"
         ]) {
             self.process_using_the_rules_for(InsertionMode::InHead, token);
             return;
         }
 
-        if token.is_start_tag_named("template") {
+        if token.is_start_tag_named(tag_id!("template")) {
             self.process_using_the_rules_for(InsertionMode::InHead, token);
             return;
         }
 
-        if token.is_start_tag_one_of(&[
+        if token.is_start_tag_one_of(tag_set![
             "address",
             "article",
             "aside",
@@ -1182,102 +1441,110 @@ impl TreeBuilder {
             "search",
             "section",
             "summary",
-            "ul",
+            "ul"
         ]) {
-            if self.has_in_button_scope("p") {
+            if self.has_in_button_scope(tag_name!("p")) {
                 self.close_a_p_element();
             }
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             return;
         }
 
-        if token.is_start_tag_named("p") {
-            if self.has_in_button_scope("p") {
+        if token.is_start_tag_named(tag_id!("p")) {
+            if self.has_in_button_scope(tag_name!("p")) {
                 self.close_a_p_element();
             }
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             return;
         }
 
-        if token.is_start_tag_named("li") {
+        if token.is_start_tag_named(tag_id!("li")) {
             self.frameset_ok = false;
             for node in self.stack_of_open_elements.iter().rev() {
-                if node.local_name == "li" {
-                    self.generate_implied_end_tags_except("li");
-                    if !self.current_node_named("li") {
+                if node.local_name == tag_name!("li") {
+                    self.generate_implied_end_tags_except(tag_name!("li"));
+                    if !self.current_node_named(tag_name!("li")) {
                         self.parse_error("current node is not li before closing li start tag");
                     }
-                    self.pop_until_tag_name_has_been_popped("li");
+                    self.pop_until_tag_name_has_been_popped(tag_name!("li"));
                     break;
                 }
 
-                if is_special_tag(node) && !matches!(node.local_name.as_str(), "address" | "div" | "p") {
+                if is_special_tag(node)
+                    && !node
+                        .local_name
+                        .is_one_of(&[tag_name!("address"), tag_name!("div"), tag_name!("p")])
+                {
                     break;
                 }
             }
-            if self.has_in_button_scope("p") {
+            if self.has_in_button_scope(tag_name!("p")) {
                 self.close_a_p_element();
             }
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             return;
         }
 
-        if token.is_start_tag_one_of(&["dd", "dt"]) {
+        if token.is_start_tag_one_of(tag_set!["dd", "dt"]) {
             self.frameset_ok = false;
             for node in self.stack_of_open_elements.iter().rev() {
-                if node.local_name == "dd" || node.local_name == "dt" {
+                if node.local_name == tag_name!("dd") || node.local_name == tag_name!("dt") {
                     let tag_name = node.local_name.clone();
-                    self.generate_implied_end_tags_except(tag_name.as_str());
-                    if !self.current_node_named(tag_name.as_str()) {
+                    self.generate_implied_end_tags_except(&tag_name);
+                    if !self.current_node_named(&tag_name) {
                         self.parse_error("current node does not match definition-list item start tag");
                     }
-                    self.pop_until_tag_name_has_been_popped(tag_name.as_str());
+                    self.pop_until_tag_name_has_been_popped(&tag_name);
                     break;
                 }
 
-                if is_special_tag(node) && !matches!(node.local_name.as_str(), "address" | "div" | "p") {
+                if is_special_tag(node)
+                    && !node
+                        .local_name
+                        .is_one_of(&[tag_name!("address"), tag_name!("div"), tag_name!("p")])
+                {
                     break;
                 }
             }
-            if self.has_in_button_scope("p") {
+            if self.has_in_button_scope(tag_name!("p")) {
                 self.close_a_p_element();
             }
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             return;
         }
 
-        if token.is_start_tag_named("button") {
-            if self.has_in_button_scope("button") {
+        if token.is_start_tag_named(tag_id!("button")) {
+            if self.has_in_button_scope(tag_name!("button")) {
                 // Parse error.
                 self.parse_error("button start tag with button element in scope");
                 self.generate_implied_end_tags();
-                self.pop_until_tag_name_has_been_popped("button");
+                self.pop_until_tag_name_has_been_popped(tag_name!("button"));
             }
             self.reconstruct_the_active_formatting_elements();
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.frameset_ok = false;
             return;
         }
 
-        if token.is_start_tag_named("form") {
-            let has_template_element_on_stack = self.has_template_element_on_stack_of_open_elements();
-            if self.form_element.is_some() && !has_template_element_on_stack {
+        if token.is_start_tag_named(tag_id!("form")) {
+            let parsing_template_contents = self.parsing_template_contents();
+            if self.form_element.is_some() && !parsing_template_contents {
                 // Parse error. Ignore the token.
                 self.parse_error("form start tag with non-null form element pointer");
                 return;
             }
-            if self.has_in_button_scope("p") {
+            if self.has_in_button_scope(tag_name!("p")) {
                 self.close_a_p_element();
             }
-            let form = self.insert_html_element_for(&token);
-            if !has_template_element_on_stack {
+            let form = self.insert_html_element_for(token);
+            if !parsing_template_contents {
                 self.form_element = Some(form);
             }
             return;
         }
 
-        if token.is_end_tag_named("form") {
-            if !self.has_template_element_on_stack_of_open_elements() {
+        if token.is_end_tag_named(tag_id!("form")) {
+            if !self.parsing_template_contents() {
                 let node = self.form_element.take();
                 if let Some(node) = node {
                     if self.has_in_scope_by_handle(node) {
@@ -1297,37 +1564,37 @@ impl TreeBuilder {
                 return;
             }
 
-            if !self.has_in_scope("form") {
+            if !self.has_in_scope(tag_name!("form")) {
                 // Parse error. Ignore the token.
                 self.parse_error("form end tag without form element in scope");
                 return;
             }
             self.generate_implied_end_tags();
-            if !self.current_node_named("form") {
+            if !self.current_node_named(tag_name!("form")) {
                 self.parse_error("current node is not form element");
             }
-            self.pop_until_tag_name_has_been_popped("form");
+            self.pop_until_tag_name_has_been_popped(tag_name!("form"));
             return;
         }
 
         // An end tag whose tag name is "li"
-        if token.is_end_tag_named("li") {
-            if !self.has_in_list_item_scope("li") {
+        if token.is_end_tag_named(tag_id!("li")) {
+            if !self.has_in_list_item_scope(tag_name!("li")) {
                 // Parse error. Ignore the token.
                 self.parse_error("li end tag without li element in list item scope");
                 return;
             }
 
-            self.generate_implied_end_tags_except("li");
-            if !self.current_node_named("li") {
+            self.generate_implied_end_tags_except(tag_name!("li"));
+            if !self.current_node_named(tag_name!("li")) {
                 self.parse_error("current node is not li element");
             }
-            self.pop_until_tag_name_has_been_popped("li");
+            self.pop_until_tag_name_has_been_popped(tag_name!("li"));
             return;
         }
 
         // An end tag whose tag name is one of: "dd", "dt"
-        if token.is_end_tag_one_of(&["dd", "dt"]) {
+        if token.is_end_tag_one_of(tag_set!["dd", "dt"]) {
             if !self.has_in_scope(token.tag_name()) {
                 // Parse error. Ignore the token.
                 self.parse_error("definition-list item end tag without matching element in scope");
@@ -1342,8 +1609,8 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_one_of(&["h1", "h2", "h3", "h4", "h5", "h6"]) {
-            if self.has_in_button_scope("p") {
+        if token.is_start_tag_one_of(tag_set!["h1", "h2", "h3", "h4", "h5", "h6"]) {
+            if self.has_in_button_scope(tag_name!("p")) {
                 self.close_a_p_element();
             }
             if self.current_node_is_heading() {
@@ -1351,12 +1618,12 @@ impl TreeBuilder {
                 self.parse_error("heading start tag with heading element as current node");
                 self.pop_current_node();
             }
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             return;
         }
 
         // An end tag whose tag name is one of: "h1", "h2", "h3", "h4", "h5", "h6"
-        if token.is_end_tag_one_of(&["h1", "h2", "h3", "h4", "h5", "h6"]) {
+        if token.is_end_tag_one_of(tag_set!["h1", "h2", "h3", "h4", "h5", "h6"]) {
             if !self.has_heading_in_scope() {
                 // Parse error. Ignore the token.
                 self.parse_error("heading end tag without heading element in scope");
@@ -1371,173 +1638,163 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_one_of(&["pre", "listing"]) {
-            if self.has_in_button_scope("p") {
+        if token.is_start_tag_one_of(tag_set!["pre", "listing"]) {
+            if self.has_in_button_scope(tag_name!("p")) {
                 self.close_a_p_element();
             }
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.next_line_feed_can_be_ignored = true;
             self.frameset_ok = false;
             return;
         }
 
-        if token.is_start_tag_named("plaintext") {
-            if self.has_in_button_scope("p") {
+        if token.is_start_tag_named(tag_id!("plaintext")) {
+            if self.has_in_button_scope(tag_name!("p")) {
                 self.close_a_p_element();
             }
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.switch_tokenizer_to(State::PLAINTEXT);
             return;
         }
 
-        // A start tag whose tag name is "ruby"
-        if token.is_start_tag_named("ruby") {
-            if self.has_in_button_scope("p") {
-                self.close_a_p_element();
-            }
-            self.insert_html_element_for(&token);
-            return;
-        }
-
-        if token.is_start_tag_named("image") {
+        if token.is_start_tag_named(tag_id!("image")) {
             // Parse error. Change the token's tag name to "img" and reprocess it. (Don't ask.)
             self.parse_error("image start tag in in body insertion mode");
-            let mut token = token;
-            *token.tag_name_mut() = "img".to_string();
+            token.set_tag_name(Utf16View::Latin1(b"img"));
             self.process_using_the_rules_for(self.insertion_mode, token);
             return;
         }
 
-        if token.is_start_tag_named("table") {
-            if self.document_quirks_mode != RustFfiHtmlQuirksMode::Yes && self.has_in_button_scope("p") {
+        if token.is_start_tag_named(tag_id!("table")) {
+            if self.document_quirks_mode != RustFfiHtmlQuirksMode::Yes && self.has_in_button_scope(tag_name!("p")) {
                 self.close_a_p_element();
             }
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.frameset_ok = false;
             self.insertion_mode = InsertionMode::InTable;
             return;
         }
 
-        if token.is_start_tag_named("select") {
+        if token.is_start_tag_named(tag_id!("select")) {
             if self.parsing_fragment
                 && self.context_element.as_ref().is_some_and(|element| {
-                    element.local_name == "select" && element.namespace_ == RustFfiHtmlNamespace::Html
+                    element.local_name == tag_name!("select") && element.namespace_ == RustFfiHtmlNamespace::Html
                 })
             {
                 // Parse error. Ignore the token.
                 self.parse_error("select start tag in select fragment");
                 return;
             }
-            if self.has_in_scope("select") {
+            if self.has_in_scope(tag_name!("select")) {
                 // Parse error.
                 self.parse_error("select start tag with select element in scope");
-                self.pop_until_tag_name_has_been_popped("select");
+                self.pop_until_tag_name_has_been_popped(tag_name!("select"));
                 return;
             }
             self.reconstruct_the_active_formatting_elements();
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.frameset_ok = false;
             return;
         }
 
-        if token.is_end_tag_named("template") {
+        if token.is_end_tag_named(tag_id!("template")) {
             self.process_using_the_rules_for(InsertionMode::InHead, token);
             return;
         }
 
-        if token.is_start_tag_named("svg") {
+        if token.is_start_tag_named(tag_id!("svg")) {
             self.reconstruct_the_active_formatting_elements();
-            self.insert_foreign_element_for(&token, RustFfiHtmlNamespace::Svg, false);
+            self.insert_foreign_element_for(token, RustFfiHtmlNamespace::Svg, false);
             if token.is_self_closing() {
                 self.pop_current_node();
             }
             return;
         }
 
-        if token.is_start_tag_named("math") {
+        if token.is_start_tag_named(tag_id!("math")) {
             self.reconstruct_the_active_formatting_elements();
-            self.insert_foreign_element_for(&token, RustFfiHtmlNamespace::MathMl, false);
+            self.insert_foreign_element_for(token, RustFfiHtmlNamespace::MathMl, false);
             if token.is_self_closing() {
                 self.pop_current_node();
             }
             return;
         }
 
-        if token.is_start_tag_one_of(&[
-            "caption", "col", "colgroup", "frame", "head", "tbody", "td", "tfoot", "th", "thead", "tr",
+        if token.is_start_tag_one_of(tag_set![
+            "caption", "col", "colgroup", "frame", "head", "tbody", "td", "tfoot", "th", "thead", "tr"
         ]) {
             // Parse error. Ignore the token.
             self.parse_error("table-related start tag in in body insertion mode");
             return;
         }
 
-        if token.is_start_tag_named("option") {
-            if self.has_in_scope("select") {
-                self.generate_implied_end_tags_except("optgroup");
-                if self.has_in_scope("option") {
+        if token.is_start_tag_named(tag_id!("option")) {
+            if self.has_in_scope(tag_name!("select")) {
+                self.generate_implied_end_tags_except(tag_name!("optgroup"));
+                if self.has_in_scope(tag_name!("option")) {
                     self.parse_error("option start tag with option element in scope");
                 }
-            } else if self.current_node_named("option") {
+            } else if self.current_node_named(tag_name!("option")) {
                 self.pop_current_node();
             }
             self.reconstruct_the_active_formatting_elements();
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             return;
         }
 
-        if token.is_start_tag_named("optgroup") {
-            if self.has_in_scope("select") {
+        if token.is_start_tag_named(tag_id!("optgroup")) {
+            if self.has_in_scope(tag_name!("select")) {
                 self.generate_implied_end_tags();
-                if self.has_in_scope("option") || self.has_in_scope("optgroup") {
+                if self.has_in_scope(tag_name!("option")) || self.has_in_scope(tag_name!("optgroup")) {
                     self.parse_error("optgroup start tag with option or optgroup element in scope");
                 }
-            } else if self.current_node_named("option") {
+            } else if self.current_node_named(tag_name!("option")) {
                 self.pop_current_node();
             }
             self.reconstruct_the_active_formatting_elements();
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             return;
         }
 
         // A start tag whose tag name is one of: "rb", "rtc"
-        if token.is_start_tag_one_of(&["rb", "rtc"]) {
+        if token.is_start_tag_one_of(tag_set!["rb", "rtc"]) {
             // If the stack of open elements has a ruby element in scope, then generate implied end tags. If the current node is not now a ruby element, this is a parse error.
-            if self.has_in_scope("ruby") {
+            if self.has_in_scope(tag_name!("ruby")) {
                 self.generate_implied_end_tags();
             }
-            if !self.current_node_named("ruby") {
+            if !self.current_node_named(tag_name!("ruby")) {
                 self.parse_error("ruby child start tag without ruby as current node");
             }
 
             // Insert an HTML element for the token.
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             return;
         }
 
         // A start tag whose tag name is one of: "rp", "rt"
-        if token.is_start_tag_one_of(&["rp", "rt"]) {
+        if token.is_start_tag_one_of(tag_set!["rp", "rt"]) {
             // If the stack of open elements has a ruby element in scope, then generate implied end tags, except for rtc elements. If the current node is not now a rtc element or a ruby element, this is a parse error.
-            if self.has_in_scope("ruby") {
-                self.generate_implied_end_tags_except("rtc");
+            if self.has_in_scope(tag_name!("ruby")) {
+                self.generate_implied_end_tags_except(tag_name!("rtc"));
             }
-            if !self.current_node_named("rtc") && !self.current_node_named("ruby") {
+            if !self.current_node_named(tag_name!("rtc")) && !self.current_node_named(tag_name!("ruby")) {
                 self.parse_error("ruby text start tag without rtc or ruby as current node");
             }
 
             // Insert an HTML element for the token.
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             return;
         }
 
-        if token.is_start_tag_one_of(&["textarea"]) {
+        if token.is_start_tag_one_of(tag_set!["textarea"]) {
             self.next_line_feed_can_be_ignored = true;
             self.parse_generic_rcdata_element(token);
             self.frameset_ok = false;
             return;
         }
 
-        if token.is_start_tag_named("xmp") {
-            if self.has_in_button_scope("p") {
+        if token.is_start_tag_named(tag_id!("xmp")) {
+            if self.has_in_button_scope(tag_name!("p")) {
                 self.close_a_p_element();
             }
             self.reconstruct_the_active_formatting_elements();
@@ -1546,63 +1803,63 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_named("iframe") {
+        if token.is_start_tag_named(tag_id!("iframe")) {
             self.frameset_ok = false;
             self.parse_generic_raw_text_element(token);
             return;
         }
 
-        if token.is_start_tag_one_of(&["style", "noembed", "noframes"])
-            || (token.is_start_tag_named("noscript") && self.scripting_enabled)
+        if token.is_start_tag_one_of(tag_set!["style", "noembed", "noframes"])
+            || (token.is_start_tag_named(tag_id!("noscript")) && self.scripting_enabled)
         {
             self.parse_generic_raw_text_element(token);
             return;
         }
 
-        if token.is_start_tag_named("hr") {
-            if self.has_in_button_scope("p") {
+        if token.is_start_tag_named(tag_id!("hr")) {
+            if self.has_in_button_scope(tag_name!("p")) {
                 self.close_a_p_element();
             }
-            if self.has_in_scope("select") {
+            if self.has_in_scope(tag_name!("select")) {
                 self.generate_implied_end_tags();
-                if self.has_in_scope("option") || self.has_in_scope("optgroup") {
+                if self.has_in_scope(tag_name!("option")) || self.has_in_scope(tag_name!("optgroup")) {
                     self.parse_error("hr start tag with option or optgroup element in scope");
                 }
             }
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.pop_current_node();
             self.frameset_ok = false;
             return;
         }
 
-        if token.is_start_tag_named("br") {
+        if token.is_start_tag_named(tag_id!("br")) {
             self.reconstruct_the_active_formatting_elements();
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.pop_current_node();
             self.frameset_ok = false;
             return;
         }
 
-        if token.is_start_tag_named("input") {
+        if token.is_start_tag_named(tag_id!("input")) {
             if self.parsing_fragment
                 && self.context_element.as_ref().is_some_and(|element| {
-                    element.local_name == "select" && element.namespace_ == RustFfiHtmlNamespace::Html
+                    element.local_name == tag_name!("select") && element.namespace_ == RustFfiHtmlNamespace::Html
                 })
             {
                 // Parse error. Ignore the token.
                 self.parse_error("input start tag in select fragment");
                 return;
             }
-            if self.has_in_scope("select") {
+            if self.has_in_scope(tag_name!("select")) {
                 // Parse error.
                 self.parse_error("input start tag with select element in scope");
-                self.pop_until_tag_name_has_been_popped("select");
+                self.pop_until_tag_name_has_been_popped(tag_name!("select"));
             }
             self.reconstruct_the_active_formatting_elements();
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.pop_current_node();
             if !token
-                .attribute("type")
+                .attribute(attribute_name!("type"))
                 .is_some_and(|value| value.eq_ignore_ascii_case("hidden"))
             {
                 self.frameset_ok = false;
@@ -1610,8 +1867,8 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_end_tag_named("p") {
-            if !self.has_in_button_scope("p") {
+        if token.is_end_tag_named(tag_id!("p")) {
+            if !self.has_in_button_scope(tag_name!("p")) {
                 // Parse error.
                 self.parse_error("p end tag without p element in button scope");
                 self.insert_html_element_named("p");
@@ -1620,14 +1877,14 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_end_tag_named("br") {
+        if token.is_end_tag_named(tag_id!("br")) {
             // Parse error.
             self.parse_error("br end tag in in body insertion mode");
-            self.process_using_the_rules_for(self.insertion_mode, Token::synthetic_start_tag("br"));
+            self.process_using_the_rules_for(self.insertion_mode, &mut Token::synthetic_start_tag("br"));
             return;
         }
 
-        if token.is_end_tag_one_of(&[
+        if token.is_end_tag_one_of(tag_set![
             "address",
             "article",
             "aside",
@@ -1655,7 +1912,7 @@ impl TreeBuilder {
             "section",
             "select",
             "summary",
-            "ul",
+            "ul"
         ]) {
             if !self.has_in_scope(token.tag_name()) {
                 // Parse error. Ignore the token.
@@ -1670,7 +1927,7 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_named("a") {
+        if token.is_start_tag_named(tag_id!("a")) {
             let active_formatting_elements_after_last_marker =
                 self.active_formatting_elements_after_last_marker_start_index();
             if let Some(active_index) = self
@@ -1678,39 +1935,39 @@ impl TreeBuilder {
                 .iter()
                 .enumerate()
                 .skip(active_formatting_elements_after_last_marker)
-                .rposition(|(_, entry)| entry.local_name == "a")
+                .rposition(|(_, entry)| entry.local_name == tag_name!("a"))
                 .map(|index| active_formatting_elements_after_last_marker + index)
             {
                 // Parse error.
                 self.parse_error("a start tag with active a formatting element");
                 let active_element = self.list_of_active_formatting_elements[active_index].handle;
-                self.run_the_adoption_agency_algorithm("a");
+                self.run_the_adoption_agency_algorithm(tag_name!("a"));
                 self.remove_active_formatting_element(active_element);
                 self.stack_of_open_elements.retain(|node| node.handle != active_element);
             }
             self.reconstruct_the_active_formatting_elements();
-            let element = self.insert_html_element_for(&token);
-            self.push_onto_the_list_of_active_formatting_elements(element, &token);
+            let element = self.insert_html_element_for(token);
+            self.push_onto_the_list_of_active_formatting_elements(element, token);
             return;
         }
 
-        if token.is_start_tag_named("nobr") {
+        if token.is_start_tag_named(tag_id!("nobr")) {
             self.reconstruct_the_active_formatting_elements();
-            if self.has_in_scope("nobr") {
+            if self.has_in_scope(tag_name!("nobr")) {
                 // Parse error.
                 self.parse_error("nobr start tag with nobr element in scope");
-                self.run_the_adoption_agency_algorithm("nobr");
+                self.run_the_adoption_agency_algorithm(tag_name!("nobr"));
                 self.reconstruct_the_active_formatting_elements();
             }
-            let element = self.insert_html_element_for(&token);
-            self.push_onto_the_list_of_active_formatting_elements(element, &token);
+            let element = self.insert_html_element_for(token);
+            self.push_onto_the_list_of_active_formatting_elements(element, token);
             return;
         }
 
         if token.is_start_tag() && is_formatting_element(token.tag_name()) {
             self.reconstruct_the_active_formatting_elements();
-            let element = self.insert_html_element_for(&token);
-            self.push_onto_the_list_of_active_formatting_elements(element, &token);
+            let element = self.insert_html_element_for(token);
+            self.push_onto_the_list_of_active_formatting_elements(element, token);
             return;
         }
 
@@ -1719,15 +1976,15 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_one_of(&["applet", "marquee", "object"]) {
+        if token.is_start_tag_one_of(tag_set!["applet", "marquee", "object"]) {
             self.reconstruct_the_active_formatting_elements();
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.insert_marker_at_the_end_of_the_list_of_active_formatting_elements();
             self.frameset_ok = false;
             return;
         }
 
-        if token.is_end_tag_one_of(&["applet", "marquee", "object"]) {
+        if token.is_end_tag_one_of(tag_set!["applet", "marquee", "object"]) {
             if !self.has_in_scope(token.tag_name()) {
                 // Parse error. Ignore the token.
                 self.parse_error("end tag without matching applet, marquee, or object element in scope");
@@ -1742,26 +1999,32 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_one_of(&["param", "source", "track"]) {
-            self.insert_html_element_for(&token);
+        if token.is_start_tag_one_of(tag_set!["param", "source", "track"]) {
+            self.insert_html_element_for(token);
             self.pop_current_node();
             return;
         }
 
         if token.is_start_tag() {
             self.reconstruct_the_active_formatting_elements();
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             if is_void_html_element(token.tag_name()) {
                 self.pop_current_node();
             }
-            if matches!(token.tag_name(), "area" | "embed" | "img" | "keygen" | "wbr") {
+            if token.tag_name().is_one_of(&[
+                tag_name!("area"),
+                tag_name!("embed"),
+                tag_name!("img"),
+                tag_name!("keygen"),
+                tag_name!("wbr"),
+            ]) {
                 self.frameset_ok = false;
             }
             return;
         }
 
-        if token.is_end_tag_named("body") {
-            if !self.has_in_scope("body") {
+        if token.is_end_tag_named(tag_id!("body")) {
+            if !self.has_in_scope(tag_name!("body")) {
                 // Parse error. Ignore the token.
                 self.parse_error("body end tag without body element in scope");
                 return;
@@ -1771,8 +2034,8 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_end_tag_named("html") {
-            if !self.has_in_scope("body") {
+        if token.is_end_tag_named(tag_id!("html")) {
+            if !self.has_in_scope(tag_name!("body")) {
                 // Parse error. Ignore the token.
                 self.parse_error("html end tag without body element in scope");
                 return;
@@ -1789,7 +2052,7 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inframeset
-    fn handle_in_frameset(&mut self, token: Token) {
+    fn handle_in_frameset(&mut self, token: &mut Token) {
         // -> A character token that is one of U+0009 CHARACTER TABULATION, U+000A LINE FEED (LF), U+000C FORM FEED (FF),
         //    U+000D CARRIAGE RETURN (CR), or U+0020 SPACE
         if token.is_parser_whitespace() {
@@ -1815,21 +2078,21 @@ impl TreeBuilder {
         }
 
         // -> A start tag whose tag name is "html"
-        if token.is_start_tag_named("html") {
+        if token.is_start_tag_named(tag_id!("html")) {
             // Process the token using the rules for the "in body" insertion mode.
             self.process_using_the_rules_for(InsertionMode::InBody, token);
             return;
         }
 
         // -> A start tag whose tag name is "frameset"
-        if token.is_start_tag_named("frameset") {
+        if token.is_start_tag_named(tag_id!("frameset")) {
             // Insert an HTML element for the token.
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             return;
         }
 
         // -> An end tag whose tag name is "frameset"
-        if token.is_end_tag_named("frameset") {
+        if token.is_end_tag_named(tag_id!("frameset")) {
             // If the current node is the root html element, then this is a parse error; ignore the token. (fragment case)
             if self.stack_of_open_elements.len() == 1 {
                 self.parse_error("frameset end tag with only root element on stack");
@@ -1839,18 +2102,18 @@ impl TreeBuilder {
             // Otherwise, pop the current node from the stack of open elements.
             self.pop_current_node();
 
-            // If the parser was not created as part of the HTML fragment parsing algorithm (fragment case), and the
-            // current node is no longer a frameset element, then switch the insertion mode to "after frameset".
-            if !self.parsing_fragment && !self.current_node_named("frameset") {
+            // If the parser's fragment context element is null and the current node is no longer a frameset element,
+            // then switch the insertion mode to "after frameset".
+            if !self.parsing_fragment && !self.current_node_named(tag_name!("frameset")) {
                 self.insertion_mode = InsertionMode::AfterFrameset;
             }
             return;
         }
 
         // -> A start tag whose tag name is "frame"
-        if token.is_start_tag_named("frame") {
+        if token.is_start_tag_named(tag_id!("frame")) {
             // Insert an HTML element for the token. Immediately pop the current node off the stack of open elements.
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.pop_current_node();
 
             // FIXME: Acknowledge the token's self-closing flag, if it is set.
@@ -1858,7 +2121,7 @@ impl TreeBuilder {
         }
 
         // -> A start tag whose tag name is "noframes"
-        if token.is_start_tag_named("noframes") {
+        if token.is_start_tag_named(tag_id!("noframes")) {
             // Process the token using the rules for the "in head" insertion mode.
             self.process_using_the_rules_for(InsertionMode::InHead, token);
             return;
@@ -1868,7 +2131,7 @@ impl TreeBuilder {
         if token.token_type == TokenType::EndOfFile {
             // If the current node is not the root html element, then this is a parse error.
             // NOTE: The current node can only be the root html element in the fragment case.
-            if !self.current_node_named("html") {
+            if !self.current_node_named(tag_name!("html")) {
                 self.parse_error("end of file in in frameset insertion mode with non-root current node");
             }
 
@@ -1883,7 +2146,7 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterframeset
-    fn handle_after_frameset(&mut self, token: Token) {
+    fn handle_after_frameset(&mut self, token: &mut Token) {
         // -> A character token that is one of U+0009 CHARACTER TABULATION, U+000A LINE FEED (LF), U+000C FORM FEED (FF),
         //    U+000D CARRIAGE RETURN (CR), or U+0020 SPACE
         if token.is_parser_whitespace() {
@@ -1909,21 +2172,21 @@ impl TreeBuilder {
         }
 
         // -> A start tag whose tag name is "html"
-        if token.is_start_tag_named("html") {
+        if token.is_start_tag_named(tag_id!("html")) {
             // Process the token using the rules for the "in body" insertion mode.
             self.process_using_the_rules_for(InsertionMode::InBody, token);
             return;
         }
 
         // An end tag whose tag name is "html"
-        if token.is_end_tag_named("html") {
+        if token.is_end_tag_named(tag_id!("html")) {
             // Switch the insertion mode to "after after frameset".
             self.insertion_mode = InsertionMode::AfterAfterFrameset;
             return;
         }
 
         // -> A start tag whose tag name is "noframes"
-        if token.is_start_tag_named("noframes") {
+        if token.is_start_tag_named(tag_id!("noframes")) {
             // Process the token using the rules for the "in head" insertion mode.
             self.process_using_the_rules_for(InsertionMode::InHead, token);
             return;
@@ -1942,9 +2205,16 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-intable
-    fn handle_in_table(&mut self, token: Token) {
+    fn handle_in_table(&mut self, token: &mut Token) {
         if token.token_type == TokenType::Character
-            && self.current_node_is_one_of(&["table", "tbody", "template", "tfoot", "thead", "tr"])
+            && self.current_node_is_one_of(&[
+                tag_name!("table"),
+                tag_name!("tbody"),
+                tag_name!("template"),
+                tag_name!("tfoot"),
+                tag_name!("thead"),
+                tag_name!("tr"),
+            ])
         {
             self.pending_table_text.clear();
             self.pending_table_text_contains_non_whitespace = false;
@@ -1965,58 +2235,63 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_one_of(&["script", "style", "template"]) || token.is_end_tag_named("template") {
+        if token.is_start_tag_one_of(tag_set!["script", "style", "template"])
+            || token.is_end_tag_named(tag_id!("template"))
+        {
             self.process_using_the_rules_for(InsertionMode::InHead, token);
             return;
         }
 
-        if token.is_start_tag_named("input")
+        if token.is_start_tag_named(tag_id!("input"))
             && token
-                .attribute("type")
+                .attribute(attribute_name!("type"))
                 .is_some_and(|type_| type_.eq_ignore_ascii_case("hidden"))
         {
             // Parse error.
             self.parse_error("hidden input start tag in in table insertion mode");
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.pop_current_node();
             return;
         }
 
-        if token.is_start_tag_named("form") {
+        if token.is_start_tag_named(tag_id!("form")) {
             // Parse error.
             self.parse_error("form start tag in in table insertion mode");
-            if self.form_element.is_some() || self.has_template_element_on_stack_of_open_elements() {
+            let parsing_template_contents = self.parsing_template_contents();
+            if self.form_element.is_some() && !parsing_template_contents {
                 return;
             }
-            let form = self.insert_html_element_for(&token);
-            self.form_element = Some(form);
+            let form = self.insert_html_element_for(token);
+            if !parsing_template_contents {
+                self.form_element = Some(form);
+            }
             self.pop_current_node();
             return;
         }
 
-        if token.is_start_tag_one_of(&["tbody", "tfoot", "thead"]) {
+        if token.is_start_tag_one_of(tag_set!["tbody", "tfoot", "thead"]) {
             self.clear_the_stack_back_to_a_table_context();
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.insertion_mode = InsertionMode::InTableBody;
             return;
         }
 
-        if token.is_start_tag_named("caption") {
+        if token.is_start_tag_named(tag_id!("caption")) {
             self.clear_the_stack_back_to_a_table_context();
             self.insert_marker_at_the_end_of_the_list_of_active_formatting_elements();
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.insertion_mode = InsertionMode::InCaption;
             return;
         }
 
-        if token.is_start_tag_named("colgroup") {
+        if token.is_start_tag_named(tag_id!("colgroup")) {
             self.clear_the_stack_back_to_a_table_context();
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.insertion_mode = InsertionMode::InColumnGroup;
             return;
         }
 
-        if token.is_start_tag_named("col") {
+        if token.is_start_tag_named(tag_id!("col")) {
             self.clear_the_stack_back_to_a_table_context();
             self.insert_html_element_named("colgroup");
             self.insertion_mode = InsertionMode::InColumnGroup;
@@ -2024,7 +2299,7 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_named("tr") {
+        if token.is_start_tag_named(tag_id!("tr")) {
             self.clear_the_stack_back_to_a_table_context();
             self.insert_html_element_named("tbody");
             self.insertion_mode = InsertionMode::InTableBody;
@@ -2032,7 +2307,7 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_one_of(&["td", "th"]) {
+        if token.is_start_tag_one_of(tag_set!["td", "th"]) {
             self.clear_the_stack_back_to_a_table_context();
             self.insert_html_element_named("tbody");
             self.insertion_mode = InsertionMode::InTableBody;
@@ -2040,31 +2315,31 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_named("table") {
+        if token.is_start_tag_named(tag_id!("table")) {
             // Parse error.
             self.parse_error("table start tag in in table insertion mode");
-            if !self.has_in_table_scope("table") {
+            if !self.has_in_table_scope(tag_name!("table")) {
                 return;
             }
-            self.pop_until_tag_name_has_been_popped("table");
+            self.pop_until_tag_name_has_been_popped(tag_name!("table"));
             self.reset_the_insertion_mode_appropriately();
             self.process_using_the_rules_for(self.insertion_mode, token);
             return;
         }
 
-        if token.is_end_tag_named("table") {
-            if !self.has_in_table_scope("table") {
+        if token.is_end_tag_named(tag_id!("table")) {
+            if !self.has_in_table_scope(tag_name!("table")) {
                 // Parse error. Ignore the token.
                 self.parse_error("table end tag without table element in table scope");
                 return;
             }
-            self.pop_until_tag_name_has_been_popped("table");
+            self.pop_until_tag_name_has_been_popped(tag_name!("table"));
             self.reset_the_insertion_mode_appropriately();
             return;
         }
 
-        if token.is_end_tag_one_of(&[
-            "body", "caption", "col", "colgroup", "html", "tbody", "td", "tfoot", "th", "thead", "tr",
+        if token.is_end_tag_one_of(tag_set![
+            "body", "caption", "col", "colgroup", "html", "tbody", "td", "tfoot", "th", "thead", "tr"
         ]) {
             // Parse error. Ignore the token.
             self.parse_error("unexpected end tag in in table insertion mode");
@@ -2081,7 +2356,7 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-intabletext
-    fn handle_in_table_text(&mut self, token: Token) {
+    fn handle_in_table_text(&mut self, token: &mut Token) {
         if token.token_type == TokenType::Character {
             if token.code_point == 0 {
                 // Parse error. Ignore the token.
@@ -2091,9 +2366,7 @@ impl TreeBuilder {
             if !token.is_parser_whitespace() {
                 self.pending_table_text_contains_non_whitespace = true;
             }
-            if let Some(character) = char::from_u32(token.code_point) {
-                self.pending_table_text.push(character);
-            }
+            self.pending_table_text.push(token.code_point);
             return;
         }
 
@@ -2103,14 +2376,14 @@ impl TreeBuilder {
             self.parse_error("non-whitespace character token in table text insertion mode");
             let old_foster_parenting_enabled = self.foster_parenting_enabled;
             self.foster_parenting_enabled = true;
-            for character in pending_table_text.chars() {
-                self.process_using_the_rules_for(InsertionMode::InBody, Token::synthetic_character(character as u32));
+            for code_point in pending_table_text {
+                self.process_using_the_rules_for(InsertionMode::InBody, &mut Token::synthetic_character(code_point));
                 self.flush_character_insertions();
             }
             self.foster_parenting_enabled = old_foster_parenting_enabled;
         } else {
-            for character in pending_table_text.chars() {
-                self.insert_character(character as u32);
+            for code_point in pending_table_text {
+                self.insert_character(code_point);
             }
             self.flush_character_insertions();
         }
@@ -2120,7 +2393,7 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-incolgroup
-    fn handle_in_column_group(&mut self, token: Token) {
+    fn handle_in_column_group(&mut self, token: &mut Token) {
         if token.token_type == TokenType::Character && token.is_parser_whitespace() {
             self.insert_character(token.code_point);
             return;
@@ -2137,19 +2410,19 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_named("html") {
+        if token.is_start_tag_named(tag_id!("html")) {
             self.process_using_the_rules_for(InsertionMode::InBody, token);
             return;
         }
 
-        if token.is_start_tag_named("col") {
-            self.insert_html_element_for(&token);
+        if token.is_start_tag_named(tag_id!("col")) {
+            self.insert_html_element_for(token);
             self.pop_current_node();
             return;
         }
 
-        if token.is_end_tag_named("colgroup") {
-            if !self.current_node_named("colgroup") {
+        if token.is_end_tag_named(tag_id!("colgroup")) {
+            if !self.current_node_named(tag_name!("colgroup")) {
                 // Parse error. Ignore the token.
                 self.parse_error("colgroup end tag without colgroup as current node");
                 return;
@@ -2159,13 +2432,13 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_end_tag_named("col") {
+        if token.is_end_tag_named(tag_id!("col")) {
             // Parse error. Ignore the token.
             self.parse_error("col end tag in in column group insertion mode");
             return;
         }
 
-        if token.is_start_tag_named("template") || token.is_end_tag_named("template") {
+        if token.is_start_tag_named(tag_id!("template")) || token.is_end_tag_named(tag_id!("template")) {
             self.process_using_the_rules_for(InsertionMode::InHead, token);
             return;
         }
@@ -2175,56 +2448,56 @@ impl TreeBuilder {
             return;
         }
 
-        if !self.current_node_named("colgroup") {
+        if !self.current_node_named(tag_name!("colgroup")) {
             // Parse error. Ignore the token.
             self.parse_error("anything else in in column group insertion mode without colgroup as current node");
             return;
         }
 
-        self.process_using_the_rules_for(InsertionMode::InColumnGroup, Token::synthetic_end_tag("colgroup"));
+        self.process_using_the_rules_for(InsertionMode::InColumnGroup, &mut Token::synthetic_end_tag("colgroup"));
         self.process_using_the_rules_for(InsertionMode::InTable, token);
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-incaption
-    fn handle_in_caption(&mut self, token: Token) {
-        if token.is_end_tag_named("caption") {
-            if !self.has_in_table_scope("caption") {
+    fn handle_in_caption(&mut self, token: &mut Token) {
+        if token.is_end_tag_named(tag_id!("caption")) {
+            if !self.has_in_table_scope(tag_name!("caption")) {
                 // Parse error. Ignore the token.
                 self.parse_error("caption end tag without caption element in table scope");
                 return;
             }
             self.generate_implied_end_tags();
-            if !self.current_node_named("caption") {
+            if !self.current_node_named(tag_name!("caption")) {
                 self.parse_error("current node is not caption element");
             }
-            self.pop_until_tag_name_has_been_popped("caption");
+            self.pop_until_tag_name_has_been_popped(tag_name!("caption"));
             self.clear_the_list_of_active_formatting_elements_up_to_the_last_marker();
             self.insertion_mode = InsertionMode::InTable;
             return;
         }
 
-        if token.is_start_tag_one_of(&[
-            "caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr",
-        ]) || token.is_end_tag_named("table")
+        if token.is_start_tag_one_of(tag_set![
+            "caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"
+        ]) || token.is_end_tag_named(tag_id!("table"))
         {
-            if !self.has_in_table_scope("caption") {
+            if !self.has_in_table_scope(tag_name!("caption")) {
                 // Parse error. Ignore the token.
                 self.parse_error("table token in caption insertion mode without caption element in table scope");
                 return;
             }
             self.generate_implied_end_tags();
-            if !self.current_node_named("caption") {
+            if !self.current_node_named(tag_name!("caption")) {
                 self.parse_error("current node is not caption element");
             }
-            self.pop_until_tag_name_has_been_popped("caption");
+            self.pop_until_tag_name_has_been_popped(tag_name!("caption"));
             self.clear_the_list_of_active_formatting_elements_up_to_the_last_marker();
             self.insertion_mode = InsertionMode::InTable;
             self.process_using_the_rules_for(InsertionMode::InTable, token);
             return;
         }
 
-        if token.is_end_tag_one_of(&[
-            "body", "col", "colgroup", "html", "tbody", "td", "tfoot", "th", "thead", "tr",
+        if token.is_end_tag_one_of(tag_set![
+            "body", "col", "colgroup", "html", "tbody", "td", "tfoot", "th", "thead", "tr"
         ]) {
             // Parse error. Ignore the token.
             self.parse_error("unexpected end tag in in caption insertion mode");
@@ -2235,13 +2508,13 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-intbody
-    fn handle_in_table_body(&mut self, token: Token) {
-        if token.is_start_tag_one_of(&["caption", "col", "colgroup", "tbody", "tfoot", "thead"])
-            || token.is_end_tag_named("table")
+    fn handle_in_table_body(&mut self, token: &mut Token) {
+        if token.is_start_tag_one_of(tag_set!["caption", "col", "colgroup", "tbody", "tfoot", "thead"])
+            || token.is_end_tag_named(tag_id!("table"))
         {
-            if !self.has_in_table_scope("tbody")
-                && !self.has_in_table_scope("thead")
-                && !self.has_in_table_scope("tfoot")
+            if !self.has_in_table_scope(tag_name!("tbody"))
+                && !self.has_in_table_scope(tag_name!("thead"))
+                && !self.has_in_table_scope(tag_name!("tfoot"))
             {
                 // Parse error. Ignore the token.
                 self.parse_error("table body boundary token without table body element in table scope");
@@ -2254,14 +2527,14 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_start_tag_named("tr") {
+        if token.is_start_tag_named(tag_id!("tr")) {
             self.clear_the_stack_back_to_a_table_body_context();
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.insertion_mode = InsertionMode::InRow;
             return;
         }
 
-        if token.is_start_tag_one_of(&["td", "th"]) {
+        if token.is_start_tag_one_of(tag_set!["td", "th"]) {
             // Parse error.
             self.parse_error("cell start tag in in table body insertion mode");
             self.clear_the_stack_back_to_a_table_body_context();
@@ -2271,7 +2544,7 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_end_tag_one_of(&["tbody", "tfoot", "thead"]) {
+        if token.is_end_tag_one_of(tag_set!["tbody", "tfoot", "thead"]) {
             if !self.has_in_table_scope(token.tag_name()) {
                 // Parse error. Ignore the token.
                 self.parse_error("table body end tag without matching element in table scope");
@@ -2283,7 +2556,7 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_end_tag_one_of(&["body", "caption", "col", "colgroup", "html", "td", "th", "tr"]) {
+        if token.is_end_tag_one_of(tag_set!["body", "caption", "col", "colgroup", "html", "td", "th", "tr"]) {
             // Parse error. Ignore the token.
             self.parse_error("unexpected end tag in in table body insertion mode");
             return;
@@ -2293,14 +2566,14 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-intr
-    fn handle_in_row(&mut self, token: Token) {
+    fn handle_in_row(&mut self, token: &mut Token) {
         // -> A start tag whose tag name is one of: "th", "td"
-        if token.is_start_tag_one_of(&["td", "th"]) {
+        if token.is_start_tag_one_of(tag_set!["td", "th"]) {
             // Clear the stack back to a table row context. (See below.)
             self.clear_the_stack_back_to_a_table_row_context();
 
             // Insert an HTML element for the token, then switch the insertion mode to "in cell".
-            self.insert_html_element_for(&token);
+            self.insert_html_element_for(token);
             self.insertion_mode = InsertionMode::InCell;
 
             // Insert a marker at the end of the list of active formatting elements.
@@ -2309,9 +2582,9 @@ impl TreeBuilder {
         }
 
         // -> An end tag whose tag name is "tr"
-        if token.is_end_tag_named("tr") {
+        if token.is_end_tag_named(tag_id!("tr")) {
             // If the stack of open elements does not have a tr element in table scope, this is a parse error; ignore the token.
-            if !self.has_in_table_scope("tr") {
+            if !self.has_in_table_scope(tag_name!("tr")) {
                 // Parse error. Ignore the token.
                 self.parse_error("tr end tag without tr element in table scope");
                 return;
@@ -2322,18 +2595,18 @@ impl TreeBuilder {
 
             // 2. Pop the current node (which will be a tr element) from the stack of open elements.
             //    Switch the insertion mode to "in table body".
-            self.pop_until_tag_name_has_been_popped("tr");
+            self.pop_until_tag_name_has_been_popped(tag_name!("tr"));
             self.insertion_mode = InsertionMode::InTableBody;
             return;
         }
 
         // -> A start tag whose tag name is one of: "caption", "col", "colgroup", "tbody", "tfoot", "thead", "tr"
         // -> An end tag whose tag name is "table"
-        if token.is_start_tag_one_of(&["caption", "col", "colgroup", "tbody", "tfoot", "thead", "tr"])
-            || token.is_end_tag_named("table")
+        if token.is_start_tag_one_of(tag_set!["caption", "col", "colgroup", "tbody", "tfoot", "thead", "tr"])
+            || token.is_end_tag_named(tag_id!("table"))
         {
             // If the stack of open elements does not have a tr element in table scope, this is a parse error; ignore the token.
-            if !self.has_in_table_scope("tr") {
+            if !self.has_in_table_scope(tag_name!("tr")) {
                 self.parse_error("table token in row insertion mode without tr element in table scope");
                 return;
             }
@@ -2343,13 +2616,13 @@ impl TreeBuilder {
             // 2. Pop the current node (which will be a tr element) from the stack of open elements.
             //    Switch the insertion mode to "in table body".
             // 3. Reprocess the token.
-            self.process_using_the_rules_for(InsertionMode::InRow, Token::synthetic_end_tag("tr"));
+            self.process_using_the_rules_for(InsertionMode::InRow, &mut Token::synthetic_end_tag("tr"));
             self.process_using_the_rules_for(InsertionMode::InTableBody, token);
             return;
         }
 
         // -> An end tag whose tag name is one of: "tbody", "tfoot", "thead"
-        if token.is_end_tag_one_of(&["tbody", "tfoot", "thead"]) {
+        if token.is_end_tag_one_of(tag_set!["tbody", "tfoot", "thead"]) {
             // If the stack of open elements does not have an element in table scope that is an HTML element with the same
             // tag name as the token, this is a parse error; ignore the token.
             if !self.has_in_table_scope(token.tag_name()) {
@@ -2358,7 +2631,7 @@ impl TreeBuilder {
             }
 
             // If the stack of open elements does not have a tr element in table scope, ignore the token.
-            if !self.has_in_table_scope("tr") {
+            if !self.has_in_table_scope(tag_name!("tr")) {
                 return;
             }
 
@@ -2367,13 +2640,13 @@ impl TreeBuilder {
             // 2. Pop the current node (which will be a tr element) from the stack of open elements.
             //    Switch the insertion mode to "in table body".
             // 3. Reprocess the token.
-            self.process_using_the_rules_for(InsertionMode::InRow, Token::synthetic_end_tag("tr"));
+            self.process_using_the_rules_for(InsertionMode::InRow, &mut Token::synthetic_end_tag("tr"));
             self.process_using_the_rules_for(InsertionMode::InTableBody, token);
             return;
         }
 
         // -> An end tag whose tag name is one of: "body", "caption", "col", "colgroup", "html", "td", "th"
-        if token.is_end_tag_one_of(&["body", "caption", "col", "colgroup", "html", "td", "th"]) {
+        if token.is_end_tag_one_of(tag_set!["body", "caption", "col", "colgroup", "html", "td", "th"]) {
             // Parse error. Ignore the token.
             self.parse_error("unexpected end tag in in row insertion mode");
             return;
@@ -2385,10 +2658,10 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-intd
-    fn handle_in_cell(&mut self, token: Token) {
+    fn handle_in_cell(&mut self, token: &mut Token) {
         // -> An end tag whose tag name is one of: "td", "th"
-        if token.is_end_tag_one_of(&["td", "th"]) {
-            // If the stack of open elements does not have an element in table scope that is an HTML element with th
+        if token.is_end_tag_one_of(tag_set!["td", "th"]) {
+            // If the stack of open elements does not have an element in table scope that is an HTML element with the
             // same tag name as that of the token, then this is a parse error; ignore the token.
             if !self.has_in_table_scope(token.tag_name()) {
                 self.parse_error("cell end tag without matching element in table scope");
@@ -2417,11 +2690,11 @@ impl TreeBuilder {
         }
 
         // -> A start tag whose tag name is one of: "caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"
-        if token.is_start_tag_one_of(&[
-            "caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr",
+        if token.is_start_tag_one_of(tag_set![
+            "caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"
         ]) {
             // FIXME: Assert: the stack of open elements has a td or th element in table scope.
-            if !self.has_in_table_scope("td") && !self.has_in_table_scope("th") {
+            if !self.has_in_table_scope(tag_name!("td")) && !self.has_in_table_scope(tag_name!("th")) {
                 self.parse_error("table token in cell insertion mode without cell element in table scope");
                 return;
             }
@@ -2433,14 +2706,14 @@ impl TreeBuilder {
         }
 
         // -> An end tag whose tag name is one of: "body", "caption", "col", "colgroup", "html"
-        if token.is_end_tag_one_of(&["body", "caption", "col", "colgroup", "html"]) {
+        if token.is_end_tag_one_of(tag_set!["body", "caption", "col", "colgroup", "html"]) {
             // Parse error. Ignore the token.
             self.parse_error("unexpected end tag in in cell insertion mode");
             return;
         }
 
         // -> An end tag whose tag name is one of: "table", "tbody", "tfoot", "thead", "tr"
-        if token.is_end_tag_one_of(&["table", "tbody", "tfoot", "thead", "tr"]) {
+        if token.is_end_tag_one_of(tag_set!["table", "tbody", "tfoot", "thead", "tr"]) {
             // If the stack of open elements does not have an element in table scope that is an HTML element with the same
             // tag name as that of the token, then this is a parse error; ignore the token.
             if !self.has_in_table_scope(token.tag_name()) {
@@ -2460,7 +2733,7 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-incdata
-    fn handle_text(&mut self, token: Token) {
+    fn handle_text(&mut self, token: &mut Token) {
         if token.token_type == TokenType::Character {
             self.insert_character(token.code_point);
             return;
@@ -2469,7 +2742,7 @@ impl TreeBuilder {
         if token.token_type == TokenType::EndOfFile {
             // Parse error.
             self.parse_error("end of file in text insertion mode");
-            if self.current_node_named("script") {
+            if self.current_node_named(tag_name!("script")) {
                 self.mark_script_already_started(self.current_node_handle());
             }
             self.pop_current_node();
@@ -2478,7 +2751,7 @@ impl TreeBuilder {
             return;
         }
 
-        if token.is_end_tag_named("script") && self.current_node_named("script") {
+        if token.is_end_tag_named(tag_id!("script")) && self.current_node_named(tag_name!("script")) {
             self.flush_character_insertions();
             let script = self.current_node_handle();
             self.pop_current_node();
@@ -2487,6 +2760,10 @@ impl TreeBuilder {
             // The Fragment scripting mode treats parser-inserted scripts as if they were not parser-inserted, allowing,
             // for example, executing scripts when applying a fragment created by createContextualFragment().
             if self.parsing_fragment {
+                // https://w3c.github.io/trusted-types/dist/spec/#setting-slot-values-from-parser
+                // NB: The parser does not prepare scripts in the fragment case, but their script text value still
+                //     has to be set to their child text content, so that they can run once inserted into a document.
+                unsafe { ladybird_html_parser_set_script_text_from_parser(script) };
                 return;
             }
             self.pending_script = Some(script);
@@ -2500,7 +2777,7 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-intemplate
-    fn handle_in_template(&mut self, token: Token) {
+    fn handle_in_template(&mut self, token: &mut Token) {
         // -> A character token
         // -> A comment token
         // -> A DOCTYPE token
@@ -2515,9 +2792,9 @@ impl TreeBuilder {
 
         // -> A start tag whose tag name is one of: "base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "template", "title"
         // -> An end tag whose tag name is "template"
-        if token.is_start_tag_one_of(&[
-            "base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "template", "title",
-        ]) || token.is_end_tag_named("template")
+        if token.is_start_tag_one_of(tag_set![
+            "base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "template", "title"
+        ]) || token.is_end_tag_named(tag_id!("template"))
         {
             // Process the token using the rules for the "in head" insertion mode.
             self.process_using_the_rules_for(InsertionMode::InHead, token);
@@ -2525,7 +2802,7 @@ impl TreeBuilder {
         }
 
         // -> A start tag whose tag name is one of: "caption", "colgroup", "tbody", "tfoot", "thead"
-        if token.is_start_tag_one_of(&["caption", "colgroup", "tbody", "tfoot", "thead"]) {
+        if token.is_start_tag_one_of(tag_set!["caption", "colgroup", "tbody", "tfoot", "thead"]) {
             // Pop the current template insertion mode off the stack of template insertion modes.
             self.stack_of_template_insertion_modes.pop();
             // Push "in table" onto the stack of template insertion modes so that it is the new current template insertion mode.
@@ -2537,7 +2814,7 @@ impl TreeBuilder {
         }
 
         // -> A start tag whose tag name is "col"
-        if token.is_start_tag_named("col") {
+        if token.is_start_tag_named(tag_id!("col")) {
             // Pop the current template insertion mode off the stack of template insertion modes.
             self.stack_of_template_insertion_modes.pop();
             // Push "in column group" onto the stack of template insertion modes so that it is the new current template insertion mode.
@@ -2550,7 +2827,7 @@ impl TreeBuilder {
         }
 
         // -> A start tag whose tag name is "tr"
-        if token.is_start_tag_named("tr") {
+        if token.is_start_tag_named(tag_id!("tr")) {
             // Pop the current template insertion mode off the stack of template insertion modes.
             self.stack_of_template_insertion_modes.pop();
             // Push "in table body" onto the stack of template insertion modes so that it is the new current template insertion mode.
@@ -2562,7 +2839,7 @@ impl TreeBuilder {
         }
 
         // -> A start tag whose tag name is one of: "td", "th"
-        if token.is_start_tag_one_of(&["td", "th"]) {
+        if token.is_start_tag_one_of(tag_set!["td", "th"]) {
             // Pop the current template insertion mode off the stack of template insertion modes.
             self.stack_of_template_insertion_modes.pop();
             // Push "in row" onto the stack of template insertion modes so that it is the new current template insertion mode.
@@ -2604,7 +2881,7 @@ impl TreeBuilder {
             self.parse_error("end of file in in template insertion mode");
 
             // Pop elements from the stack of open elements until a template element has been popped from the stack.
-            self.pop_until_tag_name_has_been_popped("template");
+            self.pop_until_tag_name_has_been_popped(tag_name!("template"));
 
             // Clear the list of active formatting elements up to the last marker.
             self.clear_the_list_of_active_formatting_elements_up_to_the_last_marker();
@@ -2621,7 +2898,7 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterbody
-    fn handle_after_body(&mut self, token: Token) {
+    fn handle_after_body(&mut self, token: &mut Token) {
         // -> A character token that is one of U+0009 CHARACTER TABULATION, U+000A LINE FEED (LF), U+000C FORM FEED (FF),
         //    U+000D CARRIAGE RETURN (CR), or U+0020 SPACE
         if token.is_parser_whitespace() {
@@ -2649,16 +2926,16 @@ impl TreeBuilder {
         }
 
         // -> A start tag whose tag name is "html"
-        if token.is_start_tag_named("html") {
+        if token.is_start_tag_named(tag_id!("html")) {
             // Process the token using the rules for the "in body" insertion mode.
             self.process_using_the_rules_for(InsertionMode::InBody, token);
             return;
         }
 
         // -> An end tag whose tag name is "html"
-        if token.is_end_tag_named("html") {
-            // If the parser was created as part of the HTML fragment parsing algorithm, this is a parse error;
-            // ignore the token. (fragment case)
+        if token.is_end_tag_named(tag_id!("html")) {
+            // If the parser's fragment context element is non-null, this is a parse error; ignore the token.
+            // (fragment case)
             if self.parsing_fragment {
                 // Parse error. Ignore the token.
                 self.parse_error("html end tag in after body insertion mode for fragment");
@@ -2672,7 +2949,7 @@ impl TreeBuilder {
 
         // -> An end-of-file token
         if token.token_type == TokenType::EndOfFile {
-            // Process the token using the rules for the "in body" insertion mode.
+            // Stop parsing.
             self.stop_parsing();
             return;
         }
@@ -2685,7 +2962,7 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-after-after-body-insertion-mode
-    fn handle_after_after_body(&mut self, token: Token) {
+    fn handle_after_after_body(&mut self, token: &mut Token) {
         // -> A comment token
         if token.token_type == TokenType::Comment {
             // Insert a comment as the last child of the Document object.
@@ -2700,7 +2977,10 @@ impl TreeBuilder {
         // -> A character token that is one of U+0009 CHARACTER TABULATION, U+000A LINE FEED (LF), U+000C FORM FEED (FF),
         //    U+000D CARRIAGE RETURN (CR), or U+0020 SPACE
         // -> A start tag whose tag name is "html"
-        if token.token_type == TokenType::Doctype || token.is_parser_whitespace() || token.is_start_tag_named("html") {
+        if token.token_type == TokenType::Doctype
+            || token.is_parser_whitespace()
+            || token.is_start_tag_named(tag_id!("html"))
+        {
             // Process the token using the rules for the "in body" insertion mode.
             self.process_using_the_rules_for(InsertionMode::InBody, token);
             return;
@@ -2720,7 +3000,7 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-after-after-frameset-insertion-mode
-    fn handle_after_after_frameset(&mut self, token: Token) {
+    fn handle_after_after_frameset(&mut self, token: &mut Token) {
         // -> A comment token
         if token.token_type == TokenType::Comment {
             // Insert a comment as the last child of the Document object.
@@ -2735,7 +3015,10 @@ impl TreeBuilder {
         // -> A character token that is one of U+0009 CHARACTER TABULATION, U+000A LINE FEED (LF), U+000C FORM FEED (FF),
         //    U+000D CARRIAGE RETURN (CR), or U+0020 SPACE
         // -> A start tag whose tag name is "html"
-        if token.token_type == TokenType::Doctype || token.is_parser_whitespace() || token.is_start_tag_named("html") {
+        if token.token_type == TokenType::Doctype
+            || token.is_parser_whitespace()
+            || token.is_start_tag_named(tag_id!("html"))
+        {
             // Process the token using the rules for the "in body" insertion mode.
             self.process_using_the_rules_for(InsertionMode::InBody, token);
             return;
@@ -2749,7 +3032,7 @@ impl TreeBuilder {
         }
 
         // -> A start tag whose tag name is "noframes"
-        if token.is_start_tag_named("noframes") {
+        if token.is_start_tag_named(tag_id!("noframes")) {
             // Process the token using the rules for the "in head" insertion mode.
             self.process_using_the_rules_for(InsertionMode::InHead, token);
             return;
@@ -2761,7 +3044,7 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inforeign
-    fn process_using_the_rules_for_foreign_content(&mut self, token: Token) {
+    fn process_using_the_rules_for_foreign_content(&mut self, token: &mut Token) {
         if token.token_type == TokenType::Character {
             // -> A character token that is U+0000 NULL
             if token.code_point == 0 {
@@ -2803,8 +3086,10 @@ impl TreeBuilder {
         // -> A start tag whose tag name is one of: "b", "big", "blockquote", "body", "br", "center", "code", "dd", "div",
         //    "dl", "dt", "em", "embed", "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li", "listing",
         //    "menu", "meta", "nobr", "ol", "p", "pre", "ruby", "s", "small", "span", "strong", "strike", "sub", "sup",
-        //    "table", "tt", "u", "ul", "var".
-        if is_foreign_content_breakout_token(&token) {
+        //    "table", "tt", "u", "ul", "var"
+        // -> A start tag whose tag name is "font", if the token has any attributes named "color", "face", or "size"
+        // -> An end tag whose tag name is "br", "p"
+        if is_foreign_content_breakout_token(token) {
             // Parse error.
             self.parse_error("HTML breakout token in foreign content");
 
@@ -2823,30 +3108,28 @@ impl TreeBuilder {
             return;
         }
 
-        // FIXME: -> A start tag whose tag name is "font", if the token has any attributes named "color", "face", or "size"
-        // FIXME: -> An end tag whose tag name is "br", "p"
-
         // -> Any other start tag
         if token.is_start_tag() {
-            // FIXME: If the adjusted current node is an element in the MathML namespace, adjust MathML attributes for the token.
+            // If the adjusted current node is an element in the MathML namespace, adjust MathML attributes for the token.
             // (This fixes the case of MathML attributes that are not all lowercase.)
 
-            // FIXME: If the adjusted current node is an element in the SVG namespace, and the token's tag name is one of
+            // If the adjusted current node is an element in the SVG namespace, and the token's tag name is one of
             // the ones in the first column of the following table, change the tag name to the name given in the
             // corresponding cell in the second column. (This fixes the case of SVG elements that are not all lowercase.)
 
-            // FIXME: If the adjusted current node is an element in the SVG namespace, adjust SVG attributes for the token.
+            // If the adjusted current node is an element in the SVG namespace, adjust SVG attributes for the token.
             // (This fixes the case of SVG attributes that are not all lowercase.)
 
-            // FIXME: Adjust foreign attributes for the token. (This fixes the use of namespaced attributes, in particular
+            // Adjust foreign attributes for the token. (This fixes the use of namespaced attributes, in particular
             // XLink in SVG.)
             let namespace_ = self
                 .adjusted_current_node()
                 .map(|node| node.namespace_)
                 .unwrap_or(RustFfiHtmlNamespace::Html);
 
-            // Insert a foreign element for the token, with the adjusted current node's namespace and false.
-            let element = self.insert_foreign_element_for(&token, namespace_, false);
+            // Insert a foreign element for the token, with the adjusted current node's namespace.
+            // NB: The insertion helper applies the tag-name and attribute adjustments described above.
+            let element = self.insert_foreign_element_for(token, namespace_, false);
 
             // If the token has its self-closing flag set, then run the appropriate steps from the following list:
             if token.is_self_closing() {
@@ -2855,9 +3138,9 @@ impl TreeBuilder {
                 //        "script" end tag below.
                 // -> Otherwise
                 //        Pop the current node off the stack of open elements and acknowledge the token's self-closing flag.
-                // FIXME: This is not equivalent to acting as described as steps for "script" end tag below.
+                // NB: Self-closing and explicit SVG script end tags use the same pending-script helper.
                 self.pop_current_node();
-                if namespace_ == RustFfiHtmlNamespace::Svg && token.tag_name() == "script" {
+                if namespace_ == RustFfiHtmlNamespace::Svg && *token.tag_name() == tag_name!("script") {
                     self.process_svg_script(element);
                 }
             }
@@ -2865,11 +3148,10 @@ impl TreeBuilder {
         }
 
         // -> An end tag whose tag name is "script", if the current node is an SVG script element
-        if token.is_end_tag_named("script")
-            && self
-                .stack_of_open_elements
-                .last()
-                .is_some_and(|node| node.namespace_ == RustFfiHtmlNamespace::Svg && node.local_name == "script")
+        if token.is_end_tag_named(tag_id!("script"))
+            && self.stack_of_open_elements.last().is_some_and(|node| {
+                node.namespace_ == RustFfiHtmlNamespace::Svg && node.local_name == tag_name!("script")
+            })
         {
             self.flush_character_insertions();
             let script = self.current_node_handle();
@@ -2924,9 +3206,9 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#generic-rcdata-element-parsing-algorithm
-    fn parse_generic_rcdata_element(&mut self, token: Token) {
+    fn parse_generic_rcdata_element(&mut self, token: &mut Token) {
         // 1. Insert an HTML element for the token.
-        self.insert_html_element_for(&token);
+        self.insert_html_element_for(token);
         // 2. Switch the tokenizer to the RCDATA state.
         self.switch_tokenizer_to(State::RCDATA);
         // 3. Set the original insertion mode to the current insertion mode.
@@ -2936,9 +3218,9 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#generic-raw-text-element-parsing-algorithm
-    fn parse_generic_raw_text_element(&mut self, token: Token) {
+    fn parse_generic_raw_text_element(&mut self, token: &mut Token) {
         // 1. Insert an HTML element for the token.
-        self.insert_html_element_for(&token);
+        self.insert_html_element_for(token);
         // 2. Switch the tokenizer to the RAWTEXT state.
         self.switch_tokenizer_to(State::RAWTEXT);
         // 3. Set the original insertion mode to the current insertion mode.
@@ -2956,39 +3238,35 @@ impl TreeBuilder {
         if doctype.name != "html" {
             return RustFfiHtmlQuirksMode::Yes;
         }
-        let public_identifier = doctype.public_identifier.as_str();
-        let system_identifier = doctype.system_identifier.as_str();
-        if doctype
-            .public_identifier
-            .eq_ignore_ascii_case("-//W3O//DTD W3 HTML Strict 3.0//EN//")
-            || doctype
-                .public_identifier
-                .eq_ignore_ascii_case("-/W3C/DTD HTML 4.0 Transitional/EN")
-            || doctype.public_identifier.eq_ignore_ascii_case("HTML")
+        let public_identifier = doctype.public_identifier.as_slice();
+        let system_identifier = doctype.system_identifier.as_slice();
+        if public_identifier.eq_ignore_ascii_case("-//W3O//DTD W3 HTML Strict 3.0//EN//")
+            || public_identifier.eq_ignore_ascii_case("-/W3C/DTD HTML 4.0 Transitional/EN")
+            || public_identifier.eq_ignore_ascii_case("HTML")
             || system_identifier.eq_ignore_ascii_case("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")
         {
             return RustFfiHtmlQuirksMode::Yes;
         }
         if QUIRKS_PUBLIC_IDS
             .iter()
-            .any(|public_id| starts_with_ignore_ascii_case(public_identifier, public_id))
+            .any(|public_id| public_identifier.starts_with_ignore_ascii_case(public_id))
         {
             return RustFfiHtmlQuirksMode::Yes;
         }
         if doctype.missing_system_identifier
-            && (starts_with_ignore_ascii_case(public_identifier, "-//W3C//DTD HTML 4.01 Frameset//")
-                || starts_with_ignore_ascii_case(public_identifier, "-//W3C//DTD HTML 4.01 Transitional//"))
+            && (public_identifier.starts_with_ignore_ascii_case("-//W3C//DTD HTML 4.01 Frameset//")
+                || public_identifier.starts_with_ignore_ascii_case("-//W3C//DTD HTML 4.01 Transitional//"))
         {
             return RustFfiHtmlQuirksMode::Yes;
         }
-        if starts_with_ignore_ascii_case(public_identifier, "-//W3C//DTD XHTML 1.0 Frameset//")
-            || starts_with_ignore_ascii_case(public_identifier, "-//W3C//DTD XHTML 1.0 Transitional//")
+        if public_identifier.starts_with_ignore_ascii_case("-//W3C//DTD XHTML 1.0 Frameset//")
+            || public_identifier.starts_with_ignore_ascii_case("-//W3C//DTD XHTML 1.0 Transitional//")
         {
             return RustFfiHtmlQuirksMode::Limited;
         }
         if !doctype.missing_system_identifier
-            && (starts_with_ignore_ascii_case(public_identifier, "-//W3C//DTD HTML 4.01 Frameset//")
-                || starts_with_ignore_ascii_case(public_identifier, "-//W3C//DTD HTML 4.01 Transitional//"))
+            && (public_identifier.starts_with_ignore_ascii_case("-//W3C//DTD HTML 4.01 Frameset//")
+                || public_identifier.starts_with_ignore_ascii_case("-//W3C//DTD HTML 4.01 Transitional//"))
         {
             return RustFfiHtmlQuirksMode::Limited;
         }
@@ -3015,23 +3293,23 @@ impl TreeBuilder {
             .unwrap_or(0)
     }
 
-    fn current_node_named(&self, tag_name: &str) -> bool {
+    fn current_node_named(&self, tag_name: impl HtmlNameMatcher) -> bool {
         self.stack_of_open_elements
             .last()
-            .is_some_and(|node| node.local_name == tag_name && node.namespace_ == RustFfiHtmlNamespace::Html)
+            .is_some_and(|node| tag_name.matches(&node.local_name) && node.namespace_ == RustFfiHtmlNamespace::Html)
     }
 
-    fn current_node_is_one_of(&self, tag_names: &[&str]) -> bool {
-        self.stack_of_open_elements.last().is_some_and(|node| {
-            node.namespace_ == RustFfiHtmlNamespace::Html && tag_names.contains(&node.local_name.as_str())
-        })
+    fn current_node_is_one_of(&self, tag_names: &[KnownName]) -> bool {
+        self.stack_of_open_elements
+            .last()
+            .is_some_and(|node| node.namespace_ == RustFfiHtmlNamespace::Html && node.local_name.is_one_of(tag_names))
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#adjusted-current-node
     fn adjusted_current_node(&self) -> Option<&StackNode> {
-        // The adjusted current node is the context element if the parser was created as part of the HTML fragment parsing
-        // algorithm and the stack of open elements has only one element in it (fragment case); otherwise, the adjusted
-        // current node is the current node.
+        // The adjusted current node is the parser's fragment context element if that element is non-null and the stack
+        // of open elements has only one element in it (fragment case); otherwise, the adjusted current node is the
+        // current node.
         if self.parsing_fragment && self.stack_of_open_elements.len() == 1 {
             return self.context_element.as_ref();
         }
@@ -3040,31 +3318,40 @@ impl TreeBuilder {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#insert-an-html-element
     fn insert_html_element_named(&mut self, name: &str) -> usize {
-        // To insert an HTML element given a token token: insert a foreign element given token, the HTML namespace, and false.
+        // To insert an HTML element given a token token: insert a foreign element given token and the HTML namespace.
         self.insert_foreign_element_for(&Token::synthetic_start_tag(name), RustFfiHtmlNamespace::Html, false)
     }
 
     fn insert_html_element_for_document(&mut self, token: &Token, document: usize) -> usize {
         self.flush_character_insertions();
-        let attributes = attributes_from_token(token, RustFfiHtmlNamespace::Html);
-        let owned_attributes = owned_attributes_from_token(token, RustFfiHtmlNamespace::Html);
+        let mut attributes = std::mem::take(&mut self.attribute_buffers);
+        attributes.fill_from_token(token, RustFfiHtmlNamespace::Html);
         let local_name = token.tag_name();
         let element = self.create_element(
             document,
             RustFfiHtmlNamespace::Html,
             None,
             local_name,
-            &attributes.0,
+            &attributes.attributes,
             token.had_duplicate_attribute(),
         );
-        drop(attributes);
-        self.append_child(document, element);
+        self.recycle_attribute_buffers(attributes);
+        // NB: Creating element can run a custom element constructor, which can insert element or another element into
+        //     the Document. Skip the insertion in that case, as step 2 of "insert an element at the adjusted insertion
+        //     location" does.
+        let cannot_be_inserted = unsafe { ladybird_html_parser_element_cannot_be_inserted(document, element) };
+        // NB: When the parser's parser sanitizer configuration is not null, the element is inserted as described in
+        //     "insert an element at the adjusted insertion location" with (the Document, null), so that a removed html
+        //     element is not inserted.
+        if !cannot_be_inserted && self.sanitizer_action(element) == SanitizerAction::Keep {
+            self.append_child(document, element);
+        }
         self.stack_of_open_elements.push(StackNode {
             handle: element,
-            local_name: local_name.to_string(),
+            local_name: local_name.clone(),
             namespace_: RustFfiHtmlNamespace::Html,
             namespace_uri: None,
-            attributes: owned_attributes,
+            attributes: OwnedAttributes::default(),
             template_content: None,
         });
         element
@@ -3072,12 +3359,13 @@ impl TreeBuilder {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#insert-an-html-element
     fn insert_html_element_for(&mut self, token: &Token) -> usize {
-        // To insert an HTML element given a token token: insert a foreign element given token, the HTML namespace, and false.
+        // To insert an HTML element given a token token: insert a foreign element given token and the HTML namespace.
         self.insert_foreign_element_for(token, RustFfiHtmlNamespace::Html, false)
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#insert-a-foreign-element
-    // To insert a foreign element, given a token token, a string namespace, and a boolean onlyAddToElementStack:
+    // To insert a foreign element, given a token token and a string namespace:
+    // NB: only_add_to_element_stack is an implementation parameter used to defer template insertion.
     fn insert_foreign_element_for(
         &mut self,
         token: &Token,
@@ -3085,11 +3373,18 @@ impl TreeBuilder {
         only_add_to_element_stack: bool,
     ) -> usize {
         self.flush_character_insertions();
-        // 1. Let the adjustedInsertionLocation be the appropriate place for inserting a node.
+        // 1. Let element be the result of creating an element for the token given token, namespace, and the target
+        //    parent of the appropriate place for inserting a node.
         let adjusted_insertion_location = self.appropriate_place_for_inserting_node(None);
         let local_name = adjusted_foreign_tag_name(token.tag_name(), namespace_);
-        let attributes = attributes_from_token(token, namespace_);
-        let owned_attributes = owned_attributes_from_token(token, namespace_);
+        let mut attributes = std::mem::take(&mut self.attribute_buffers);
+        attributes.fill_from_token(token, namespace_);
+        let owned_attributes =
+            if namespace_ == RustFfiHtmlNamespace::MathMl && local_name == tag_name!("annotation-xml") {
+                owned_attributes_from_token(token, namespace_)
+            } else {
+                OwnedAttributes::default()
+            };
         let namespace_uri = if namespace_ == RustFfiHtmlNamespace::Other {
             self.adjusted_current_node()
                 .and_then(|node| node.namespace_uri.as_ref())
@@ -3097,45 +3392,43 @@ impl TreeBuilder {
         } else {
             None
         };
-        // 2. Let element be the result of creating an element for the token given token, namespace, and the element in
-        //    which the adjustedInsertionLocation finds itself.
         let element = self.create_element(
             adjusted_insertion_location.parent,
             namespace_,
             namespace_uri.as_deref(),
-            local_name,
-            &attributes.0,
+            &local_name,
+            &attributes.attributes,
             token.had_duplicate_attribute(),
         );
-        if local_name == "script" {
-            let source_line_number = source_line_number_for_script_token(token);
-            if namespace_ == RustFfiHtmlNamespace::Svg {
-                self.prepare_svg_script(element, source_line_number);
-            } else if namespace_ == RustFfiHtmlNamespace::Html {
-                self.set_script_source_line(element, source_line_number);
-            }
+        if local_name == tag_name!("script")
+            && (namespace_ == RustFfiHtmlNamespace::Html || namespace_ == RustFfiHtmlNamespace::Svg)
+        {
+            let source_line = self.source_line_number_for_script_token(token);
+            self.set_script_source_line(element, source_line);
         }
-        drop(attributes);
-        // 3. If onlyAddToElementStack is false, then run insert an element at the adjusted insertion location with
-        //    element.
+        self.recycle_attribute_buffers(attributes);
+        // 2. Insert an element at the adjusted insertion location with element.
+        // NOTE: The location is computed anew in that algorithm, since creating element can run script that changes
+        //       the DOM.
+        // NB: Deferred template insertion skips this step using the implementation parameter.
         if !only_add_to_element_stack {
-            self.insert_element_at_adjusted_insertion_location(element);
+            self.insert_element_at_adjusted_insertion_location(element, None, false);
         }
-        let template_content = if namespace_ == RustFfiHtmlNamespace::Html && local_name == "template" {
+        let template_content = if namespace_ == RustFfiHtmlNamespace::Html && local_name == tag_name!("template") {
             Some(self.template_content(element))
         } else {
             None
         };
-        // 4. Push element onto the stack of open elements so that it is the new current node.
+        // 3. Push element onto the stack of open elements so that it is the new current node.
         self.stack_of_open_elements.push(StackNode {
             handle: element,
-            local_name: local_name.to_string(),
+            local_name: local_name.clone(),
             namespace_,
             namespace_uri,
             attributes: owned_attributes,
             template_content,
         });
-        // 5. Return element.
+        // 4. Return element.
         element
     }
 
@@ -3146,7 +3439,7 @@ impl TreeBuilder {
     ) -> usize {
         let adjusted_insertion_location = self.appropriate_place_for_inserting_node(Some(parent));
         let element = self.create_html_element_for_active_formatting_element(entry, adjusted_insertion_location.parent);
-        self.insert_element_at_adjusted_insertion_location(element);
+        self.insert_element_at_adjusted_insertion_location(element, None, false);
         self.stack_of_open_elements.push(StackNode {
             handle: element,
             local_name: entry.local_name.clone(),
@@ -3164,50 +3457,59 @@ impl TreeBuilder {
         parent: usize,
     ) -> usize {
         self.flush_character_insertions();
-        let attributes = attributes_from_owned_attributes(&entry.attributes);
+        let mut attributes = std::mem::take(&mut self.attribute_buffers);
+        attributes.fill_from_owned_attributes(&entry.attributes);
         let element = self.create_element(
             parent,
             RustFfiHtmlNamespace::Html,
             None,
             &entry.local_name,
-            &attributes.0,
+            &attributes.attributes,
             false,
         );
-        drop(attributes);
+        self.recycle_attribute_buffers(attributes);
         element
+    }
+
+    fn recycle_attribute_buffers(&mut self, mut buffers: AttributeBuffers) {
+        buffers.attributes.clear();
+        buffers.local_names.clear();
+        if buffers.attributes.capacity() <= 64 && buffers.local_names.capacity() <= 64 {
+            self.attribute_buffers = buffers;
+        }
     }
 
     fn create_element(
         &mut self,
         intended_parent: usize,
         namespace_: RustFfiHtmlNamespace,
-        namespace_uri: Option<&str>,
-        local_name: &str,
+        namespace_uri: Option<&[u16]>,
+        local_name: &HtmlName,
         attributes: &[RustFfiHtmlParserAttribute],
         had_duplicate_attribute: bool,
     ) -> usize {
         // https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token
         // AD-HOC: DOM node construction stays on the C++ side of LibWeb, so this step crosses the FFI boundary.
-        let form_element = self.form_element.unwrap_or(0);
-        let has_template_element_on_stack = self.has_template_element_on_stack_of_open_elements();
-        let namespace_uri = namespace_uri.map(|namespace_uri| namespace_uri.encode_utf16().collect::<Vec<_>>());
-        let local_name = local_name.encode_utf16().collect::<Vec<_>>();
+        // NB: An element is not associated with a form element that was replaced with its children as part of
+        //     sanitization, see step 21 of "create an element for the token".
+        let form_element = self
+            .form_element
+            .filter(|form_element| !self.insertion_target_redirection_map.contains_key(form_element))
+            .unwrap_or(0);
+        let parsing_template_contents = self.parsing_template_contents();
         unsafe {
             ladybird_html_parser_create_element(
                 self.host,
                 intended_parent,
                 namespace_,
-                namespace_uri
-                    .as_ref()
-                    .map_or(std::ptr::null(), |namespace_uri| namespace_uri.as_ptr()),
-                namespace_uri.as_ref().map_or(0, |namespace_uri| namespace_uri.len()),
-                local_name.as_ptr(),
-                local_name.len(),
+                namespace_uri.map_or(std::ptr::null(), |namespace_uri| namespace_uri.as_ptr()),
+                namespace_uri.map_or(0, |namespace_uri| namespace_uri.len()),
+                local_name.raw_identity(),
                 attributes.as_ptr(),
                 attributes.len(),
                 had_duplicate_attribute,
                 form_element,
-                has_template_element_on_stack,
+                parsing_template_contents,
             )
         }
     }
@@ -3230,26 +3532,26 @@ impl TreeBuilder {
     fn parse_error_if_stack_contains_unexpected_node_at_end_of_body(&self) {
         for node in &self.stack_of_open_elements {
             if node.namespace_ != RustFfiHtmlNamespace::Html
-                || !matches!(
-                    node.local_name.as_str(),
-                    "dd" | "dt"
-                        | "li"
-                        | "optgroup"
-                        | "option"
-                        | "p"
-                        | "rb"
-                        | "rp"
-                        | "rt"
-                        | "rtc"
-                        | "tbody"
-                        | "td"
-                        | "tfoot"
-                        | "th"
-                        | "thead"
-                        | "tr"
-                        | "body"
-                        | "html"
-                )
+                || !node.local_name.is_one_of(&[
+                    tag_name!("dd"),
+                    tag_name!("dt"),
+                    tag_name!("li"),
+                    tag_name!("optgroup"),
+                    tag_name!("option"),
+                    tag_name!("p"),
+                    tag_name!("rb"),
+                    tag_name!("rp"),
+                    tag_name!("rt"),
+                    tag_name!("rtc"),
+                    tag_name!("tbody"),
+                    tag_name!("td"),
+                    tag_name!("tfoot"),
+                    tag_name!("th"),
+                    tag_name!("thead"),
+                    tag_name!("tr"),
+                    tag_name!("body"),
+                    tag_name!("html"),
+                ])
             {
                 self.parse_error("unexpected node on stack at end of body");
                 break;
@@ -3257,26 +3559,17 @@ impl TreeBuilder {
         }
     }
 
-    fn create_document_type(&mut self, name: &str, public_id: &str, system_id: &str) -> usize {
-        let name = name.encode_utf16().collect::<Vec<_>>();
-        let public_id = public_id.encode_utf16().collect::<Vec<_>>();
-        let system_id = system_id.encode_utf16().collect::<Vec<_>>();
-        unsafe {
-            ladybird_html_parser_create_document_type(
-                self.host,
-                name.as_ptr(),
-                name.len(),
-                public_id.as_ptr(),
-                public_id.len(),
-                system_id.as_ptr(),
-                system_id.len(),
-            )
-        }
+    fn create_document_type(
+        &mut self,
+        name: Utf16View<'_>,
+        public_id: Utf16View<'_>,
+        system_id: Utf16View<'_>,
+    ) -> usize {
+        unsafe { ladybird_html_parser_create_document_type(self.host, name.into(), public_id.into(), system_id.into()) }
     }
 
-    fn create_comment(&mut self, data: &str) -> usize {
-        let data = data.encode_utf16().collect::<Vec<_>>();
-        unsafe { ladybird_html_parser_create_comment(self.host, data.as_ptr(), data.len()) }
+    fn create_comment(&mut self, data: Utf16View<'_>) -> usize {
+        unsafe { ladybird_html_parser_create_comment(self.host, data.into()) }
     }
 
     fn append_child(&mut self, parent: usize, child: usize) {
@@ -3287,7 +3580,127 @@ impl TreeBuilder {
         unsafe { ladybird_html_parser_insert_node(insertion_location.parent, insertion_location.offset, child, false) };
     }
 
-    fn insert_element_at_insertion_location(&mut self, insertion_location: AdjustedInsertionLocation, element: usize) {
+    fn reinsert_last_node_at_insertion_location(
+        &mut self,
+        insertion_location: AdjustedInsertionLocation,
+        last_node: usize,
+    ) {
+        unsafe {
+            ladybird_html_parser_reinsert_last_node(insertion_location.parent, insertion_location.offset, last_node)
+        };
+    }
+
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#get-the-sanitizer-action-for-an-element-name
+    // NB: Returns "Keep" when the parser's parser sanitizer configuration is null.
+    fn sanitizer_action(&self, element: usize) -> SanitizerAction {
+        if !self.sanitizing {
+            return SanitizerAction::Keep;
+        }
+        match unsafe { ladybird_html_parser_sanitizer_action(self.host, element) } {
+            0 => SanitizerAction::Keep,
+            1 => SanitizerAction::Remove,
+            2 => SanitizerAction::ReplaceWithChildren,
+            _ => unreachable!(),
+        }
+    }
+
+    fn set_insertion_target_redirection(&mut self, element: usize, location: AdjustedInsertionLocation) {
+        let reference_child = if location.offset == APPEND_CHILD_OFFSET {
+            0
+        } else {
+            unsafe { ladybird_html_parser_child_at_index(location.parent, location.offset) }
+        };
+        self.insertion_target_redirection_map.insert(
+            element,
+            RedirectedInsertionLocation {
+                parent: location.parent,
+                reference_child,
+            },
+        );
+    }
+
+    fn insertion_target_redirection(&self, target_parent: usize) -> Option<AdjustedInsertionLocation> {
+        if self.insertion_target_redirection_map.is_empty() {
+            return None;
+        }
+        let location = self.insertion_target_redirection_map.get(&target_parent)?;
+        // AD-HOC: If the reference child has been removed or moved to another node, nodes are instead appended to the
+        //         parent.
+        let offset = if location.reference_child != 0 && self.parent_node(location.reference_child) == location.parent {
+            self.node_index(location.reference_child)
+        } else {
+            APPEND_CHILD_OFFSET
+        };
+        Some(AdjustedInsertionLocation {
+            parent: location.parent,
+            offset,
+        })
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#insert-an-element-at-the-adjusted-insertion-location
+    fn insert_element_at_adjusted_insertion_location(
+        &mut self,
+        element: usize,
+        insertion_location: Option<AdjustedInsertionLocation>,
+        already_sanitized: bool,
+    ) {
+        // 1. Let (targetParent, referenceChild) be the adjusted insertion location given overrideLocation.
+        // NB: The implementation names overrideLocation insertion_location.
+        let insertion_location = self.adjusted_insertion_location(insertion_location);
+
+        // 2. If any of the following are true:
+        //    - element's parent is non-null;
+        //    - element is a host-including inclusive ancestor of targetParent; or
+        //    - targetParent is a Document node that already has an element child,
+        //    then return.
+        // NB: Creating element can run a custom element constructor, which can move element or targetParent.
+        if unsafe { ladybird_html_parser_element_cannot_be_inserted(insertion_location.parent, element) } {
+            return;
+        }
+
+        // 3. If alreadySanitized is false and the parser's parser sanitizer configuration is not null:
+        if !already_sanitized && self.sanitizing {
+            // 1. Let action be the result of getting the sanitizer action for an element name given element's local
+            //    name, element's namespace, and the parser's parser sanitizer configuration.
+            let action = self.sanitizer_action(element);
+
+            // 2. For each attribute of element's attribute list:
+            //    1. Assert: the result of checking if a sanitizer config allows an attribute given attribute's local
+            //       name, attribute's namespace, attribute's value, element's local name, element's namespace, and the
+            //       parser's parser sanitizer configuration is true.
+            //    NOTE: Attributes are sanitized when the element is created from the token.
+
+            // 3. Assert: if targetParent is a Document, then action is not "Replace with children".
+            debug_assert!(
+                action != SanitizerAction::ReplaceWithChildren
+                    || insertion_location.parent != unsafe { ladybird_html_parser_document_node(self.host) }
+            );
+
+            // 4. Switch on action:
+            match action {
+                // -> "Replace with children"
+                //    Set the parser's insertion target redirection map[element] to (targetParent, referenceChild),
+                //    and return.
+                SanitizerAction::ReplaceWithChildren => {
+                    self.set_insertion_target_redirection(element, insertion_location);
+                    return;
+                }
+                // -> "Remove"
+                //    Return.
+                SanitizerAction::Remove => return,
+                // -> "Keep"
+                //    Do nothing.
+                SanitizerAction::Keep => {}
+            }
+        }
+
+        // FIXME: 4. Assert: ensure pre-insert validity given element, targetParent, referenceChild, and « » does not throw.
+        // 5. If the parser's fragment context element is null, then push a new element queue onto element's relevant
+        //    agent's custom element reactions stack.
+        // 6. Insert element into targetParent before referenceChild.
+        // 7. If the parser's fragment context element is null, then pop the element queue from element's relevant agent's
+        //    custom element reactions stack, and invoke custom element reactions in that queue.
+        // NB: Steps 5 through 7 are implemented on the C++ side.
         let queue_custom_element_reactions = !self.parsing_fragment;
         unsafe {
             ladybird_html_parser_insert_node(
@@ -3299,15 +3712,6 @@ impl TreeBuilder {
         };
     }
 
-    // https://html.spec.whatwg.org/multipage/parsing.html#insert-an-element-at-the-adjusted-insertion-location
-    fn insert_element_at_adjusted_insertion_location(&mut self, element: usize) {
-        // 1. Let insertionLocation be the adjusted insertion location.
-        let insertion_location = self.adjusted_insertion_location(None);
-
-        // NB: Remaining steps implemented on C++ side.
-        self.insert_element_at_insertion_location(insertion_location, element);
-    }
-
     fn parent_node(&self, node: usize) -> usize {
         unsafe { ladybird_html_parser_parent_node(node) }
     }
@@ -3316,12 +3720,10 @@ impl TreeBuilder {
         unsafe { ladybird_html_parser_node_index(node) }
     }
 
-    fn handle_element_popped(&mut self, element: usize) {
-        unsafe { ladybird_html_parser_handle_element_popped(element) }
-    }
-
-    fn prepare_svg_script(&mut self, element: usize, source_line_number: usize) {
-        unsafe { ladybird_html_parser_prepare_svg_script(self.host, element, source_line_number) }
+    fn handle_element_popped(&mut self, node: &StackNode) {
+        if requires_element_popped_callback(node) {
+            unsafe { ladybird_html_parser_handle_element_popped(node.handle) }
+        }
     }
 
     fn set_script_source_line(&mut self, element: usize, source_line_number: usize) {
@@ -3377,112 +3779,159 @@ impl TreeBuilder {
         // 5. Push "in template" onto the stack of template insertion modes so that it is the new current template insertion mode.
         self.stack_of_template_insertion_modes.push(InsertionMode::InTemplate);
 
-        // 6. Let the adjustedInsertionLocation be the appropriate place for inserting a node.
-        // 7. Let intendedParent be the element in which the adjustedInsertionLocation finds itself.
-        // 8. Let document be intendedParent's node document.
-        // AD-HOC: These are all technically unused by the spec, but we need this to insert the template at the correct location.
-        let adjusted_insertion_location = self.appropriate_place_for_inserting_node(None);
+        // 6. Let declarativeShadowHostElement be the current node.
+        // NOTE: This is not the adjusted current node, so that in the fragment case a top-level template element never
+        //       attaches a shadow root to the parser's fragment context element.
+        let declarative_shadow_host_element = self.current_node_handle();
 
-        // 9. If any of the following are false:
-        //    - templateStartTag's shadowrootmode is not in the None state;
-        let mode = match token.attribute("shadowrootmode") {
-            Some(value) if value.eq_ignore_ascii_case("open") => Some(RustFfiHtmlShadowRootMode::Open),
-            Some(value) if value.eq_ignore_ascii_case("closed") => Some(RustFfiHtmlShadowRootMode::Closed),
-            _ => None,
+        // 7. Let hostIsRoot be true if declarativeShadowHostElement is the topmost element in the stack of open elements;
+        //    otherwise false.
+        let host_is_root = self
+            .stack_of_open_elements
+            .first()
+            .is_some_and(|topmost_element| topmost_element.handle == declarative_shadow_host_element);
+
+        // 8. Let template be the result of creating an element for the token given templateStartTag, the HTML
+        //    namespace, and the target parent of the appropriate place for inserting a node.
+        // 9. Let insertionLocation be the appropriate place for inserting a node.
+        // NOTE: This is computed after template is created, since creating a customized built-in element can run
+        //       script that changes the DOM, and before template is pushed onto the stack of open elements, since
+        //       afterwards the appropriate place for inserting a node would be inside template's template contents.
+        // 10. Push template onto the stack of open elements so that it is the new current node.
+        // NB: This helper creates template (step 8) and pushes it (step 10) without inserting it into the DOM. It computes
+        //     the target parent before creating template, and we compute insertionLocation (step 9) afterwards, below.
+        let template = self.insert_foreign_element_for(token, RustFfiHtmlNamespace::Html, true);
+        let template_node = self.stack_of_open_elements.pop().unwrap();
+        let insertion_location = self.appropriate_place_for_inserting_node(None);
+        self.stack_of_open_elements.push(template_node);
+
+        // 11. Let sanitizerAction be "Keep".
+        // 12. If the parser's parser sanitizer configuration is not null, then set sanitizerAction to the result of
+        //     getting the sanitizer action for an element name given template's local name, template's namespace, and
+        //     the parser's parser sanitizer configuration.
+        let sanitizer_action = self.sanitizer_action(template);
+
+        // 13. Switch on sanitizerAction:
+        match sanitizer_action {
+            // -> "Remove"
+            // -> "Replace with children"
+            //    Return.
+            //    NOTE: A template element has no children (its parsed contents are placed in its template contents
+            //          DocumentFragment), so replacing it with its children has the same effect as removing it.
+            SanitizerAction::Remove | SanitizerAction::ReplaceWithChildren => return,
+            // -> "Keep"
+            SanitizerAction::Keep => {}
+        }
+
+        // NB: The shadowroot* attributes are read from template, whose attributes were sanitized when it was created
+        //     from the token.
+        let shadow_root_attributes = unsafe { ladybird_html_parser_declarative_shadow_root_attributes(template) };
+
+        // 1. If template's shadowrootmode attribute is not in the None state:
+        let mode = if shadow_root_attributes & SHADOW_ROOT_MODE_OPEN != 0 {
+            Some(RustFfiHtmlShadowRootMode::Open)
+        } else if shadow_root_attributes & SHADOW_ROOT_MODE_CLOSED != 0 {
+            Some(RustFfiHtmlShadowRootMode::Closed)
+        } else {
+            None
+        };
+        let Some(mode) = mode else {
+            // FIXME: 2. Otherwise, if template has a for attribute:
+            //           1. Let scope be the target parent of the adjusted insertion location given insertionLocation.
+            //           2. If scope is the body element of its node document, then set scope to its parent.
+            //           3. Let success be the result of preparing content patching given scope and template.
+            //           4. If success is false, then insert an element at the adjusted insertion location with template,
+            //              insertionLocation, and true.
+            // 3. Otherwise, insert an element at the adjusted insertion location with template, insertionLocation, and
+            //    true.
+            self.insert_element_at_adjusted_insertion_location(template, Some(insertion_location), true);
+            return;
         };
 
-        //    - document's allow declarative shadow roots is true; or
-        let parser_allows_declarative_shadow_roots = self.allow_declarative_shadow_roots;
-
-        //    - the adjusted current node is not the topmost element in the stack of open elements,
-        let adjusted_current_node = self.adjusted_current_node().map(|node| node.handle);
-        let adjusted_current_node_is_not_topmost_element = adjusted_current_node.is_some_and(|adjusted_current_node| {
-            self.stack_of_open_elements
-                .first()
-                .is_none_or(|topmost_element| topmost_element.handle != adjusted_current_node)
-        });
-
-        // then insert an HTML element for the token.
-        if mode.is_none() || !parser_allows_declarative_shadow_roots || !adjusted_current_node_is_not_topmost_element {
-            self.insert_html_element_for(token);
+        // 1. If any of the following are true:
+        //    - the parser's allow declarative shadow roots is false;
+        //    - hostIsRoot is true; or
+        //    - the parser's insertion target redirection map[declarativeShadowHostElement] exists,
+        //    then insert an element at the adjusted insertion location with template, insertionLocation, and true, and
+        //    return.
+        //    NOTE: The last condition applies when declarativeShadowHostElement is replaced with its children as part
+        //          of sanitization. Since that element is never inserted, a shadow root attached to it would be lost.
+        //          Instead, template is inserted as a regular template element, where the replaced element's children
+        //          are inserted.
+        if !self.allow_declarative_shadow_roots
+            || host_is_root
+            || self
+                .insertion_target_redirection_map
+                .contains_key(&declarative_shadow_host_element)
+        {
+            self.insert_element_at_adjusted_insertion_location(template, Some(insertion_location), true);
             return;
         }
 
-        // 10. Otherwise:
-        // 1. Let declarativeShadowHostElement be adjusted current node.
-        let declarative_shadow_host_element = adjusted_current_node.unwrap();
+        // 2. Let mode be template's shadowrootmode attribute's value.
+        // 3. Let delegatesFocus be true if template has a shadowrootdelegatesfocus attribute; otherwise false.
+        let delegates_focus = shadow_root_attributes & SHADOW_ROOT_DELEGATES_FOCUS != 0;
 
-        // 2. Let template be the result of insert a foreign element for templateStartTag, with HTML namespace and true.
-        let template = self.insert_foreign_element_for(token, RustFfiHtmlNamespace::Html, true);
+        // 4. Let serializable be true if template has a shadowrootserializable attribute; otherwise false.
+        let serializable = shadow_root_attributes & SHADOW_ROOT_SERIALIZABLE != 0;
 
-        // 3. Let mode be templateStartTag's shadowrootmode attribute's value.
-        let mode = mode.unwrap();
+        // 5. Let slotAssignment be "named".
+        // 6. If template's shadowrootslotassignment attribute is in the Manual state, then set slotAssignment to
+        //    "manual".
+        let slot_assignment = if shadow_root_attributes & SHADOW_ROOT_SLOT_ASSIGNMENT_MANUAL != 0 {
+            RustFfiHtmlSlotAssignmentMode::Manual
+        } else {
+            RustFfiHtmlSlotAssignmentMode::Named
+        };
 
-        // 4. Let slotAssignment be "named".
-        let mut slot_assignment = RustFfiHtmlSlotAssignmentMode::Named;
+        // 7. Let clonable be true if template has a shadowrootclonable attribute; otherwise false.
+        let clonable = shadow_root_attributes & SHADOW_ROOT_CLONABLE != 0;
 
-        // 5. If templateStartTag's shadowrootslotassignment attribute is in the Manual state, then set slotAssignment to "manual".
-        if token
-            .attribute("shadowrootslotassignment")
-            .is_some_and(|value| value.eq_ignore_ascii_case("manual"))
-        {
-            slot_assignment = RustFfiHtmlSlotAssignmentMode::Manual;
-        }
-
-        // 6. Let clonable be true if templateStartTag has a shadowrootclonable attribute; otherwise false.
-        let clonable = token.has_attribute("shadowrootclonable");
-
-        // 7. Let serializable be true if templateStartTag has a shadowrootserializable attribute; otherwise false.
-        let serializable = token.has_attribute("shadowrootserializable");
-
-        // 8. Let delegatesFocus be true if templateStartTag has a shadowrootdelegatesfocus attribute; otherwise false.
-        let delegates_focus = token.has_attribute("shadowrootdelegatesfocus");
-
-        // 9. If declarativeShadowHostElement is a shadow host, then insert an element at the adjusted insertion location with template.
+        // 8. If declarativeShadowHostElement is a shadow host, then insert an element at the adjusted insertion location
+        //    with template, insertionLocation, and true.
         if self.is_shadow_host(declarative_shadow_host_element) {
-            // AD-HOC: Reuse the pre-template insertion location to avoid inserting the template into its own contents.
-            self.insert_element_at_insertion_location(adjusted_insertion_location, template);
+            self.insert_element_at_adjusted_insertion_location(template, Some(insertion_location), true);
+            return;
         }
-        // 10. Otherwise:
-        else {
-            // 1. Let registry be null if templateStartTag has a shadowrootcustomelementregistry attribute;
-            //    otherwise declarativeShadowHostElement's node document's custom element registry.
 
-            // 2. Attach a shadow root with declarativeShadowHostElement, mode, clonable, serializable, delegatesFocus, slotAssignment, and registry.
-            let shadow_root = self.attach_declarative_shadow_root(DeclarativeShadowRootInit {
-                host: declarative_shadow_host_element,
-                mode,
-                slot_assignment,
-                clonable,
-                serializable,
-                delegates_focus,
-                keep_custom_element_registry_null: token.has_attribute("shadowrootcustomelementregistry"),
-            });
+        // 9. Otherwise:
+        // 1. Let registry be null if template has a shadowrootcustomelementregistry attribute; otherwise
+        //    declarativeShadowHostElement's node document's custom element registry.
+        // 2. Attach a shadow root with declarativeShadowHostElement, mode, delegatesFocus, serializable,
+        //    slotAssignment, clonable, and registry.
+        let shadow_root = self.attach_declarative_shadow_root(DeclarativeShadowRootInit {
+            host: declarative_shadow_host_element,
+            mode,
+            slot_assignment,
+            clonable,
+            serializable,
+            delegates_focus,
+            keep_custom_element_registry_null: shadow_root_attributes & SHADOW_ROOT_CUSTOM_ELEMENT_REGISTRY != 0,
+        });
 
-            // If an exception is thrown, then catch it and:
-            if shadow_root == 0 {
-                // 1. Insert an element at the adjusted insertion location with template.
-                // AD-HOC: Reuse the pre-template insertion location to avoid inserting the template into its own contents.
-                self.insert_element_at_insertion_location(adjusted_insertion_location, template);
+        //    If an exception is thrown, then catch it and:
+        if shadow_root == 0 {
+            // 1. Insert an element at the adjusted insertion location with template, insertionLocation, and true.
+            self.insert_element_at_adjusted_insertion_location(template, Some(insertion_location), true);
 
-                // 2. The user agent may report an error to the developer console.
+            // 2. The user agent may report an error to the developer console.
 
-                // 3. Return.
-                return;
-            }
-
-            // 3. Let shadow be declarativeShadowHostElement's shadow root.
-
-            // 4. Set shadow's declarative to true.
-
-            // 5. Set template's template contents to shadow.
-            self.set_template_content(template, shadow_root);
-            self.stack_of_open_elements.last_mut().unwrap().template_content = Some(shadow_root);
-
-            // 6. Set shadow's available to element internals to true.
-
-            // 7. If templateStartTag has a shadowrootcustomelementregistry attribute, then set shadow's keep custom element registry null to true.
+            // 3. Return.
+            return;
         }
+
+        // 3. Let shadow be declarativeShadowHostElement's shadow root.
+        // 4. Set shadow's available to element internals to true.
+        // 5. Set shadow's declarative to true.
+        // NB: The C++ attachment helper performs steps 3 through 5.
+
+        // 6. Set template's template contents to shadow.
+        self.set_template_content(template, shadow_root);
+        self.stack_of_open_elements.last_mut().unwrap().template_content = Some(shadow_root);
+
+        // 7. If template has a shadowrootcustomelementregistry attribute, then set shadow's keep custom element
+        //    registry null to true.
+        // NB: The C++ attachment helper also sets this flag.
     }
 
     fn handle_template_end_tag(&mut self) {
@@ -3498,17 +3947,27 @@ impl TreeBuilder {
         self.generate_all_implied_end_tags_thoroughly();
 
         // 2. If the current node is not a template element, then this is a parse error.
-        if !self.current_node_named("template") {
+        if !self.current_node_named(tag_name!("template")) {
             self.parse_error("template end tag with different current node");
         }
 
-        // 3. Pop elements from the stack of open elements until a template element has been popped from the stack.
-        self.pop_until_tag_name_has_been_popped("template");
-        // 4. Clear the list of active formatting elements up to the last marker.
+        // FIXME: 3. Let template be the last template element in the stack of open elements.
+        // FIXME: 4. If template's insertion target is not null:
+        //           1. Let start be template's insertion start marker.
+        //           2. Let end be template's insertion end marker.
+        //           3. Assert: start is not null.
+        //           4. If start's parent is not null, then remove start.
+        //           5. If end is not null and end's parent is not null, then remove end.
+        //           6. Set template's insertion target to null.
+        //           7. Set template's insertion start marker to null.
+        //           8. Set template's insertion end marker to null.
+        // 5. Pop elements from the stack of open elements until a template element has been popped from the stack.
+        self.pop_until_tag_name_has_been_popped(tag_name!("template"));
+        // 6. Clear the list of active formatting elements up to the last marker.
         self.clear_the_list_of_active_formatting_elements_up_to_the_last_marker();
-        // 5. Pop the current template insertion mode off the stack of template insertion modes.
+        // 7. Pop the current template insertion mode off the stack of template insertion modes.
         self.stack_of_template_insertion_modes.pop();
-        // 6. Reset the insertion mode appropriately.
+        // 8. Reset the insertion mode appropriately.
         self.reset_the_insertion_mode_appropriately();
     }
 
@@ -3517,23 +3976,33 @@ impl TreeBuilder {
         unsafe { ladybird_html_parser_set_document_quirks_mode(self.host, mode) }
     }
 
+    fn document_is_iframe_srcdoc_document(&self) -> bool {
+        unsafe { ladybird_html_parser_document_is_iframe_srcdoc_document(self.host) }
+    }
+
     // https://html.spec.whatwg.org/multipage/parsing.html#insert-a-comment
-    fn insert_comment(&mut self, data: &str, insertion_location: Option<AdjustedInsertionLocation>) {
-        // 1. Let data be the data given in the comment token being processed.
+    fn insert_comment(&mut self, data: Utf16View<'_>, insertion_location: Option<AdjustedInsertionLocation>) {
+        // 1. If the parser's parser sanitizer configuration is non-null and the parser's parser sanitizer configuration
+        //    does not allow comments, then return.
+        if self.sanitizing && !self.sanitizer_allows_comments {
+            return;
+        }
+
+        // 2. Let data be the data given in the comment token being processed.
         self.flush_character_insertions();
 
-        // 2. Set insertionLocation to the adjusted insertion location given insertionLocation.
+        // 3. Let (targetParent, referenceChild) be the adjusted insertion location given insertionLocation.
         let insertion_location = self.adjusted_insertion_location(insertion_location);
 
-        // 3. Create a Comment node whose data attribute is set to data and whose node document is the same as that of
-        //    the node in which the adjusted insertion location finds itself.
+        // 4. Let comment be the result of creating a comment node given targetParent's node document and data.
+        // NB: The host creates the comment in the parser document; insertion adopts it into targetParent's document.
         let comment = self.create_comment(data);
 
-        // 4. Insert the newly created node at insertionLocation.
+        // 5. Insert comment into targetParent before referenceChild.
         self.insert_node_at_insertion_location(insertion_location, comment);
     }
 
-    fn append_comment_to_node(&mut self, parent: usize, data: &str) {
+    fn append_comment_to_node(&mut self, parent: usize, data: Utf16View<'_>) {
         let insertion_location = AdjustedInsertionLocation {
             parent,
             offset: APPEND_CHILD_OFFSET,
@@ -3543,9 +4012,10 @@ impl TreeBuilder {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#insert-a-character
     fn insert_character(&mut self, code_point: u32) {
-        if let Some(character) = char::from_u32(code_point) {
-            self.pending_text.push(character);
-        }
+        // SAFETY: TreeBuilder is only constructed with a tokenizer pointer owned by the C++ HTMLParser's Rust
+        //         tokenizer handle, and the handle outlives each parser run.
+        let input = unsafe { &self.tokenizer.as_ref().input };
+        self.pending_text.push_code_point(code_point, input);
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#insert-a-character
@@ -3555,22 +4025,29 @@ impl TreeBuilder {
         }
         // AD-HOC: Coalesce consecutive character tokens before asking the host to insert text. The host still runs the
         // same DOM insertion logic for the adjusted insertion location.
-        let data = std::mem::take(&mut self.pending_text);
+        let input_run = self.pending_text.input_run.take();
+        let mut code_units = std::mem::take(&mut self.pending_text.code_units);
 
         let insertion_location = self.adjusted_insertion_location_for_text();
-        self.insert_text(insertion_location, &data);
+        if let Some(input_run) = input_run {
+            // OPTIMIZATION: Text that is one run of the input is handed to the host from the input buffer itself.
+            // SAFETY: TreeBuilder is only constructed with a tokenizer pointer owned by the C++ HTMLParser's Rust
+            //         tokenizer handle, and the handle outlives each parser run.
+            let input = unsafe { &self.tokenizer.as_ref().input };
+            self.insert_text(insertion_location, input.slice(input_run.range), input_run.is_ascii);
+        } else {
+            self.insert_text(insertion_location, Utf16View::Utf16(&code_units), false);
+        }
+        // OPTIMIZATION: Keep small text buffers for the next run without retaining large text nodes.
+        if code_units.capacity() <= 4096 && self.pending_text.is_empty() {
+            code_units.clear();
+            self.pending_text.code_units = code_units;
+        }
     }
 
-    fn insert_text(&mut self, insertion_location: AdjustedInsertionLocation, data: &str) {
-        let data = data.encode_utf16().collect::<Vec<_>>();
-        unsafe {
-            ladybird_html_parser_insert_text(
-                insertion_location.parent,
-                insertion_location.offset,
-                data.as_ptr(),
-                data.len(),
-            )
-        }
+    fn insert_text(&mut self, insertion_location: AdjustedInsertionLocation, text: Utf16View<'_>, is_ascii: bool) {
+        let AdjustedInsertionLocation { parent, offset } = insertion_location;
+        unsafe { ladybird_html_parser_insert_text(parent, offset, text.into(), is_ascii) }
     }
 
     fn add_missing_attributes_to_element(&mut self, element: usize, token: &Token) {
@@ -3578,18 +4055,12 @@ impl TreeBuilder {
             return;
         };
         for attribute in attributes {
-            let local_name = std::str::from_utf8(attribute.local_name_bytes())
-                .unwrap_or_default()
-                .encode_utf16()
-                .collect::<Vec<_>>();
-            let value = attribute.value.encode_utf16().collect::<Vec<_>>();
             unsafe {
                 ladybird_html_parser_add_missing_attribute(
+                    self.host,
                     element,
-                    local_name.as_ptr(),
-                    local_name.len(),
-                    value.as_ptr(),
-                    value.len(),
+                    attribute.local_name.raw_identity(),
+                    attribute.value.as_slice().into(),
                 );
             }
         }
@@ -3607,29 +4078,30 @@ impl TreeBuilder {
         let node = self.stack_of_open_elements.pop();
         if let Some(node) = node.as_ref() {
             // https://html.spec.whatwg.org/multipage/parsing.html#stack-of-open-elements
-            // When the current node is removed from the stack of open elements, process internal resource links.
+            // FIXME: When the current node is removed from the stack of open elements, process internal resource links
+            //        given the current node's node document.
             //
             // AD-HOC: Callers flush buffered text before popping so option selectedcontent cloning sees up-to-date text.
-            self.handle_element_popped(node.handle);
+            self.handle_element_popped(node);
         }
         node
     }
 
-    fn pop_until_tag_name_has_been_popped(&mut self, tag_name: &str) {
+    fn pop_until_tag_name_has_been_popped(&mut self, tag_name: impl HtmlNameMatcher) {
         self.flush_character_insertions();
         while self.stack_of_open_elements.len() > 1 {
             let node = self.pop_stack_node().unwrap();
-            if node.local_name == tag_name && node.namespace_ == RustFfiHtmlNamespace::Html {
+            if tag_name.matches(&node.local_name) && node.namespace_ == RustFfiHtmlNamespace::Html {
                 break;
             }
         }
     }
 
-    fn pop_until_one_of_tag_names_has_been_popped(&mut self, tag_names: &[&str]) {
+    fn pop_until_one_of_tag_names_has_been_popped(&mut self, tag_names: &[KnownName]) {
         self.flush_character_insertions();
         while self.stack_of_open_elements.len() > 1 {
             let node = self.pop_stack_node().unwrap();
-            if node.namespace_ == RustFfiHtmlNamespace::Html && tag_names.contains(&node.local_name.as_str()) {
+            if node.namespace_ == RustFfiHtmlNamespace::Html && node.local_name.is_one_of(tag_names) {
                 break;
             }
         }
@@ -3641,13 +4113,13 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#generate-implied-end-tags
-    fn generate_implied_end_tags_except(&mut self, exception: &str) {
+    fn generate_implied_end_tags_except(&mut self, exception: impl HtmlNameMatcher) {
         self.flush_character_insertions();
         while self.stack_of_open_elements.len() > 1
             && self
                 .stack_of_open_elements
                 .last()
-                .is_some_and(|node| node.local_name != exception && is_implied_end_tag(node.local_name.as_str()))
+                .is_some_and(|node| !exception.matches(&node.local_name) && is_implied_end_tag(&node.local_name))
         {
             self.pop_stack_node();
         }
@@ -3659,7 +4131,7 @@ impl TreeBuilder {
         while self
             .stack_of_open_elements
             .last()
-            .is_some_and(|node| is_thoroughly_implied_end_tag(node.local_name.as_str()))
+            .is_some_and(|node| is_thoroughly_implied_end_tag(&node.local_name))
         {
             self.pop_stack_node();
         }
@@ -3671,9 +4143,9 @@ impl TreeBuilder {
         // While the current node is not a table, template, or html element, pop elements from the stack of open
         // elements.
         while self.stack_of_open_elements.len() > 1
-            && !self.current_node_named("table")
-            && !self.current_node_named("template")
-            && !self.current_node_named("html")
+            && !self.current_node_named(tag_name!("table"))
+            && !self.current_node_named(tag_name!("template"))
+            && !self.current_node_named(tag_name!("html"))
         {
             self.pop_stack_node();
         }
@@ -3685,11 +4157,11 @@ impl TreeBuilder {
         // While the current node is not a tbody, tfoot, thead, template, or html element, pop elements from the stack
         // of open elements.
         while self.stack_of_open_elements.len() > 1
-            && !self.current_node_named("tbody")
-            && !self.current_node_named("tfoot")
-            && !self.current_node_named("thead")
-            && !self.current_node_named("template")
-            && !self.current_node_named("html")
+            && !self.current_node_named(tag_name!("tbody"))
+            && !self.current_node_named(tag_name!("tfoot"))
+            && !self.current_node_named(tag_name!("thead"))
+            && !self.current_node_named(tag_name!("template"))
+            && !self.current_node_named(tag_name!("html"))
         {
             self.pop_stack_node();
         }
@@ -3700,9 +4172,9 @@ impl TreeBuilder {
         self.flush_character_insertions();
         // While the current node is not a tr, template, or html element, pop elements from the stack of open elements.
         while self.stack_of_open_elements.len() > 1
-            && !self.current_node_named("tr")
-            && !self.current_node_named("template")
-            && !self.current_node_named("html")
+            && !self.current_node_named(tag_name!("tr"))
+            && !self.current_node_named(tag_name!("template"))
+            && !self.current_node_named(tag_name!("html"))
         {
             self.pop_stack_node();
         }
@@ -3710,18 +4182,26 @@ impl TreeBuilder {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#has-an-element-in-scope
     fn has_heading_in_scope(&self) -> bool {
-        ["h1", "h2", "h3", "h4", "h5", "h6"]
-            .iter()
-            .any(|tag_name| self.has_in_scope(tag_name))
+        [
+            tag_name!("h1"),
+            tag_name!("h2"),
+            tag_name!("h3"),
+            tag_name!("h4"),
+            tag_name!("h5"),
+            tag_name!("h6"),
+        ]
+        .iter()
+        .any(|tag_name| self.has_in_scope(*tag_name))
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#has-an-element-in-button-scope
-    fn has_in_button_scope(&self, tag_name: &str) -> bool {
+    fn has_in_button_scope(&self, tag_name: KnownName) -> bool {
         for node in self.stack_of_open_elements.iter().rev() {
             if node.namespace_ == RustFfiHtmlNamespace::Html && node.local_name == tag_name {
                 return true;
             }
-            if is_scope_boundary(node) || (node.namespace_ == RustFfiHtmlNamespace::Html && node.local_name == "button")
+            if is_scope_boundary(node)
+                || (node.namespace_ == RustFfiHtmlNamespace::Html && node.local_name == tag_name!("button"))
             {
                 return false;
             }
@@ -3730,13 +4210,14 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#has-an-element-in-list-item-scope
-    fn has_in_list_item_scope(&self, tag_name: &str) -> bool {
+    fn has_in_list_item_scope(&self, tag_name: KnownName) -> bool {
         for node in self.stack_of_open_elements.iter().rev() {
             if node.namespace_ == RustFfiHtmlNamespace::Html && node.local_name == tag_name {
                 return true;
             }
             if is_scope_boundary(node)
-                || (node.namespace_ == RustFfiHtmlNamespace::Html && matches!(node.local_name.as_str(), "ol" | "ul"))
+                || (node.namespace_ == RustFfiHtmlNamespace::Html
+                    && node.local_name.is_one_of(&[tag_name!("ol"), tag_name!("ul")]))
             {
                 return false;
             }
@@ -3745,9 +4226,9 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#has-an-element-in-scope
-    fn has_in_scope(&self, tag_name: &str) -> bool {
+    fn has_in_scope(&self, tag_name: impl HtmlNameMatcher) -> bool {
         for node in self.stack_of_open_elements.iter().rev() {
-            if node.namespace_ == RustFfiHtmlNamespace::Html && node.local_name == tag_name {
+            if node.namespace_ == RustFfiHtmlNamespace::Html && tag_name.matches(&node.local_name) {
                 return true;
             }
             if is_scope_boundary(node) {
@@ -3771,13 +4252,15 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#has-an-element-in-table-scope
-    fn has_in_table_scope(&self, tag_name: &str) -> bool {
+    fn has_in_table_scope(&self, tag_name: impl HtmlNameMatcher) -> bool {
         for node in self.stack_of_open_elements.iter().rev() {
-            if node.namespace_ == RustFfiHtmlNamespace::Html && node.local_name == tag_name {
+            if node.namespace_ == RustFfiHtmlNamespace::Html && tag_name.matches(&node.local_name) {
                 return true;
             }
             if node.namespace_ == RustFfiHtmlNamespace::Html
-                && matches!(node.local_name.as_str(), "html" | "table" | "template")
+                && node
+                    .local_name
+                    .is_one_of(&[tag_name!("html"), tag_name!("table"), tag_name!("template")])
             {
                 return false;
             }
@@ -3788,18 +4271,35 @@ impl TreeBuilder {
     fn current_node_is_heading(&self) -> bool {
         self.stack_of_open_elements.last().is_some_and(|node| {
             node.namespace_ == RustFfiHtmlNamespace::Html
-                && matches!(node.local_name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                && node.local_name.is_one_of(&[
+                    tag_name!("h1"),
+                    tag_name!("h2"),
+                    tag_name!("h3"),
+                    tag_name!("h4"),
+                    tag_name!("h5"),
+                    tag_name!("h6"),
+                ])
         })
     }
 
-    fn has_on_stack_of_open_elements(&self, tag_name: &str) -> bool {
+    fn has_on_stack_of_open_elements(&self, tag_name: KnownName) -> bool {
         self.stack_of_open_elements
             .iter()
             .any(|node| node.namespace_ == RustFfiHtmlNamespace::Html && node.local_name == tag_name)
     }
 
     fn has_template_element_on_stack_of_open_elements(&self) -> bool {
-        self.has_on_stack_of_open_elements("template")
+        self.has_on_stack_of_open_elements(tag_name!("template"))
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#parsing-template-contents
+    fn parsing_template_contents(&self) -> bool {
+        // An HTML parser is parsing template contents if there is a template element on the stack of open elements, or
+        // the parser's fragment context element is a template element.
+        self.has_template_element_on_stack_of_open_elements()
+            || self.context_element.as_ref().is_some_and(|element| {
+                element.local_name == tag_name!("template") && element.namespace_ == RustFfiHtmlNamespace::Html
+            })
     }
 
     fn pop_until_heading_has_been_popped(&mut self) {
@@ -3807,7 +4307,14 @@ impl TreeBuilder {
         while self.stack_of_open_elements.len() > 1 {
             let node = self.pop_stack_node().unwrap();
             if node.namespace_ == RustFfiHtmlNamespace::Html
-                && matches!(node.local_name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                && node.local_name.is_one_of(&[
+                    tag_name!("h1"),
+                    tag_name!("h2"),
+                    tag_name!("h3"),
+                    tag_name!("h4"),
+                    tag_name!("h5"),
+                    tag_name!("h6"),
+                ])
             {
                 break;
             }
@@ -3817,13 +4324,13 @@ impl TreeBuilder {
     // https://html.spec.whatwg.org/multipage/parsing.html#close-a-p-element
     fn close_a_p_element(&mut self) {
         // 1. Generate implied end tags, except for p elements.
-        self.generate_implied_end_tags_except("p");
+        self.generate_implied_end_tags_except(tag_name!("p"));
         // 2. If the current node is not a p element, then this is a parse error.
-        if !self.current_node_named("p") {
+        if !self.current_node_named(tag_name!("p")) {
             self.parse_error("current node is not p element while closing p element");
         }
         // 3. Pop elements from the stack of open elements until a p element has been popped from the stack.
-        self.pop_until_tag_name_has_been_popped("p");
+        self.pop_until_tag_name_has_been_popped(tag_name!("p"));
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#close-the-cell
@@ -3831,12 +4338,12 @@ impl TreeBuilder {
         // 1. Generate implied end tags.
         self.generate_implied_end_tags();
         // 2. If the current node is not now a td element or a th element, then this is a parse error.
-        if !self.current_node_is_one_of(&["td", "th"]) {
+        if !self.current_node_is_one_of(&[tag_name!("td"), tag_name!("th")]) {
             self.parse_error("current node is not a cell element while closing cell");
         }
         // 3. Pop elements from the stack of open elements until a td element or a th element has been popped from the
         //    stack.
-        self.pop_until_one_of_tag_names_has_been_popped(&["td", "th"]);
+        self.pop_until_one_of_tag_names_has_been_popped(&[tag_name!("td"), tag_name!("th")]);
         // 4. Clear the list of active formatting elements up to the last marker.
         self.clear_the_list_of_active_formatting_elements_up_to_the_last_marker();
         // 5. Switch the insertion mode to "in row".
@@ -3844,11 +4351,10 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#appropriate-place-for-inserting-a-node
-    // The appropriate place for inserting a node, optionally using a particular override target, is the position in an
-    // element returned by running the following steps:
+    // To find the appropriate place for inserting a node, given an optional Node overrideTarget (default null), perform
+    // the following steps. They return an insertion location.
     fn appropriate_place_for_inserting_node(&self, override_target: Option<usize>) -> AdjustedInsertionLocation {
-        // 1. If there was an override target specified, then let target be the override target.
-        //    Otherwise, let target be the current node.
+        // 1. Let targetParent be overrideTarget if it is not null; otherwise the current node.
         let target = override_target.unwrap_or_else(|| self.current_node_handle());
         let Some(target_node) = self.stack_of_open_elements.iter().find(|node| node.handle == target) else {
             return AdjustedInsertionLocation {
@@ -3857,33 +4363,34 @@ impl TreeBuilder {
             };
         };
 
-        // 2. Determine the adjusted insertion location using the first matching steps from the following list:
+        // 2. Let referenceChild be null.
+        // NB: A null referenceChild is represented by APPEND_CHILD_OFFSET; otherwise offset is the child's index.
         let mut adjusted_insertion_location;
 
-        //   -> If foster parenting is enabled and target is a table, tbody, tfoot, thead, or tr element
+        // 3. If foster parenting is enabled and targetParent is a table, tbody, tfoot, thead, or tr element:
         //  NOTE: Foster parenting happens when content is misnested in tables.
         if self.foster_parenting_enabled
             && target_node.namespace_ == RustFfiHtmlNamespace::Html
-            && matches!(
-                target_node.local_name.as_str(),
-                "table" | "tbody" | "tfoot" | "thead" | "tr"
-            )
+            && target_node.local_name.is_one_of(&[
+                tag_name!("table"),
+                tag_name!("tbody"),
+                tag_name!("tfoot"),
+                tag_name!("thead"),
+                tag_name!("tr"),
+            ])
         {
-            // 1. Let last template be the last template element in the stack of open elements, if any.
-            let last_template_index = self
-                .stack_of_open_elements
-                .iter()
-                .rposition(|node| node.local_name == "template" && node.namespace_ == RustFfiHtmlNamespace::Html);
+            // 1. Let lastTemplateOrTable be the last template or table element in the stack of open elements if there
+            //    is one; otherwise null.
+            // NB: Separate template and table searches find which is last in the stack.
+            let last_template_index = self.stack_of_open_elements.iter().rposition(|node| {
+                node.local_name == tag_name!("template") && node.namespace_ == RustFfiHtmlNamespace::Html
+            });
 
-            // 2. Let last table be the last table element in the stack of open elements, if any.
-            let last_table_index = self
-                .stack_of_open_elements
-                .iter()
-                .rposition(|node| node.local_name == "table" && node.namespace_ == RustFfiHtmlNamespace::Html);
+            let last_table_index = self.stack_of_open_elements.iter().rposition(|node| {
+                node.local_name == tag_name!("table") && node.namespace_ == RustFfiHtmlNamespace::Html
+            });
 
-            // 3. If there is a last template and either there is no last table, or there is one, but last template is
-            //    lower (more recently added) than last table in the stack of open elements, then let adjusted insertion
-            //    location be inside last template's template contents, after its last child (if any), and abort these steps.
+            // 3. If lastTemplateOrTable is a template element, then set targetParent to lastTemplateOrTable.
             if let Some(template_index) = last_template_index
                 && last_table_index.is_none_or(|table_index| template_index > table_index)
             {
@@ -3894,9 +4401,9 @@ impl TreeBuilder {
                 };
             } else {
                 match last_table_index {
-                    // 4. If there is no last table, then let adjusted insertion location be inside the first element in
-                    //    the stack of open elements (the html element), after its last child (if any), and abort these
-                    //    steps. (fragment case)
+                    // 2. If lastTemplateOrTable is null, then return (the first element in the stack of open elements
+                    //    (the html element), null). (fragment case)
+                    // NB: The common return below produces this insertion location.
                     None => {
                         let parent = self.stack_of_open_elements.first().map(|node| node.handle).unwrap_or(0);
                         adjusted_insertion_location = AdjustedInsertionLocation {
@@ -3907,19 +4414,18 @@ impl TreeBuilder {
                     Some(table_index) => {
                         let table = self.stack_of_open_elements[table_index].handle;
                         let parent = self.parent_node(table);
-                        // 5. If last table has a parent node, then let adjusted insertion location be inside last table's
-                        //    parent node, immediately before last table, and abort these steps.
+                        // 4. Otherwise, if lastTemplateOrTable's parent is not null, then set targetParent to
+                        //    lastTemplateOrTable's parent and set referenceChild to lastTemplateOrTable.
                         if parent != 0 {
                             adjusted_insertion_location = AdjustedInsertionLocation {
                                 parent,
                                 offset: self.node_index(table),
                             };
                         } else {
-                            // 6. Let previous element be the element immediately above last table in the stack of open
-                            //    elements.
+                            // 5. Otherwise, set targetParent to the element immediately above lastTemplateOrTable in
+                            //    the stack of open elements.
                             let previous_element = &self.stack_of_open_elements[table_index - 1];
 
-                            // 7. Let adjusted insertion location be inside previous element, after its last child (if any).
                             adjusted_insertion_location = AdjustedInsertionLocation {
                                 parent: previous_element.handle,
                                 offset: APPEND_CHILD_OFFSET,
@@ -3932,18 +4438,21 @@ impl TreeBuilder {
             // NOTE: These steps are involved in part because it's possible for elements, the table element in this case
             //       in particular, to have been moved by a script around in the DOM, or indeed removed from the DOM entirely,
             //       after the element was inserted by the parser.
-        }
-        //   -> Otherwise
-        else {
-            // Let adjusted insertion location be inside target, after its last child (if any).
+        } else {
+            // NB: When foster parenting does not apply, keep targetParent and the null referenceChild.
             adjusted_insertion_location = AdjustedInsertionLocation {
                 parent: target_node.handle,
                 offset: APPEND_CHILD_OFFSET,
             };
         }
 
-        // 3. If the adjusted insertion location is inside a template element, let it instead be inside the template
-        //    element's template contents, after its last child (if any).
+        // 4. If targetParent is not a template element, then return (targetParent, referenceChild).
+        // 5. Let patchInsertionTarget be targetParent's insertion target.
+        // 6. If patchInsertionTarget is null, then return (targetParent's template contents, null).
+        // FIXME: 7. If targetParent's insertion end marker is not null and its parent is patchInsertionTarget, then
+        //           return (patchInsertionTarget, targetParent's insertion end marker).
+        // FIXME: 8. Return (patchInsertionTarget, null).
+        // NB: Templates currently always use their template contents; content-patching insertion targets are not stored.
         if let Some(node) = self
             .stack_of_open_elements
             .iter()
@@ -3954,7 +4463,6 @@ impl TreeBuilder {
             adjusted_insertion_location.offset = APPEND_CHILD_OFFSET;
         }
 
-        // 4. Return the adjusted insertion location.
         adjusted_insertion_location
     }
 
@@ -3964,19 +4472,35 @@ impl TreeBuilder {
         &self,
         insertion_location: Option<AdjustedInsertionLocation>,
     ) -> AdjustedInsertionLocation {
-        // 1. Let overrideTarget be null if insertionLocation is null; otherwise the node in which insertionLocation finds itself.
+        // 1. Let location be insertionLocation if insertionLocation is non-null; otherwise the appropriate place for
+        //    inserting a node.
+        // FIXME: Preserve a supplied insertion location, including its reference child, instead of recomputing it.
         let override_target = insertion_location.map(|insertion_location| insertion_location.parent);
 
-        // 2. Let the adjustedInsertionLocation be the appropriate place for inserting a node given overrideTarget.
+        // 2. Let (targetParent, refChild) be location.
+        // NB: The implementation currently recomputes the location using only the supplied parent.
         let adjusted_insertion_location = self.appropriate_place_for_inserting_node(override_target);
 
-        // 3. If the node in which the adjustedInsertionLocation finds itself is the first element in the stack of open
-        //    elements and the parser's root insertion target is non-null, then set the adjustedInsertionLocation to the
-        //    parser's root insertion target, after its last child (if any).
-        let adjusted_insertion_location = self.apply_root_insertion_target(adjusted_insertion_location);
+        // 3. If the parser's insertion target redirection map[targetParent] does not exist, then return location.
+        // 4. Assert: refChild is null.
+        // 5. Return the parser's insertion target redirection map[targetParent].
+        if let Some(redirected_location) = self.insertion_target_redirection(adjusted_insertion_location.parent) {
+            return redirected_location;
+        }
+        self.apply_root_insertion_target(adjusted_insertion_location)
+    }
 
-        // 4. Return the adjustedInsertionLocation.
-        adjusted_insertion_location
+    // https://html.spec.whatwg.org/multipage/parsing.html#adjusted-insertion-location
+    // NB: The adjusted insertion location given an insertion location, without recomputing the appropriate place for
+    //     inserting a node from the location's parent.
+    fn adjusted_insertion_location_for_location(
+        &self,
+        location: AdjustedInsertionLocation,
+    ) -> AdjustedInsertionLocation {
+        if let Some(redirected_location) = self.insertion_target_redirection(location.parent) {
+            return redirected_location;
+        }
+        self.apply_root_insertion_target(location)
     }
 
     fn apply_root_insertion_target(
@@ -3997,6 +4521,9 @@ impl TreeBuilder {
 
     fn adjusted_insertion_location_for_text(&self) -> AdjustedInsertionLocation {
         let insertion_location = self.appropriate_place_for_inserting_node(None);
+        if let Some(redirected_location) = self.insertion_target_redirection(insertion_location.parent) {
+            return redirected_location;
+        }
         if self.root_insertion_target == 0 {
             return insertion_location;
         }
@@ -4006,8 +4533,8 @@ impl TreeBuilder {
     fn insert_marker_at_the_end_of_the_list_of_active_formatting_elements(&mut self) {
         self.list_of_active_formatting_elements.push(ActiveFormattingElement {
             handle: 0,
-            local_name: String::new(),
-            attributes: Vec::new(),
+            local_name: HtmlName::default(),
+            attributes: OwnedAttributes::default(),
             is_marker: true,
         });
     }
@@ -4018,7 +4545,7 @@ impl TreeBuilder {
 
         // 1. If there are already three elements in the list of active formatting elements after the last marker, if any, or anywhere in the list if there are no markers,
         //    that have the same tag name, namespace, and attributes as element, then remove the earliest such element from the list of active formatting elements.
-        //    For these purposes, the attributes must be compared as they were when the elements were created by the parser; two elements have the same attributes if all their parsed attributes
+        //    For these purposes, the attributes must be compared as they were on the tokens for which the elements were created; two elements have the same attributes if all their parsed attributes
         //    can be paired such that the two attributes in each pair have identical names, namespaces, and values (the order of the attributes does not matter).
         let first_index_after_last_marker = self.active_formatting_elements_after_last_marker_start_index();
         let matching_entries = self.list_of_active_formatting_elements[first_index_after_last_marker..]
@@ -4045,7 +4572,7 @@ impl TreeBuilder {
         // 2. Add element to the list of active formatting elements.
         self.list_of_active_formatting_elements.push(ActiveFormattingElement {
             handle: element,
-            local_name: token.tag_name().to_string(),
+            local_name: token.tag_name().clone(),
             attributes,
             is_marker: false,
         });
@@ -4104,7 +4631,7 @@ impl TreeBuilder {
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#adoptionAgency
-    fn run_the_adoption_agency_algorithm(&mut self, tag_name: &str) {
+    fn run_the_adoption_agency_algorithm(&mut self, tag_name: impl HtmlNameMatcher + Copy) {
         // 1. Let subject be token's tag name.
         let subject = tag_name;
 
@@ -4146,7 +4673,7 @@ impl TreeBuilder {
                 .iter()
                 .enumerate()
                 .skip(active_formatting_elements_after_last_marker)
-                .rposition(|(_, entry)| entry.local_name == subject)
+                .rposition(|(_, entry)| subject.matches(&entry.local_name))
                 .map(|index| active_formatting_elements_after_last_marker + index)
             else {
                 //    If there is no such element, then act as described in the "any other end tag" entry above and return.
@@ -4216,13 +4743,37 @@ impl TreeBuilder {
             let mut bookmark = formatting_index;
 
             // 11. Let node and lastNode be furthestBlock.
+            // NB: A null lastNode is represented by 0.
             let mut node_index = furthest_block_index;
             let mut last_node = furthest_block.handle;
 
-            // 12. Let innerLoopCounter be 0.
+            // 12. Let pendingRedirects be an empty list.
+            let mut pending_redirects: Vec<usize> = Vec::new();
+
+            // 13. If the parser's parser sanitizer configuration is not null:
+            if self.sanitizing {
+                // 1. Let action be the result of getting the sanitizer action for an element name given lastNode's local
+                //    name, lastNode's namespace, and the parser's parser sanitizer configuration.
+                let action = self.sanitizer_action(last_node);
+
+                // 2. If action is not "Keep", then set lastNode to null.
+                if action != SanitizerAction::Keep {
+                    last_node = 0;
+                }
+
+                // 3. If action is "Replace with children", then append furthestBlock to pendingRedirects.
+                if action == SanitizerAction::ReplaceWithChildren {
+                    pending_redirects.push(furthest_block.handle);
+                }
+            }
+
+            // 14. Let innerLoopCounter be 0.
             let mut inner_loop_counter: u8 = 0;
 
-            // 13. While true:
+            // 15. Let bookmarkMoved be false.
+            let mut bookmark_moved = false;
+
+            // 16. While true:
             loop {
                 // 1. Increment innerLoopCounter by 1.
                 inner_loop_counter += 1;
@@ -4280,29 +4831,81 @@ impl TreeBuilder {
                     template_content: None,
                 };
 
-                // 7. If lastNode is furthestBlock,
-                if last_node == furthest_block.handle {
-                    // then move the aforementioned bookmark to be immediately after the new node in the list of active formatting elements.
+                // 7. If bookmarkMoved is false, then move the aforementioned bookmark to be immediately after the new
+                //    node in the list of active formatting elements, and set bookmarkMoved to true.
+                if !bookmark_moved {
                     bookmark = active_index + 1;
+                    bookmark_moved = true;
                 }
 
-                // 8. Append lastNode to node.
-                self.append_child(new_element, last_node);
+                // 8. Let nodeAction be "Keep".
+                // 9. If the parser's parser sanitizer configuration is not null, then set nodeAction to the result of
+                //    getting the sanitizer action for an element name given node's local name, node's namespace, and the
+                //    parser's parser sanitizer configuration.
+                let node_action = self.sanitizer_action(new_element);
 
-                // 9. Set lastNode to node.
-                last_node = new_element;
+                // 10. If nodeAction is not "Replace with children":
+                if node_action != SanitizerAction::ReplaceWithChildren {
+                    // 1. For each replacedElement of pendingRedirects: set the parser's insertion target redirection
+                    //    map[replacedElement] to (node, null).
+                    // 2. Empty pendingRedirects.
+                    for replaced_element in pending_redirects.drain(..) {
+                        self.insertion_target_redirection_map.insert(
+                            replaced_element,
+                            RedirectedInsertionLocation {
+                                parent: new_element,
+                                reference_child: 0,
+                            },
+                        );
+                    }
+                }
+
+                // 11. Switch on nodeAction:
+                match node_action {
+                    // -> "Keep"
+                    //    If lastNode is non-null, then append lastNode to node. Set lastNode to node.
+                    SanitizerAction::Keep => {
+                        if last_node != 0 {
+                            self.append_child(new_element, last_node);
+                        }
+                        last_node = new_element;
+                    }
+                    // -> "Remove"
+                    //    If lastNode is non-null and lastNode's parent is non-null, then remove lastNode. Set lastNode
+                    //    to null.
+                    SanitizerAction::Remove => {
+                        if last_node != 0 && self.parent_node(last_node) != 0 {
+                            unsafe { ladybird_html_parser_remove_node(last_node) };
+                        }
+                        last_node = 0;
+                    }
+                    // -> "Replace with children"
+                    //    Append node to pendingRedirects.
+                    SanitizerAction::ReplaceWithChildren => pending_redirects.push(new_element),
+                }
             }
 
-            // 14. Let insertionLocation be commonAncestor, after its last child, if any.
-            // 15. Insert whatever lastNode ended up being in the previous step at the adjusted insertion location given insertionLocation.
+            // 17. Let insertionLocation be the appropriate place for inserting a node given commonAncestor.
+            // 18. Let (target, refNode) be the adjusted insertion location given insertionLocation.
+            // NB: The adjusted-insertion-location helper currently performs the appropriate-place computation too.
             let adjusted_insertion_location = self.adjusted_insertion_location(Some(AdjustedInsertionLocation {
                 parent: common_ancestor,
                 offset: APPEND_CHILD_OFFSET,
             }));
-            self.insert_node_at_insertion_location(adjusted_insertion_location, last_node);
 
-            // 16. Create an element for the token for which formattingElement was created,
-            //     in the HTML namespace, with furthestBlock as the intended parent.
+            // 19. For each replacedElement of pendingRedirects: set the parser's insertion target redirection
+            //     map[replacedElement] to (target, refNode).
+            for replaced_element in pending_redirects {
+                self.set_insertion_target_redirection(replaced_element, adjusted_insertion_location);
+            }
+
+            // NB: Steps 20 and 21 implemented on C++ side. Both steps do nothing if lastNode is null.
+            if last_node != 0 {
+                self.reinsert_last_node_at_insertion_location(adjusted_insertion_location, last_node);
+            }
+
+            // 22. Let newElement be the result of creating an element for the token for which formattingElement was
+            //     created, in the HTML namespace, with furthestBlock as the intended parent.
             let Some(formatting_element_index) = self
                 .list_of_active_formatting_elements
                 .iter()
@@ -4313,14 +4916,50 @@ impl TreeBuilder {
             let entry = self.list_of_active_formatting_elements[formatting_element_index].clone();
             let new_element = self.create_html_element_for_active_formatting_element(&entry, furthest_block.handle);
 
-            // 17. Take all of the child nodes of furthestBlock and append them to the element created in the last step.
-            self.move_all_children(furthest_block.handle, new_element);
+            // FIXME: Perform steps 23 and 24 before the child mutations in step 27.
+            // 25. Let sanitizerAction be "Keep".
+            // 26. If the parser's parser sanitizer configuration is not null, then set sanitizerAction to the result of
+            //     getting the sanitizer action for an element name given newElement's local name, newElement's
+            //     namespace, and the parser's parser sanitizer configuration.
+            let sanitizer_action = self.sanitizer_action(new_element);
 
-            // 18. Append that new element to furthestBlock.
-            self.append_child(furthest_block.handle, new_element);
+            // 27. Switch on sanitizerAction:
+            let furthest_block_location = AdjustedInsertionLocation {
+                parent: furthest_block.handle,
+                offset: APPEND_CHILD_OFFSET,
+            };
+            match sanitizer_action {
+                // -> "Replace with children"
+                //    Set the parser's insertion target redirection map[newElement] to the adjusted insertion location
+                //    given (furthestBlock, null).
+                SanitizerAction::ReplaceWithChildren => {
+                    let location = self.adjusted_insertion_location_for_location(furthest_block_location);
+                    self.set_insertion_target_redirection(new_element, location);
+                }
+                // -> "Remove"
+                //    Take all of the child nodes of furthestBlock and append them to newElement.
+                SanitizerAction::Remove => self.move_all_children(furthest_block.handle, new_element),
+                // -> "Keep"
+                SanitizerAction::Keep => {
+                    // 1. Take all of the child nodes of furthestBlock and append them to newElement.
+                    self.move_all_children(furthest_block.handle, new_element);
 
-            // 19. Remove formattingElement from the list of active formatting elements,
-            //     and insert the new element into the list of active formatting elements at the position of the aforementioned bookmark.
+                    // 2. Let (newElementParent, newElementRefNode) be the adjusted insertion location given
+                    //    (furthestBlock, null).
+                    // 3. Insert newElement into newElementParent before newElementRefNode.
+                    // NB: Without sanitization, the adjusted insertion location given (furthestBlock, null) is
+                    //     (furthestBlock, null).
+                    if self.sanitizing {
+                        let location = self.adjusted_insertion_location_for_location(furthest_block_location);
+                        self.insert_node_at_insertion_location(location, new_element);
+                    } else {
+                        self.append_child(furthest_block.handle, new_element);
+                    }
+                }
+            }
+
+            // 23. Remove formattingElement from the list of active formatting elements, and insert newElement into the
+            //     list of active formatting elements at the position of the aforementioned bookmark.
             if formatting_element_index < bookmark {
                 bookmark -= 1;
             }
@@ -4336,8 +4975,8 @@ impl TreeBuilder {
                 },
             );
 
-            // 19. Remove formattingElement from the stack of open elements, and insert the new element
-            //     into the stack of open elements immediately below the position of furthestBlock in that stack.
+            // 24. Remove formattingElement from the stack of open elements, and insert newElement into the stack of
+            //     open elements immediately below the position of furthestBlock in that stack.
             if let Some(formatting_element_stack_index) = self
                 .stack_of_open_elements
                 .iter()
@@ -4363,17 +5002,44 @@ impl TreeBuilder {
                     template_content: None,
                 },
             );
+            // 28. Let belowNode be the element immediately below newElement in the stack of open elements, if any;
+            //     otherwise null.
+            // 29. While belowNode is non-null and the parser's insertion target redirection map[belowNode] exists:
+            //     1. Set the parser's insertion target redirection map[belowNode] to the adjusted insertion location
+            //        given (newElement, null).
+            //     2. Set belowNode to the element immediately below belowNode in the stack of open elements, if any;
+            //        otherwise null.
+            //     NOTE: Elements below furthestBlock in the stack that were replaced with their children now have
+            //           newElement between them and furthestBlock. They are usually popped before anything else is
+            //           inserted, but if the outer loop reaches its limit they remain on the stack, so their entries are
+            //           updated here.
+            if !self.insertion_target_redirection_map.is_empty() {
+                let new_element_location = AdjustedInsertionLocation {
+                    parent: new_element,
+                    offset: APPEND_CHILD_OFFSET,
+                };
+                let mut below_node_index = furthest_block_stack_index + 2;
+                while below_node_index < self.stack_of_open_elements.len() {
+                    let below_node = self.stack_of_open_elements[below_node_index].handle;
+                    if !self.insertion_target_redirection_map.contains_key(&below_node) {
+                        break;
+                    }
+                    let location = self.adjusted_insertion_location_for_location(new_element_location);
+                    self.set_insertion_target_redirection(below_node, location);
+                    below_node_index += 1;
+                }
+            }
         }
     }
 
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inbody
-    fn process_any_other_end_tag(&mut self, tag_name: &str) {
+    fn process_any_other_end_tag(&mut self, tag_name: impl HtmlNameMatcher + Copy) {
         // Run these steps:
         for index in (0..self.stack_of_open_elements.len()).rev() {
             let node = &self.stack_of_open_elements[index];
             // 1. Initialize node to be the current node (the bottommost node of the stack).
             // 2. If node is an HTML element with the same tag name as the token, then:
-            if node.local_name == tag_name {
+            if tag_name.matches(&node.local_name) {
                 let node_handle = node.handle;
                 // 1. Generate implied end tags, except for HTML elements with the same tag name as the token.
                 self.generate_implied_end_tags_except(tag_name);
@@ -4414,54 +5080,101 @@ impl TreeBuilder {
     }
 }
 
-struct AttributeStorage {
-    local_name_code_units: Vec<Vec<u16>>,
-    prefix_code_units: Vec<Vec<u16>>,
-    value_code_units: Vec<Vec<u16>>,
+/// The text of the character tokens that haven't been inserted yet.
+#[derive(Default)]
+struct PendingText {
+    /// The run of tokenizer input that is all of the text, for as long as the text is exactly that. The run doesn't
+    /// outlive a parser run, so the input can't change under it.
+    input_run: Option<InputRun>,
+    /// The text, once it is anything other than a single run of input.
+    code_units: Vec<u16>,
+}
+
+impl PendingText {
+    fn is_empty(&self) -> bool {
+        self.input_run.is_none() && self.code_units.is_empty()
+    }
+
+    fn push_code_point(&mut self, code_point: u32, input: &CodeUnits) {
+        let Some(character) = char::from_u32(code_point) else {
+            return;
+        };
+        self.copy_input_run(input);
+        self.code_units.extend_from_slice(character.encode_utf16(&mut [0; 2]));
+    }
+
+    fn push_input_run(&mut self, run: InputRun, input: &CodeUnits) {
+        if self.is_empty() {
+            self.input_run = Some(run);
+            return;
+        }
+        if let Some(input_run) = &mut self.input_run
+            && input_run.range.end == run.range.start
+        {
+            input_run.range.end = run.range.end;
+            input_run.is_ascii &= run.is_ascii;
+            return;
+        }
+        self.copy_input_run(input);
+        input.slice(run.range).append_to(&mut self.code_units);
+    }
+
+    fn copy_input_run(&mut self, input: &CodeUnits) {
+        if let Some(input_run) = self.input_run.take() {
+            input.slice(input_run.range).append_to(&mut self.code_units);
+        }
+    }
+}
+
+#[derive(Default)]
+struct AttributeBuffers {
+    attributes: Vec<RustFfiHtmlParserAttribute>,
+    local_names: Vec<HtmlName>,
 }
 
 struct AdjustedAttributeName {
-    local_name: String,
+    local_name: HtmlName,
     prefix: Option<&'static str>,
     namespace_: RustFfiHtmlAttributeNamespace,
 }
 
-fn owned_attributes_from_token(token: &Token, namespace_: RustFfiHtmlNamespace) -> Vec<OwnedAttribute> {
+fn owned_attributes_from_token(token: &Token, namespace_: RustFfiHtmlNamespace) -> OwnedAttributes {
     let TokenPayload::Tag {
         attributes: token_attributes,
         ..
     } = &token.payload
     else {
-        return Vec::new();
+        return OwnedAttributes::default();
     };
 
     let mut attributes = Vec::with_capacity(token_attributes.len());
     for attribute in token_attributes {
-        let adjusted_name = adjusted_foreign_attribute_name(attribute.local_name_bytes(), namespace_);
+        let adjusted_name = adjusted_foreign_attribute_name(&attribute.local_name, namespace_);
         attributes.push(OwnedAttribute {
             local_name: adjusted_name.local_name,
-            prefix: adjusted_name.prefix.map(ToOwned::to_owned),
+            prefix: adjusted_name
+                .prefix
+                .map(|prefix| CodeUnits::from(prefix.as_bytes().to_vec())),
             namespace_: adjusted_name.namespace_,
             value: attribute.value.clone(),
         });
     }
-    attributes
+    attributes.into()
 }
 
-unsafe fn utf16_string_from_ffi(ptr: *const u16, len: usize) -> String {
+unsafe fn utf16_string_from_ffi(ptr: *const u16, len: usize) -> Vec<u16> {
     if ptr.is_null() || len == 0 {
-        return String::new();
+        return Vec::new();
     }
 
-    let code_units = unsafe { std::slice::from_raw_parts(ptr, len) };
-    String::from_utf16_lossy(code_units)
+    unsafe { ak::slice_from_raw_parts(ptr, len) }.to_vec()
 }
 
 unsafe fn utf16_namespace_uri_from_ffi(
     namespace_: RustFfiHtmlNamespace,
     ptr: *const u16,
     len: usize,
-) -> Option<String> {
+) -> Option<Vec<u16>> {
     if namespace_ != RustFfiHtmlNamespace::Other || ptr.is_null() || len == 0 {
         return None;
     }
@@ -4476,18 +5189,18 @@ unsafe fn owned_context_attributes_from_ffi(
         return Vec::new();
     }
 
-    let attributes = unsafe { std::slice::from_raw_parts(attributes, attribute_count) };
+    let attributes = unsafe { ak::slice_from_raw_parts(attributes, attribute_count) };
     attributes
         .iter()
         .map(|attribute| OwnedAttribute {
-            local_name: unsafe { utf16_string_from_ffi(attribute.local_name_ptr, attribute.local_name_len) },
+            local_name: unsafe { HtmlName::from_borrowed_raw(attribute.local_name) },
             prefix: if attribute.prefix_len == 0 {
                 None
             } else {
-                Some(unsafe { utf16_string_from_ffi(attribute.prefix_ptr, attribute.prefix_len) })
+                Some(unsafe { utf16_string_from_ffi(attribute.prefix_ptr, attribute.prefix_len) }.into())
             },
             namespace_: attribute.namespace_,
-            value: unsafe { utf16_string_from_ffi(attribute.value_ptr, attribute.value_len) },
+            value: unsafe { utf16_string_from_ffi(attribute.value_ptr, attribute.value_len) }.into(),
         })
         .collect()
 }
@@ -4506,245 +5219,177 @@ fn active_formatting_element_has_same_attributes(
         })
 }
 
-fn source_line_number_for_script_token(token: &Token) -> usize {
-    token.end_position.line.saturating_add(1).min(usize::MAX as u64) as usize
-}
-
-fn attributes_from_owned_attributes(
-    attributes: &[OwnedAttribute],
-) -> (Vec<RustFfiHtmlParserAttribute>, AttributeStorage) {
-    let mut storage = AttributeStorage {
-        local_name_code_units: Vec::with_capacity(attributes.len()),
-        prefix_code_units: Vec::new(),
-        value_code_units: Vec::with_capacity(attributes.len()),
-    };
-    let mut ffi_attributes = Vec::with_capacity(attributes.len());
-
-    for attribute in attributes {
-        storage
-            .local_name_code_units
-            .push(attribute.local_name.encode_utf16().collect());
-        storage.value_code_units.push(attribute.value.encode_utf16().collect());
-
-        let local_name_code_units = storage.local_name_code_units.last().unwrap();
-        let (prefix_ptr, prefix_len) = match &attribute.prefix {
-            Some(prefix) => {
-                storage.prefix_code_units.push(prefix.encode_utf16().collect());
-                let prefix_code_units = storage.prefix_code_units.last().unwrap();
-                (prefix_code_units.as_ptr(), prefix_code_units.len())
+impl AttributeBuffers {
+    // The caller keeps the source attributes alive until the synchronous host callback returns.
+    fn fill_from_owned_attributes(&mut self, attributes: &[OwnedAttribute]) {
+        self.attributes.extend(attributes.iter().map(|attribute| {
+            let prefix = attribute
+                .prefix
+                .as_ref()
+                .map_or(Utf16View::Latin1(&[]), CodeUnits::as_slice);
+            RustFfiHtmlParserAttribute {
+                local_name: attribute.local_name.raw_identity(),
+                prefix: prefix.into(),
+                namespace_: attribute.namespace_,
+                value: attribute.value.as_slice().into(),
             }
-            None => (std::ptr::null(), 0),
-        };
-        let value_code_units = storage.value_code_units.last().unwrap();
-        ffi_attributes.push(RustFfiHtmlParserAttribute {
-            local_name_ptr: local_name_code_units.as_ptr(),
-            local_name_len: local_name_code_units.len(),
-            prefix_ptr,
-            prefix_len,
-            namespace_: attribute.namespace_,
-            value_ptr: value_code_units.as_ptr(),
-            value_len: value_code_units.len(),
-        });
+        }));
     }
 
-    (ffi_attributes, storage)
-}
-
-fn attributes_from_token(
-    token: &Token,
-    namespace_: RustFfiHtmlNamespace,
-) -> (Vec<RustFfiHtmlParserAttribute>, AttributeStorage) {
-    let mut storage = AttributeStorage {
-        local_name_code_units: Vec::new(),
-        prefix_code_units: Vec::new(),
-        value_code_units: Vec::new(),
-    };
-    let mut attributes = Vec::new();
-    let TokenPayload::Tag {
-        attributes: token_attributes,
-        ..
-    } = &token.payload
-    else {
-        return (attributes, storage);
-    };
-
-    storage.local_name_code_units.reserve(token_attributes.len());
-    storage.value_code_units.reserve(token_attributes.len());
-    attributes.reserve(token_attributes.len());
-
-    for attribute in token_attributes {
-        let adjusted_name = adjusted_foreign_attribute_name(attribute.local_name_bytes(), namespace_);
-        storage
-            .local_name_code_units
-            .push(adjusted_name.local_name.encode_utf16().collect());
-        storage.value_code_units.push(attribute.value.encode_utf16().collect());
-
-        let local_name_code_units = storage.local_name_code_units.last().unwrap();
-        let (prefix_ptr, prefix_len) = match adjusted_name.prefix {
-            Some(prefix) => {
-                storage.prefix_code_units.push(prefix.encode_utf16().collect());
-                let prefix_code_units = storage.prefix_code_units.last().unwrap();
-                (prefix_code_units.as_ptr(), prefix_code_units.len())
-            }
-            None => (std::ptr::null(), 0),
+    fn fill_from_token(&mut self, token: &Token, namespace_: RustFfiHtmlNamespace) {
+        let TokenPayload::Tag { attributes, .. } = &token.payload else {
+            return;
         };
-        let value_code_units = storage.value_code_units.last().unwrap();
-        attributes.push(RustFfiHtmlParserAttribute {
-            local_name_ptr: local_name_code_units.as_ptr(),
-            local_name_len: local_name_code_units.len(),
-            prefix_ptr,
-            prefix_len,
-            namespace_: adjusted_name.namespace_,
-            value_ptr: value_code_units.as_ptr(),
-            value_len: value_code_units.len(),
-        });
+        self.attributes.reserve(attributes.len());
+        self.local_names.reserve(attributes.len());
+        for attribute in attributes {
+            let adjusted_name = adjusted_foreign_attribute_name(&attribute.local_name, namespace_);
+            let prefix = adjusted_name.prefix.unwrap_or("");
+            self.local_names.push(adjusted_name.local_name);
+            self.attributes.push(RustFfiHtmlParserAttribute {
+                local_name: self.local_names.last().unwrap().raw_identity(),
+                prefix: Utf16View::Latin1(prefix.as_bytes()).into(),
+                namespace_: adjusted_name.namespace_,
+                value: attribute.value.as_slice().into(),
+            });
+        }
     }
-
-    (attributes, storage)
 }
 
-fn adjusted_foreign_tag_name(tag_name: &str, namespace_: RustFfiHtmlNamespace) -> &str {
+fn adjusted_foreign_tag_name(tag_name: &HtmlName, namespace_: RustFfiHtmlNamespace) -> HtmlName {
     if namespace_ != RustFfiHtmlNamespace::Svg {
-        return tag_name;
+        return tag_name.clone();
     }
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inforeign
     // If the adjusted current node is an element in the SVG namespace, and the token's tag name is one of the ones in
     // the first column of the following table, change the tag name to the name given in the corresponding cell in the
     // second column.
-    match tag_name {
-        "altglyph" => "altGlyph",
-        "altglyphdef" => "altGlyphDef",
-        "altglyphitem" => "altGlyphItem",
-        "animatecolor" => "animateColor",
-        "animatemotion" => "animateMotion",
-        "animatetransform" => "animateTransform",
-        "clippath" => "clipPath",
-        "feblend" => "feBlend",
-        "fecolormatrix" => "feColorMatrix",
-        "fecomponenttransfer" => "feComponentTransfer",
-        "fecomposite" => "feComposite",
-        "feconvolvematrix" => "feConvolveMatrix",
-        "fediffuselighting" => "feDiffuseLighting",
-        "fedisplacementmap" => "feDisplacementMap",
-        "fedistantlight" => "feDistantLight",
-        "fedropshadow" => "feDropShadow",
-        "feflood" => "feFlood",
-        "fefunca" => "feFuncA",
-        "fefuncb" => "feFuncB",
-        "fefuncg" => "feFuncG",
-        "fefuncr" => "feFuncR",
-        "fegaussianblur" => "feGaussianBlur",
-        "feimage" => "feImage",
-        "femerge" => "feMerge",
-        "femergenode" => "feMergeNode",
-        "femorphology" => "feMorphology",
-        "feoffset" => "feOffset",
-        "fepointlight" => "fePointLight",
-        "fespecularlighting" => "feSpecularLighting",
-        "fespotlight" => "feSpotLight",
-        "fetile" => "feTile",
-        "feturbulence" => "feTurbulence",
-        "foreignobject" => "foreignObject",
-        "glyphref" => "glyphRef",
-        "lineargradient" => "linearGradient",
-        "radialgradient" => "radialGradient",
-        "textpath" => "textPath",
-        _ => tag_name,
-    }
+    let adjustments = [
+        ("altglyph", "altGlyph"),
+        ("altglyphdef", "altGlyphDef"),
+        ("altglyphitem", "altGlyphItem"),
+        ("animatecolor", "animateColor"),
+        ("animatemotion", "animateMotion"),
+        ("animatetransform", "animateTransform"),
+        ("clippath", "clipPath"),
+        ("feblend", "feBlend"),
+        ("fecolormatrix", "feColorMatrix"),
+        ("fecomponenttransfer", "feComponentTransfer"),
+        ("fecomposite", "feComposite"),
+        ("feconvolvematrix", "feConvolveMatrix"),
+        ("fediffuselighting", "feDiffuseLighting"),
+        ("fedisplacementmap", "feDisplacementMap"),
+        ("fedistantlight", "feDistantLight"),
+        ("fedropshadow", "feDropShadow"),
+        ("feflood", "feFlood"),
+        ("fefunca", "feFuncA"),
+        ("fefuncb", "feFuncB"),
+        ("fefuncg", "feFuncG"),
+        ("fefuncr", "feFuncR"),
+        ("fegaussianblur", "feGaussianBlur"),
+        ("feimage", "feImage"),
+        ("femerge", "feMerge"),
+        ("femergenode", "feMergeNode"),
+        ("femorphology", "feMorphology"),
+        ("feoffset", "feOffset"),
+        ("fepointlight", "fePointLight"),
+        ("fespecularlighting", "feSpecularLighting"),
+        ("fespotlight", "feSpotLight"),
+        ("fetile", "feTile"),
+        ("feturbulence", "feTurbulence"),
+        ("foreignobject", "foreignObject"),
+        ("glyphref", "glyphRef"),
+        ("lineargradient", "linearGradient"),
+        ("radialgradient", "radialGradient"),
+        ("textpath", "textPath"),
+    ];
+    adjustments
+        .iter()
+        .find_map(|(name, adjusted_name)| tag_name.equals(name).then(|| HtmlName::from_utf8(adjusted_name)))
+        .unwrap_or_else(|| tag_name.clone())
 }
 
-fn adjusted_foreign_attribute_name(attribute_name: &[u8], namespace_: RustFfiHtmlNamespace) -> AdjustedAttributeName {
-    let Ok(attribute_name) = std::str::from_utf8(attribute_name) else {
-        return AdjustedAttributeName {
-            local_name: String::new(),
-            prefix: None,
-            namespace_: RustFfiHtmlAttributeNamespace::None,
-        };
-    };
-
+fn adjusted_foreign_attribute_name(
+    attribute_name: &HtmlName,
+    namespace_: RustFfiHtmlNamespace,
+) -> AdjustedAttributeName {
     if namespace_ == RustFfiHtmlNamespace::Html {
         return AdjustedAttributeName {
-            local_name: attribute_name.to_string(),
+            local_name: attribute_name.clone(),
             prefix: None,
             namespace_: RustFfiHtmlAttributeNamespace::None,
         };
     }
 
-    let adjusted_name = match namespace_ {
-        // https://html.spec.whatwg.org/multipage/parsing.html#adjust-mathml-attributes
-        // When the steps below require the user agent to adjust MathML attributes for a token, then, if the token has
-        // an attribute named definitionurl, change its name to definitionURL.
-        RustFfiHtmlNamespace::MathMl => match attribute_name {
-            "definitionurl" => "definitionURL",
-            _ => attribute_name,
-        },
-        // https://html.spec.whatwg.org/multipage/parsing.html#adjust-svg-attributes
-        // When the steps below require the user agent to adjust SVG attributes for a token, then, for each attribute
-        // on the token whose attribute name is one of the ones in the first column of the following table, change the
-        // attribute's name to the name given in the corresponding cell in the second column.
-        RustFfiHtmlNamespace::Svg => match attribute_name {
-            "attributename" => "attributeName",
-            "attributetype" => "attributeType",
-            "basefrequency" => "baseFrequency",
-            "baseprofile" => "baseProfile",
-            "calcmode" => "calcMode",
-            "clippathunits" => "clipPathUnits",
-            "diffuseconstant" => "diffuseConstant",
-            "edgemode" => "edgeMode",
-            "filterunits" => "filterUnits",
-            "glyphref" => "glyphRef",
-            "gradienttransform" => "gradientTransform",
-            "gradientunits" => "gradientUnits",
-            "kernelmatrix" => "kernelMatrix",
-            "kernelunitlength" => "kernelUnitLength",
-            "keypoints" => "keyPoints",
-            "keysplines" => "keySplines",
-            "keytimes" => "keyTimes",
-            "lengthadjust" => "lengthAdjust",
-            "limitingconeangle" => "limitingConeAngle",
-            "markerheight" => "markerHeight",
-            "markerunits" => "markerUnits",
-            "markerwidth" => "markerWidth",
-            "maskcontentunits" => "maskContentUnits",
-            "maskunits" => "maskUnits",
-            "numoctaves" => "numOctaves",
-            "pathlength" => "pathLength",
-            "patterncontentunits" => "patternContentUnits",
-            "patterntransform" => "patternTransform",
-            "patternunits" => "patternUnits",
-            "pointsatx" => "pointsAtX",
-            "pointsaty" => "pointsAtY",
-            "pointsatz" => "pointsAtZ",
-            "preservealpha" => "preserveAlpha",
-            "preserveaspectratio" => "preserveAspectRatio",
-            "primitiveunits" => "primitiveUnits",
-            "refx" => "refX",
-            "refy" => "refY",
-            "repeatcount" => "repeatCount",
-            "repeatdur" => "repeatDur",
-            "requiredextensions" => "requiredExtensions",
-            "requiredfeatures" => "requiredFeatures",
-            "specularconstant" => "specularConstant",
-            "specularexponent" => "specularExponent",
-            "spreadmethod" => "spreadMethod",
-            "startoffset" => "startOffset",
-            "stddeviation" => "stdDeviation",
-            "stitchtiles" => "stitchTiles",
-            "surfacescale" => "surfaceScale",
-            "systemlanguage" => "systemLanguage",
-            "tablevalues" => "tableValues",
-            "targetx" => "targetX",
-            "targety" => "targetY",
-            "textlength" => "textLength",
-            "viewbox" => "viewBox",
-            "viewtarget" => "viewTarget",
-            "xchannelselector" => "xChannelSelector",
-            "ychannelselector" => "yChannelSelector",
-            "zoomandpan" => "zoomAndPan",
-            _ => attribute_name,
-        },
-        RustFfiHtmlNamespace::Html => attribute_name,
-        RustFfiHtmlNamespace::Other => attribute_name,
+    let adjusted_name = if namespace_ == RustFfiHtmlNamespace::MathMl && attribute_name.equals("definitionurl") {
+        HtmlName::from_utf8("definitionURL")
+    } else if namespace_ == RustFfiHtmlNamespace::Svg {
+        let adjustments = [
+            ("attributename", "attributeName"),
+            ("attributetype", "attributeType"),
+            ("basefrequency", "baseFrequency"),
+            ("baseprofile", "baseProfile"),
+            ("calcmode", "calcMode"),
+            ("clippathunits", "clipPathUnits"),
+            ("diffuseconstant", "diffuseConstant"),
+            ("edgemode", "edgeMode"),
+            ("filterunits", "filterUnits"),
+            ("glyphref", "glyphRef"),
+            ("gradienttransform", "gradientTransform"),
+            ("gradientunits", "gradientUnits"),
+            ("kernelmatrix", "kernelMatrix"),
+            ("kernelunitlength", "kernelUnitLength"),
+            ("keypoints", "keyPoints"),
+            ("keysplines", "keySplines"),
+            ("keytimes", "keyTimes"),
+            ("lengthadjust", "lengthAdjust"),
+            ("limitingconeangle", "limitingConeAngle"),
+            ("markerheight", "markerHeight"),
+            ("markerunits", "markerUnits"),
+            ("markerwidth", "markerWidth"),
+            ("maskcontentunits", "maskContentUnits"),
+            ("maskunits", "maskUnits"),
+            ("numoctaves", "numOctaves"),
+            ("pathlength", "pathLength"),
+            ("patterncontentunits", "patternContentUnits"),
+            ("patterntransform", "patternTransform"),
+            ("patternunits", "patternUnits"),
+            ("pointsatx", "pointsAtX"),
+            ("pointsaty", "pointsAtY"),
+            ("pointsatz", "pointsAtZ"),
+            ("preservealpha", "preserveAlpha"),
+            ("preserveaspectratio", "preserveAspectRatio"),
+            ("primitiveunits", "primitiveUnits"),
+            ("refx", "refX"),
+            ("refy", "refY"),
+            ("repeatcount", "repeatCount"),
+            ("repeatdur", "repeatDur"),
+            ("requiredextensions", "requiredExtensions"),
+            ("requiredfeatures", "requiredFeatures"),
+            ("specularconstant", "specularConstant"),
+            ("specularexponent", "specularExponent"),
+            ("spreadmethod", "spreadMethod"),
+            ("startoffset", "startOffset"),
+            ("stddeviation", "stdDeviation"),
+            ("stitchtiles", "stitchTiles"),
+            ("surfacescale", "surfaceScale"),
+            ("systemlanguage", "systemLanguage"),
+            ("tablevalues", "tableValues"),
+            ("targetx", "targetX"),
+            ("targety", "targetY"),
+            ("textlength", "textLength"),
+            ("viewbox", "viewBox"),
+            ("viewtarget", "viewTarget"),
+            ("xchannelselector", "xChannelSelector"),
+            ("ychannelselector", "yChannelSelector"),
+            ("zoomandpan", "zoomAndPan"),
+        ];
+        adjustments
+            .iter()
+            .find_map(|(name, adjusted_name)| attribute_name.equals(name).then(|| HtmlName::from_utf8(adjusted_name)))
+            .unwrap_or_else(|| attribute_name.clone())
+    } else {
+        attribute_name.clone()
     };
 
     // https://html.spec.whatwg.org/multipage/parsing.html#adjust-foreign-attributes
@@ -4753,23 +5398,69 @@ fn adjusted_foreign_attribute_name(attribute_name: &[u8], namespace_: RustFfiHtm
     // a namespaced attribute, with the prefix being the string given in the corresponding cell in the second column,
     // the local name being the string given in the corresponding cell in the third column, and the namespace being the
     // namespace given in the corresponding cell in the fourth column.
-    let (local_name, prefix, namespace_) = match adjusted_name {
-        "xlink:actuate" => ("actuate", Some("xlink"), RustFfiHtmlAttributeNamespace::XLink),
-        "xlink:arcrole" => ("arcrole", Some("xlink"), RustFfiHtmlAttributeNamespace::XLink),
-        "xlink:href" => ("href", Some("xlink"), RustFfiHtmlAttributeNamespace::XLink),
-        "xlink:role" => ("role", Some("xlink"), RustFfiHtmlAttributeNamespace::XLink),
-        "xlink:show" => ("show", Some("xlink"), RustFfiHtmlAttributeNamespace::XLink),
-        "xlink:title" => ("title", Some("xlink"), RustFfiHtmlAttributeNamespace::XLink),
-        "xlink:type" => ("type", Some("xlink"), RustFfiHtmlAttributeNamespace::XLink),
-        "xml:lang" => ("lang", Some("xml"), RustFfiHtmlAttributeNamespace::Xml),
-        "xml:space" => ("space", Some("xml"), RustFfiHtmlAttributeNamespace::Xml),
-        "xmlns" => ("xmlns", None, RustFfiHtmlAttributeNamespace::Xmlns),
-        "xmlns:xlink" => ("xlink", Some("xmlns"), RustFfiHtmlAttributeNamespace::Xmlns),
-        _ => (adjusted_name, None, RustFfiHtmlAttributeNamespace::None),
-    };
+    let namespaced_adjustments = [
+        (
+            "xlink:actuate",
+            "actuate",
+            Some("xlink"),
+            RustFfiHtmlAttributeNamespace::XLink,
+        ),
+        (
+            "xlink:arcrole",
+            "arcrole",
+            Some("xlink"),
+            RustFfiHtmlAttributeNamespace::XLink,
+        ),
+        (
+            "xlink:href",
+            "href",
+            Some("xlink"),
+            RustFfiHtmlAttributeNamespace::XLink,
+        ),
+        (
+            "xlink:role",
+            "role",
+            Some("xlink"),
+            RustFfiHtmlAttributeNamespace::XLink,
+        ),
+        (
+            "xlink:show",
+            "show",
+            Some("xlink"),
+            RustFfiHtmlAttributeNamespace::XLink,
+        ),
+        (
+            "xlink:title",
+            "title",
+            Some("xlink"),
+            RustFfiHtmlAttributeNamespace::XLink,
+        ),
+        (
+            "xlink:type",
+            "type",
+            Some("xlink"),
+            RustFfiHtmlAttributeNamespace::XLink,
+        ),
+        ("xml:lang", "lang", Some("xml"), RustFfiHtmlAttributeNamespace::Xml),
+        ("xml:space", "space", Some("xml"), RustFfiHtmlAttributeNamespace::Xml),
+        ("xmlns", "xmlns", None, RustFfiHtmlAttributeNamespace::Xmlns),
+        (
+            "xmlns:xlink",
+            "xlink",
+            Some("xmlns"),
+            RustFfiHtmlAttributeNamespace::Xmlns,
+        ),
+    ];
+    let adjusted_namespace = namespaced_adjustments
+        .iter()
+        .find(|(name, ..)| adjusted_name.equals(name));
+    let (local_name, prefix, namespace_) = adjusted_namespace.map_or_else(
+        || (adjusted_name, None, RustFfiHtmlAttributeNamespace::None),
+        |(_, local_name, prefix, namespace_)| (HtmlName::from_utf8(local_name), *prefix, *namespace_),
+    );
 
     AdjustedAttributeName {
-        local_name: local_name.to_string(),
+        local_name,
         prefix,
         namespace_,
     }
@@ -4787,7 +5478,13 @@ fn is_mathml_text_integration_point(node: &StackNode) -> bool {
     // - A MathML mn element
     // - A MathML ms element
     // - A MathML mtext element
-    matches!(node.local_name.as_str(), "mi" | "mo" | "mn" | "ms" | "mtext")
+    node.local_name.is_one_of(&[
+        tag_name!("mi"),
+        tag_name!("mo"),
+        tag_name!("mn"),
+        tag_name!("ms"),
+        tag_name!("mtext"),
+    ])
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#html-integration-point
@@ -4796,7 +5493,7 @@ fn is_html_integration_point(node: &StackNode) -> bool {
     // - A MathML annotation-xml element whose start tag token had an attribute with the name "encoding" whose value was an ASCII case-insensitive match for the string "text/html"
     // - A MathML annotation-xml element whose start tag token had an attribute with the name "encoding" whose value was an ASCII case-insensitive match for the string "application/xhtml+xml"
     if node.namespace_ == RustFfiHtmlNamespace::MathMl
-        && node.local_name == "annotation-xml"
+        && node.local_name == tag_name!("annotation-xml")
         && node
             .attributes
             .iter()
@@ -4806,8 +5503,8 @@ fn is_html_integration_point(node: &StackNode) -> bool {
                     && attribute.local_name == "encoding"
             })
             .is_some_and(|attribute| {
-                attribute.value.eq_ignore_ascii_case("text/html")
-                    || attribute.value.eq_ignore_ascii_case("application/xhtml+xml")
+                attribute.value.as_slice().eq_ignore_ascii_case("text/html")
+                    || attribute.value.as_slice().eq_ignore_ascii_case("application/xhtml+xml")
             })
     {
         return true;
@@ -4817,7 +5514,9 @@ fn is_html_integration_point(node: &StackNode) -> bool {
     // - An SVG desc element
     // - An SVG title element
     if node.namespace_ == RustFfiHtmlNamespace::Svg {
-        return matches!(node.local_name.as_str(), "foreignObject" | "desc" | "title");
+        return node
+            .local_name
+            .is_one_of(&[tag_name!("foreignObject"), tag_name!("desc"), tag_name!("title")]);
     }
 
     false
@@ -4826,20 +5525,28 @@ fn is_html_integration_point(node: &StackNode) -> bool {
 // https://html.spec.whatwg.org/multipage/parsing.html#has-an-element-in-the-specific-scope
 fn is_scope_boundary(node: &StackNode) -> bool {
     if node.namespace_ == RustFfiHtmlNamespace::Html {
-        return matches!(
-            node.local_name.as_str(),
-            "applet" | "caption" | "html" | "table" | "td" | "th" | "marquee" | "object" | "select" | "template"
-        );
+        return node.local_name.is_one_of(&[
+            tag_name!("applet"),
+            tag_name!("caption"),
+            tag_name!("html"),
+            tag_name!("table"),
+            tag_name!("td"),
+            tag_name!("th"),
+            tag_name!("marquee"),
+            tag_name!("object"),
+            tag_name!("select"),
+            tag_name!("template"),
+        ]);
     }
 
     is_html_integration_point(node)
         || is_mathml_text_integration_point(node)
-        || (node.namespace_ == RustFfiHtmlNamespace::MathMl && node.local_name == "annotation-xml")
+        || (node.namespace_ == RustFfiHtmlNamespace::MathMl && node.local_name == tag_name!("annotation-xml"))
 }
 
 fn is_foreign_content_breakout_token(token: &Token) -> bool {
     // -> A start tag whose tag name is one of: "b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt", "em", "embed", "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li", "listing", "menu", "meta", "nobr", "ol", "p", "pre", "ruby", "s", "small", "span", "strong", "strike", "sub", "sup", "table", "tt", "u", "ul", "var"
-    if token.is_start_tag_one_of(&[
+    if token.is_start_tag_one_of(tag_set![
         "b",
         "big",
         "blockquote",
@@ -4883,197 +5590,217 @@ fn is_foreign_content_breakout_token(token: &Token) -> bool {
         "tt",
         "u",
         "ul",
-        "var",
+        "var"
     ]) {
         return true;
     }
 
     // -> A start tag whose tag name is "font", if the token has any attributes named "color", "face", or "size"
-    if token.is_start_tag_named("font")
-        && (token.has_attribute("color") || token.has_attribute("face") || token.has_attribute("size"))
+    if token.is_start_tag_named(tag_id!("font"))
+        && (token.has_attribute(attribute_name!("color"))
+            || token.has_attribute(attribute_name!("face"))
+            || token.has_attribute(attribute_name!("size")))
     {
         return true;
     }
 
     // -> An end tag whose tag name is "br", "p"
-    token.is_end_tag_one_of(&["br", "p"])
+    token.is_end_tag_one_of(tag_set!["br", "p"])
 }
 
-fn is_formatting_element(tag_name: &str) -> bool {
-    matches!(
-        tag_name,
-        "a" | "b" | "big" | "code" | "em" | "font" | "i" | "nobr" | "s" | "small" | "strike" | "strong" | "tt" | "u"
-    )
+fn is_formatting_element(tag_name: &HtmlName) -> bool {
+    tag_name.is_one_of(&[
+        tag_name!("a"),
+        tag_name!("b"),
+        tag_name!("big"),
+        tag_name!("code"),
+        tag_name!("em"),
+        tag_name!("font"),
+        tag_name!("i"),
+        tag_name!("nobr"),
+        tag_name!("s"),
+        tag_name!("small"),
+        tag_name!("strike"),
+        tag_name!("strong"),
+        tag_name!("tt"),
+        tag_name!("u"),
+    ])
 }
 
-fn is_implied_end_tag(tag_name: &str) -> bool {
-    matches!(
-        tag_name,
-        "dd" | "dt" | "li" | "optgroup" | "option" | "p" | "rb" | "rp" | "rt" | "rtc"
-    )
+fn is_implied_end_tag(tag_name: &HtmlName) -> bool {
+    tag_name.is_one_of(&[
+        tag_name!("dd"),
+        tag_name!("dt"),
+        tag_name!("li"),
+        tag_name!("optgroup"),
+        tag_name!("option"),
+        tag_name!("p"),
+        tag_name!("rb"),
+        tag_name!("rp"),
+        tag_name!("rt"),
+        tag_name!("rtc"),
+    ])
 }
 
-fn is_thoroughly_implied_end_tag(tag_name: &str) -> bool {
-    matches!(
-        tag_name,
-        "caption"
-            | "colgroup"
-            | "dd"
-            | "dt"
-            | "li"
-            | "optgroup"
-            | "option"
-            | "p"
-            | "rb"
-            | "rp"
-            | "rt"
-            | "rtc"
-            | "tbody"
-            | "td"
-            | "tfoot"
-            | "th"
-            | "thead"
-            | "tr"
-    )
-}
-
-fn starts_with_ignore_ascii_case(string: &str, prefix: &str) -> bool {
-    string
-        .get(..prefix.len())
-        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+fn is_thoroughly_implied_end_tag(tag_name: &HtmlName) -> bool {
+    tag_name.is_one_of(&[
+        tag_name!("caption"),
+        tag_name!("colgroup"),
+        tag_name!("dd"),
+        tag_name!("dt"),
+        tag_name!("li"),
+        tag_name!("optgroup"),
+        tag_name!("option"),
+        tag_name!("p"),
+        tag_name!("rb"),
+        tag_name!("rp"),
+        tag_name!("rt"),
+        tag_name!("rtc"),
+        tag_name!("tbody"),
+        tag_name!("td"),
+        tag_name!("tfoot"),
+        tag_name!("th"),
+        tag_name!("thead"),
+        tag_name!("tr"),
+    ])
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#special
 fn is_special_tag(node: &StackNode) -> bool {
     match node.namespace_ {
-        RustFfiHtmlNamespace::Html => matches!(
-            node.local_name.as_str(),
-            "address"
-                | "applet"
-                | "area"
-                | "article"
-                | "aside"
-                | "base"
-                | "basefont"
-                | "bgsound"
-                | "blockquote"
-                | "body"
-                | "br"
-                | "button"
-                | "caption"
-                | "center"
-                | "col"
-                | "colgroup"
-                | "dd"
-                | "details"
-                | "dir"
-                | "div"
-                | "dl"
-                | "dt"
-                | "embed"
-                | "fieldset"
-                | "figcaption"
-                | "figure"
-                | "footer"
-                | "form"
-                | "frame"
-                | "frameset"
-                | "h1"
-                | "h2"
-                | "h3"
-                | "h4"
-                | "h5"
-                | "h6"
-                | "head"
-                | "header"
-                | "hgroup"
-                | "hr"
-                | "html"
-                | "iframe"
-                | "img"
-                | "input"
-                | "keygen"
-                | "li"
-                | "link"
-                | "listing"
-                | "main"
-                | "marquee"
-                | "menu"
-                | "meta"
-                | "nav"
-                | "noembed"
-                | "noframes"
-                | "noscript"
-                | "object"
-                | "ol"
-                | "p"
-                | "param"
-                | "plaintext"
-                | "pre"
-                | "script"
-                | "search"
-                | "section"
-                | "select"
-                | "source"
-                | "style"
-                | "summary"
-                | "table"
-                | "tbody"
-                | "td"
-                | "template"
-                | "textarea"
-                | "tfoot"
-                | "th"
-                | "thead"
-                | "title"
-                | "tr"
-                | "track"
-                | "ul"
-                | "wbr"
-                | "xmp"
-        ),
-        RustFfiHtmlNamespace::Svg => matches!(node.local_name.as_str(), "desc" | "foreignObject" | "title"),
-        RustFfiHtmlNamespace::MathMl => matches!(
-            node.local_name.as_str(),
-            "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml"
-        ),
+        RustFfiHtmlNamespace::Html => node.local_name.is_one_of(&[
+            tag_name!("address"),
+            tag_name!("applet"),
+            tag_name!("area"),
+            tag_name!("article"),
+            tag_name!("aside"),
+            tag_name!("base"),
+            tag_name!("basefont"),
+            tag_name!("bgsound"),
+            tag_name!("blockquote"),
+            tag_name!("body"),
+            tag_name!("br"),
+            tag_name!("button"),
+            tag_name!("caption"),
+            tag_name!("center"),
+            tag_name!("col"),
+            tag_name!("colgroup"),
+            tag_name!("dd"),
+            tag_name!("details"),
+            tag_name!("dir"),
+            tag_name!("div"),
+            tag_name!("dl"),
+            tag_name!("dt"),
+            tag_name!("embed"),
+            tag_name!("fieldset"),
+            tag_name!("figcaption"),
+            tag_name!("figure"),
+            tag_name!("footer"),
+            tag_name!("form"),
+            tag_name!("frame"),
+            tag_name!("frameset"),
+            tag_name!("h1"),
+            tag_name!("h2"),
+            tag_name!("h3"),
+            tag_name!("h4"),
+            tag_name!("h5"),
+            tag_name!("h6"),
+            tag_name!("head"),
+            tag_name!("header"),
+            tag_name!("hgroup"),
+            tag_name!("hr"),
+            tag_name!("html"),
+            tag_name!("iframe"),
+            tag_name!("img"),
+            tag_name!("input"),
+            tag_name!("keygen"),
+            tag_name!("li"),
+            tag_name!("link"),
+            tag_name!("listing"),
+            tag_name!("main"),
+            tag_name!("marquee"),
+            tag_name!("menu"),
+            tag_name!("meta"),
+            tag_name!("nav"),
+            tag_name!("noembed"),
+            tag_name!("noframes"),
+            tag_name!("noscript"),
+            tag_name!("object"),
+            tag_name!("ol"),
+            tag_name!("p"),
+            tag_name!("param"),
+            tag_name!("plaintext"),
+            tag_name!("pre"),
+            tag_name!("script"),
+            tag_name!("search"),
+            tag_name!("section"),
+            tag_name!("select"),
+            tag_name!("source"),
+            tag_name!("style"),
+            tag_name!("summary"),
+            tag_name!("table"),
+            tag_name!("tbody"),
+            tag_name!("td"),
+            tag_name!("template"),
+            tag_name!("textarea"),
+            tag_name!("tfoot"),
+            tag_name!("th"),
+            tag_name!("thead"),
+            tag_name!("title"),
+            tag_name!("tr"),
+            tag_name!("track"),
+            tag_name!("ul"),
+            tag_name!("wbr"),
+            tag_name!("xmp"),
+        ]),
+        RustFfiHtmlNamespace::Svg => {
+            node.local_name
+                .is_one_of(&[tag_name!("desc"), tag_name!("foreignObject"), tag_name!("title")])
+        }
+        RustFfiHtmlNamespace::MathMl => node.local_name.is_one_of(&[
+            tag_name!("mi"),
+            tag_name!("mo"),
+            tag_name!("mn"),
+            tag_name!("ms"),
+            tag_name!("mtext"),
+            tag_name!("annotation-xml"),
+        ]),
         RustFfiHtmlNamespace::Other => false,
     }
 }
 
-fn is_void_html_element(tag_name: &str) -> bool {
-    matches!(
-        tag_name,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "keygen"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
+fn is_void_html_element(tag_name: &HtmlName) -> bool {
+    tag_name.is_one_of(&[
+        tag_name!("area"),
+        tag_name!("base"),
+        tag_name!("br"),
+        tag_name!("col"),
+        tag_name!("embed"),
+        tag_name!("hr"),
+        tag_name!("img"),
+        tag_name!("input"),
+        tag_name!("keygen"),
+        tag_name!("link"),
+        tag_name!("meta"),
+        tag_name!("param"),
+        tag_name!("source"),
+        tag_name!("track"),
+        tag_name!("wbr"),
+    ])
 }
 
 trait TokenExt {
     fn is_start_tag(&self) -> bool;
     fn is_end_tag(&self) -> bool;
-    fn is_start_tag_named(&self, name: &str) -> bool;
-    fn is_end_tag_named(&self, name: &str) -> bool;
-    fn is_start_tag_one_of(&self, names: &[&str]) -> bool;
-    fn is_end_tag_one_of(&self, names: &[&str]) -> bool;
+    fn is_start_tag_named(&self, id: TagId) -> bool;
+    fn is_end_tag_named(&self, id: TagId) -> bool;
+    fn is_start_tag_one_of(&self, names: &TagSet) -> bool;
+    fn is_end_tag_one_of(&self, names: &TagSet) -> bool;
     fn is_parser_whitespace(&self) -> bool;
-    fn comment_data(&self) -> &str;
+    fn comment_data(&self) -> Utf16View<'_>;
     fn doctype_data(&self) -> &crate::token::DoctypeData;
-    fn attribute(&self, name: &str) -> Option<&str>;
-    fn has_attribute(&self, name: &str) -> bool;
+    fn attribute(&self, name: KnownName) -> Option<Utf16View<'_>>;
+    fn has_attribute(&self, name: KnownName) -> bool;
 }
 
 impl TokenExt for Token {
@@ -5085,20 +5812,24 @@ impl TokenExt for Token {
         self.token_type == TokenType::EndTag
     }
 
-    fn is_start_tag_named(&self, name: &str) -> bool {
-        self.is_start_tag() && self.tag_name() == name
+    #[inline(always)]
+    fn is_start_tag_named(&self, id: TagId) -> bool {
+        self.is_start_tag() && self.tag_id() == id
     }
 
-    fn is_end_tag_named(&self, name: &str) -> bool {
-        self.is_end_tag() && self.tag_name() == name
+    #[inline(always)]
+    fn is_end_tag_named(&self, id: TagId) -> bool {
+        self.is_end_tag() && self.tag_id() == id
     }
 
-    fn is_start_tag_one_of(&self, names: &[&str]) -> bool {
-        self.is_start_tag() && names.contains(&self.tag_name())
+    #[inline(always)]
+    fn is_start_tag_one_of(&self, names: &TagSet) -> bool {
+        self.is_start_tag() && names.contains(self.tag_id())
     }
 
-    fn is_end_tag_one_of(&self, names: &[&str]) -> bool {
-        self.is_end_tag() && names.contains(&self.tag_name())
+    #[inline(always)]
+    fn is_end_tag_one_of(&self, names: &TagSet) -> bool {
+        self.is_end_tag() && names.contains(self.tag_id())
     }
 
     fn is_parser_whitespace(&self) -> bool {
@@ -5108,11 +5839,11 @@ impl TokenExt for Token {
         matches!(self.code_point, 0x09 | 0x0a | 0x0c | 0x0d | 0x20)
     }
 
-    fn comment_data(&self) -> &str {
+    fn comment_data(&self) -> Utf16View<'_> {
         let TokenPayload::Comment(data) = &self.payload else {
-            return "";
+            return Utf16View::Latin1(&[]);
         };
-        data
+        data.as_slice()
     }
 
     fn doctype_data(&self) -> &crate::token::DoctypeData {
@@ -5122,20 +5853,20 @@ impl TokenExt for Token {
         data
     }
 
-    fn attribute(&self, name: &str) -> Option<&str> {
+    fn attribute(&self, name: KnownName) -> Option<Utf16View<'_>> {
         let TokenPayload::Tag { attributes, .. } = &self.payload else {
             return None;
         };
         attributes.iter().find_map(|attribute| {
-            if attribute.local_name_bytes() == name.as_bytes() {
-                Some(attribute.value.as_str())
+            if attribute.local_name == name {
+                Some(attribute.value.as_slice())
             } else {
                 None
             }
         })
     }
 
-    fn has_attribute(&self, name: &str) -> bool {
+    fn has_attribute(&self, name: KnownName) -> bool {
         self.attribute(name).is_some()
     }
 }
@@ -5153,11 +5884,11 @@ impl Token {
         Self {
             token_type: TokenType::EndTag,
             payload: TokenPayload::Tag {
-                tag_name: tag_name.to_string(),
-                tag_name_id: 0,
+                tag_name: HtmlName::from_utf8(tag_name),
+                tag_id: TagId::for_name(tag_name),
                 self_closing: false,
                 had_duplicate_attribute: false,
-                attributes: Vec::new(),
+                attributes: AttributeList::new(),
             },
             ..Default::default()
         }
@@ -5167,11 +5898,11 @@ impl Token {
         Self {
             token_type: TokenType::StartTag,
             payload: TokenPayload::Tag {
-                tag_name: tag_name.to_string(),
-                tag_name_id: 0,
+                tag_name: HtmlName::from_utf8(tag_name),
+                tag_id: TagId::for_name(tag_name),
                 self_closing: false,
                 had_duplicate_attribute: false,
-                attributes: Vec::new(),
+                attributes: AttributeList::new(),
             },
             ..Default::default()
         }
@@ -5182,7 +5913,6 @@ impl Token {
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_parser_create() -> *mut RustFfiHtmlParserHandle {
     Box::into_raw(Box::new(RustFfiHtmlParserHandle {
-        run_count: 0,
         state: ParserState::new(),
     }))
 }
@@ -5191,39 +5921,36 @@ pub extern "C" fn rust_html_parser_create() -> *mut RustFfiHtmlParserHandle {
 ///
 /// # Safety
 /// `handle` must be a valid pointer from `rust_html_parser_create`.
-/// `context_local_name_ptr` must point to `context_local_name_len` valid UTF-16 code units.
+/// `context_local_name` must be the borrowed identity of a live C++ `Utf16FlyString`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_parser_begin_fragment(
-    handle: *mut RustFfiHtmlParserHandle,
+    handle: Option<&mut RustFfiHtmlParserHandle>,
     root: usize,
     root_insertion_target: usize,
     context_element: usize,
     context_namespace: RustFfiHtmlNamespace,
     context_namespace_uri_ptr: *const u16,
     context_namespace_uri_len: usize,
-    context_local_name_ptr: *const u16,
-    context_local_name_len: usize,
+    context_local_name: usize,
     context_attributes: *const RustFfiHtmlParserContextAttribute,
     context_attribute_count: usize,
     document_quirks_mode: RustFfiHtmlQuirksMode,
     allow_declarative_shadow_roots: bool,
     form_element: usize,
 ) {
-    if handle.is_null() || root == 0 {
+    let Some(handle) = handle else {
+        return;
+    };
+    if root == 0 {
         return;
     }
 
-    let context_local_name = if context_local_name_ptr.is_null() {
-        String::new()
-    } else {
-        unsafe { utf16_string_from_ffi(context_local_name_ptr, context_local_name_len) }
-    };
+    let context_local_name = unsafe { HtmlName::from_borrowed_raw(context_local_name) };
     let context_namespace_uri = unsafe {
         utf16_namespace_uri_from_ffi(context_namespace, context_namespace_uri_ptr, context_namespace_uri_len)
     };
     let context_attributes = unsafe { owned_context_attributes_from_ffi(context_attributes, context_attribute_count) };
 
-    let handle = unsafe { &mut *handle };
     handle.state.begin_fragment(FragmentParsingContext {
         root,
         root_insertion_target,
@@ -5232,13 +5959,29 @@ pub unsafe extern "C" fn rust_html_parser_begin_fragment(
             local_name: context_local_name,
             namespace_: context_namespace,
             namespace_uri: context_namespace_uri,
-            attributes: context_attributes,
+            attributes: context_attributes.into(),
             template_content: None,
         },
         document_quirks_mode,
         allow_declarative_shadow_roots,
         form_element,
     });
+}
+
+/// Record that the parser's parser sanitizer configuration is non-null, and whether it allows comments.
+///
+/// This must be called after `rust_html_parser_begin_fragment`, which resets the parser state.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_parser_set_sanitizer(
+    handle: Option<&mut RustFfiHtmlParserHandle>,
+    sanitizing: bool,
+    allows_comments: bool,
+) {
+    let Some(handle) = handle else {
+        return;
+    };
+    handle.state.sanitizing = sanitizing;
+    handle.state.sanitizer_allows_comments = allows_comments;
 }
 
 /// Run the Rust HTML parser.
@@ -5264,7 +6007,6 @@ pub unsafe extern "C" fn rust_html_parser_run_document(
     // synchronously execute script, and script can re-enter this function through document.write() or document.close().
     // TreeBuilder uses raw pointers internally so those nested parser runs do not alias an outer Rust `&mut` borrow.
     unsafe {
-        (*handle).run_count = (*handle).run_count.wrapping_add(1);
         (*handle).state.scripting_enabled = scripting_enabled;
         (*handle).state.allow_declarative_shadow_roots = allow_declarative_shadow_roots;
         (*handle).state.parser_pause_requested = false;
@@ -5292,7 +6034,9 @@ pub unsafe extern "C" fn rust_html_parser_pop_all_open_elements(handle: *mut Rus
         return;
     }
     while let Some(node) = unsafe { (*handle).state.stack_of_open_elements.pop() } {
-        unsafe { ladybird_html_parser_handle_element_popped(node.handle) };
+        if requires_element_popped_callback(&node) {
+            unsafe { ladybird_html_parser_handle_element_popped(node.handle) };
+        }
     }
 }
 
@@ -5302,51 +6046,32 @@ pub unsafe extern "C" fn rust_html_parser_pop_all_open_elements(handle: *mut Rus
 /// `handle` must be a valid pointer from `rust_html_parser_create`.
 /// `visitor` must be a valid `GC::Cell::Visitor`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_parser_visit_edges(handle: *const RustFfiHtmlParserHandle, visitor: *mut c_void) {
-    if handle.is_null() || visitor.is_null() {
+pub unsafe extern "C" fn rust_html_parser_visit_edges(handle: Option<&RustFfiHtmlParserHandle>, visitor: *mut c_void) {
+    let Some(handle) = handle else {
+        return;
+    };
+    if visitor.is_null() {
         return;
     }
-    let handle = unsafe { &*handle };
     handle.state.visit_edges(visitor);
 }
 
 /// Take the script element that caused the last Rust HTML parser run to stop.
-///
-/// # Safety
-/// `handle` must be a valid pointer from `rust_html_parser_create`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_parser_take_pending_script(handle: *mut RustFfiHtmlParserHandle) -> usize {
-    if handle.is_null() {
+pub extern "C" fn rust_html_parser_take_pending_script(handle: Option<&mut RustFfiHtmlParserHandle>) -> usize {
+    let Some(handle) = handle else {
         return 0;
-    }
-    let handle = unsafe { &mut *handle };
+    };
     handle.state.pending_script.take().unwrap_or(0)
 }
 
 /// Take the SVG script element that caused the last Rust HTML parser run to stop.
-///
-/// # Safety
-/// `handle` must be a valid pointer from `rust_html_parser_create`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_parser_take_pending_svg_script(handle: *mut RustFfiHtmlParserHandle) -> usize {
-    if handle.is_null() {
+pub extern "C" fn rust_html_parser_take_pending_svg_script(handle: Option<&mut RustFfiHtmlParserHandle>) -> usize {
+    let Some(handle) = handle else {
         return 0;
-    }
-    let handle = unsafe { &mut *handle };
+    };
     handle.state.pending_svg_script.take().unwrap_or(0)
-}
-
-/// Return how many times this parser handle has been asked to run.
-///
-/// # Safety
-/// `handle` must be a valid pointer from `rust_html_parser_create`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_parser_run_count(handle: *const RustFfiHtmlParserHandle) -> u64 {
-    if handle.is_null() {
-        return 0;
-    }
-    let handle = unsafe { &*handle };
-    handle.run_count
 }
 
 /// Destroy a Rust HTML parser.
@@ -5360,3 +6085,9 @@ pub unsafe extern "C" fn rust_html_parser_destroy(handle: *mut RustFfiHtmlParser
         drop(unsafe { Box::from_raw(handle) });
     }
 }
+
+#[cfg(test)]
+mod test_host;
+
+#[cfg(test)]
+mod tests;

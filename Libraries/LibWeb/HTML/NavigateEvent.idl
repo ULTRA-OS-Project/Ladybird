@@ -1,5 +1,5 @@
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-navigateevent-interface
-[Exposed=Window]
+[Exposed=Window, ImplementedIn=Rust]
 interface NavigateEvent : Event {
     constructor(DOMString type, NavigateEventInit eventInitDict);
 
@@ -15,7 +15,7 @@ interface NavigateEvent : Event {
     readonly attribute boolean hasUAVisualTransition;
     readonly attribute Element? sourceElement;
 
-    [NeedsCallerRealm] undefined intercept(optional NavigationInterceptOptions options = {});
+    undefined intercept(optional NavigationInterceptOptions options = {});
     undefined scroll();
 };
 
@@ -27,13 +27,14 @@ dictionary NavigateEventInit : EventInit {
     boolean hashChange = false;
     required AbortSignal signal;
     FormData? formData = null;
-    Utf16DOMString? downloadRequest = null;
+    DOMString? downloadRequest = null;
     any info;
     boolean hasUAVisualTransition = false;
     Element? sourceElement = null;
 };
 
 dictionary NavigationInterceptOptions {
+    NavigationPrecommitHandler precommitHandler;
     NavigationInterceptHandler handler;
     NavigationFocusReset focusReset;
     NavigationScrollBehavior scroll;

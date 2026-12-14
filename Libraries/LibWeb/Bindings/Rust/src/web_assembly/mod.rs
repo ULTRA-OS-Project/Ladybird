@@ -1,0 +1,378 @@
+/*
+ * Copyright (c) 2021, Ali Mohammad Pur <mpfard@serenityos.org>
+ * Copyright (c) 2023, Tim Flynn <trflynn89@serenityos.org>
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! The WebAssembly JavaScript Interface, https://webassembly.github.io/spec/js-api/, its Web API,
+//! https://webassembly.github.io/spec/web-api/, and its ESM integration,
+//! https://webassembly.github.io/esm-integration/js-api/, on the engine of Libraries/LibWasm/Engine.
+//!
+//! The engine's entities (functions, tables, memories, globals, tags and instances) and its exceptions and GC objects
+//! are cells of the agent's heap. The store keeps none of them alive: each lives while an object that stands for it,
+//! or another entity, refers to it. The engine has each cell keep the object that stands for it alive in turn
+//! (`set_host_object()`), which makes that object the cell's entry in the agent's object caches: the object stays the
+//! same one for as long as both live, and both go away together.
+
+pub(crate) mod exception;
+pub(crate) mod global;
+pub(crate) mod instance;
+pub(crate) mod memory;
+pub(crate) mod module;
+pub(crate) mod module_record;
+pub(crate) mod suspending;
+pub(crate) mod table;
+pub(crate) mod tag;
+#[allow(
+    clippy::module_inception,
+    reason = "the module of an IDL file is named after it, WebAssembly/WebAssembly.idl"
+)]
+pub(crate) mod web_assembly;
+
+mod builtins;
+pub(crate) mod errors;
+mod exported_function;
+mod gc_object;
+mod promise_integration;
+mod values;
+
+use core::cell::{Cell, OnceCell, RefCell, UnsafeCell};
+use core::ffi::c_void;
+use core::ptr::NonNull;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use libgc_api::ForeignCellRoot;
+use libjs_rust::api::{
+    CellRoot, EmbedderCell, ErrorKind, ErrorType, Gc, GcWeak, Realm, Throw, ThrowCompletionOr, Trace, Value, Visitor,
+    Vm,
+};
+use libwasm_engine::Module as CoreModule;
+use libwasm_engine::runtime::entity::{Entity, Handle};
+use libwasm_engine::runtime::{InstantiationError, Store, TagAddress, Trap};
+use libwasm_engine::types::FuncType;
+
+use crate::bindings::conversions::BufferSource;
+use crate::bindings::interface::{Interface, Ref, Wrapped, implementation_if_wrapper};
+use crate::content_security_policy::blocking_algorithms::ensure_csp_does_not_block_wasm_byte_compilation;
+use crate::web_assembly::errors::{WebAssemblyError, throw_webassembly_error};
+use crate::web_assembly::exception::Exception;
+use crate::web_assembly::memory::{Memory, refresh_the_memory_buffer};
+use crate::web_assembly::promise_integration::PromisingCall;
+use crate::web_assembly::values::{EXTERNREF, ExternValueBox, to_js_value};
+
+// https://webassembly.github.io/spec/js-api/#page-size
+pub(crate) const PAGE_SIZE: u64 = 65536;
+
+/// An entity of the store, which keeps its cell alive where it is traced.
+pub(crate) struct EntityRef<T>(pub(crate) Handle<T>);
+
+impl<T> Clone for EntityRef<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for EntityRef<T> {}
+
+// SAFETY: The handle is the address of the entity's cell, which this visits.
+unsafe impl<T: Entity + 'static> Trace for EntityRef<T> {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        self.visit(visitor);
+    }
+}
+
+impl<T: Entity + 'static> EntityRef<T> {
+    /// Visits the cell by value: the handle is not a slot the collector could rewrite.
+    pub(crate) fn visit(&self, visitor: &mut Visitor<'_>) {
+        let cell = NonNull::new(self.0.cell().cast()).expect("an entity has a cell");
+        // SAFETY: The entity lives, so its cell is a live cell of the heap.
+        unsafe { visitor.visit_foreign_cell(cell) };
+    }
+}
+
+/// An exception, a GC object, or another reference that is the address of a cell, which keeps the cell alive where it
+/// is traced.
+#[derive(Clone, Copy)]
+pub(crate) struct CellReference(pub(crate) u64);
+
+// SAFETY: The reference is the address of its cell, which this visits.
+unsafe impl Trace for CellReference {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        let cell = NonNull::new(self.0 as *mut c_void).expect("a reference is the address of a cell");
+        // SAFETY: The reference is the address of a live cell of the heap.
+        unsafe { visitor.visit_foreign_cell(cell) };
+    }
+}
+
+/// The surrounding agent's associated store, and the agent's caches of the objects that are not the host objects of
+/// cells: the boxes of the host value cache, https://webassembly.github.io/spec/js-api/#host-value-cache
+pub(crate) struct Agent {
+    vm: NonNull<Vm>,
+    store: UnsafeCell<Store>,
+    // https://webassembly.github.io/spec/js-api/#javascript-exception-tag
+    js_tag: TagAddress,
+    _js_tag_root: ForeignCellRoot,
+    // NB: The module whose types are the funcTypes of the builtins, https://webassembly.github.io/spec/js-api/#builtins
+    builtin_types_module: OnceCell<CompiledModule>,
+    // NB: An entry whose box is gone is stale. Stale entries go once there are as many of them as live ones.
+    extern_value_boxes: RefCell<HashMap<u64, GcWeak<EmbedderCell<ExternValueBox>>>>,
+    live_extern_value_boxes_after_pruning: Cell<usize>,
+    // The calls of promising functions whose code runs, from the one that started or was resumed first.
+    running_promising_calls: RefCell<Vec<CellRoot<EmbedderCell<PromisingCall>>>>,
+}
+
+thread_local! {
+    static AGENT: Cell<Option<&'static Agent>> = const { Cell::new(None) };
+}
+
+impl Agent {
+    /// The agent of the current thread, which the first use on it creates. Each thread is one agent with one VM and one
+    /// heap, which outlive it: shut_down() ends it before they go.
+    pub(crate) fn the(vm: &Vm) -> &'static Agent {
+        if let Some(agent) = AGENT.get() {
+            return agent;
+        }
+        // SAFETY: The agent drops its store before its VM and heap go away.
+        let mut store = unsafe { Store::with_heap(vm.heap().raw()) };
+
+        // NB: An interrupt of the agent's VM has to stop the store's code too.
+        // SAFETY: The word is in the store's boxed execution context. shut_down() clears it before the store goes.
+        unsafe { vm.set_wasm_stack_limit_word(store.stack_limit_word()) };
+        store.agent_waiter = Some(vm.agent_waiter().clone());
+
+        // NB: The store is the agent's, whose [[CanBlock]] decides whether memory.atomic.wait may block.
+        store.can_block = libjs_rust::api::agent_can_suspend(vm);
+
+        let js_tag = store.allocate_tag(FuncType {
+            params: vec![EXTERNREF],
+            results: Vec::new(),
+        });
+        let js_tag_cell = NonNull::new(js_tag.cell().cast()).expect("a tag has a cell");
+        // SAFETY: The tag was just allocated, so its cell is live.
+        let js_tag_root = unsafe { ForeignCellRoot::new(js_tag_cell) };
+
+        // https://webassembly.github.io/spec/js-api/#memory-objects
+        // Whenever memory.grow is executed, refresh the memory buffer of the memory's Memory object, if it has one.
+        store.memory_grow_callback = Some(Rc::new(|memory| {
+            let agent = AGENT.get().expect("a store's callbacks run on the thread of its agent");
+            if let Some(object) = host_object::<EmbedderCell<Wrapped<Memory>>>(memory.cell()) {
+                refresh_the_memory_buffer(agent.vm(), object);
+            }
+        }));
+
+        let agent: &'static Agent = Box::leak(Box::new(Agent {
+            vm: NonNull::from(vm),
+            store: UnsafeCell::new(store),
+            js_tag,
+            _js_tag_root: js_tag_root,
+            builtin_types_module: OnceCell::new(),
+            extern_value_boxes: RefCell::default(),
+            live_extern_value_boxes_after_pruning: Cell::new(0),
+            running_promising_calls: RefCell::default(),
+        }));
+        AGENT.set(Some(agent));
+        agent
+    }
+
+    /// Ends the agent of the current thread, if it has one, while its heap is alive. The store and the root of the
+    /// JavaScript exception tag point into the heap, and whatever cells of the store remain go with the heap.
+    pub(crate) fn shut_down() {
+        let Some(agent) = AGENT.take() else {
+            return;
+        };
+        // SAFETY: Null is always allowed.
+        unsafe { agent.vm().set_wasm_stack_limit_word(std::ptr::null()) };
+        // SAFETY: the() leaked this box, and AGENT held the only way to reach the agent.
+        drop(unsafe { Box::from_raw(std::ptr::from_ref(agent).cast_mut()) });
+    }
+
+    /// The agent of the current thread, which must have one.
+    pub(crate) fn current() -> &'static Agent {
+        AGENT.get().expect("the thread has an agent")
+    }
+
+    pub(crate) fn vm(&self) -> &'static Vm {
+        // SAFETY: The VM of the thread outlives its agent.
+        unsafe { self.vm.as_ref() }
+    }
+
+    /// The store, which a call into it can be on the stack below. It belongs to the thread of the agent, and is reached
+    /// the way the engine's C interface reaches it, through a pointer, for as long as any one use lasts: a caller keeps
+    /// the reference no longer than that, as the JavaScript and WebAssembly that run in between reach the store through
+    /// the agent as well.
+    #[allow(
+        clippy::mut_from_ref,
+        reason = "the store is the agent's, as an embedder of the engine holds it"
+    )]
+    pub(crate) fn store(&self) -> &mut Store {
+        // SAFETY: The agent lives as long as the thread, which is the only one that uses its store.
+        unsafe { &mut *self.store.get() }
+    }
+
+    pub(crate) fn js_tag(&self) -> TagAddress {
+        self.js_tag
+    }
+
+    /// Runs `run`, which starts or resumes the call of a promising function, as the code of that call. Nothing collects
+    /// garbage between what `run` returns and what this returns.
+    pub(crate) fn run_promising_call<R>(&self, call: Gc<EmbedderCell<PromisingCall>>, run: impl FnOnce() -> R) -> R {
+        self.running_promising_calls.borrow_mut().push(CellRoot::new(call));
+        let result = run();
+        self.running_promising_calls.borrow_mut().pop();
+        result
+    }
+
+    /// The call of a promising function whose code runs: of those that do, the one that started or was resumed last.
+    pub(crate) fn running_promising_call(&self) -> Option<Gc<EmbedderCell<PromisingCall>>> {
+        self.running_promising_calls.borrow().last().map(CellRoot::cell)
+    }
+
+    pub(crate) fn builtin_types_module(&self) -> &CompiledModule {
+        self.builtin_types_module.get_or_init(|| {
+            Arc::new(
+                libwasm_engine::compile(&builtins::BUILTIN_TYPES_MODULE_BYTES)
+                    .expect("the funcTypes of the builtins are a valid module"),
+            )
+        })
+    }
+
+    pub(crate) fn extern_value_box(&self, value: Value) -> Option<Gc<EmbedderCell<ExternValueBox>>> {
+        self.extern_value_boxes
+            .borrow()
+            .get(&value.to_raw())
+            .and_then(GcWeak::get)
+    }
+
+    pub(crate) fn set_extern_value_box(&self, value: Value, value_box: Gc<EmbedderCell<ExternValueBox>>) {
+        let mut boxes = self.extern_value_boxes.borrow_mut();
+        if boxes.len() >= 2 * self.live_extern_value_boxes_after_pruning.get() + 16 {
+            boxes.retain(|_, weak| weak.get().is_some());
+            self.live_extern_value_boxes_after_pruning.set(boxes.len());
+        }
+        boxes.insert(value.to_raw(), GcWeak::new(self.vm().heap(), value_box));
+    }
+}
+
+/// The object that the cell keeps alive as the one that stands for it, if it has one (`set_host_object()`).
+pub(crate) fn host_object<T>(cell: *mut u8) -> Option<Gc<T>> {
+    // SAFETY: The cell is a live cell of the runtime.
+    let object = unsafe { libwasm_engine::runtime::heap::host_object(cell.cast()) };
+    // SAFETY: Each kind of cell keeps one kind of object, which its cache stores as a cell of that type.
+    NonNull::new(object.cast::<T>()).map(|object| unsafe { Gc::from_non_null(object) })
+}
+
+/// Has the cell keep the object alive as the one that stands for it, for as long as the cell lives.
+pub(crate) fn set_host_object<T>(cell: *mut u8, object: Gc<T>) {
+    // SAFETY: The cell is a live cell of the runtime, and the object a cell of the same heap.
+    unsafe { libwasm_engine::runtime::heap::set_host_object(cell, object.as_ptr().cast()) };
+}
+
+/// The object of the interface that the value is the wrapper of, if it is one.
+pub(crate) fn implementation_of_value<T: Interface>(value: Value) -> Option<Ref<T>> {
+    if !value.is_object() {
+        return None;
+    }
+    implementation_if_wrapper(value.as_object())
+}
+
+/// A copy of the bytes held by a buffer, which the algorithms compile: their stableBytes.
+pub(crate) fn stable_bytes_of(bytes: BufferSource) -> Vec<u8> {
+    // SAFETY: Copying the bytes neither runs script nor allocates a cell.
+    unsafe { bytes.with_bytes(<[u8]>::to_vec) }
+}
+
+/// What a compiled WebAssembly module is to its objects: the module, which threads can share.
+pub(crate) type CompiledModule = Arc<CoreModule>;
+
+/// https://webassembly.github.io/spec/js-api/#compile-a-webassembly-module
+/// https://webassembly.github.io/content-security-policy/js-api/#compile-a-webassembly-module
+pub(crate) fn compile_a_webassembly_module(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    bytes: &[u8],
+) -> ThrowCompletionOr<CompiledModule> {
+    host_ensure_can_compile_wasm_bytes(vm, realm)?;
+
+    match libwasm_engine::compile(bytes) {
+        Ok(module) => Ok(Arc::new(module)),
+        Err(error) => Err(throw_webassembly_error(
+            vm,
+            realm,
+            WebAssemblyError::Compile,
+            &error.to_string(),
+        )),
+    }
+}
+
+// https://webassembly.github.io/content-security-policy/js-api/#abstract-opdef-hostensurecancompilewasmbytes
+pub(crate) fn host_ensure_can_compile_wasm_bytes(vm: &Vm, realm: Gc<Realm>) -> ThrowCompletionOr<()> {
+    // 2. Perform EnsureCSPDoesNotBlockWasmByteCompilation(realm)
+    // This algorithm does not return a value, but raises a CompileError exception if the operation cannot complete
+    // successfully.
+    ensure_csp_does_not_block_wasm_byte_compilation(vm, realm)
+}
+
+/// How instantiating a module or calling a function of the store failed, as the exception it throws,
+/// https://webassembly.github.io/spec/js-api/#error-objects
+pub(crate) fn throw_of_trap(vm: &Vm, trap: Trap) -> Throw {
+    let realm = vm.current_realm().expect("WebAssembly code runs in a realm");
+    let agent = Agent::the(vm);
+    match trap {
+        // https://webassembly.github.io/spec/js-api/#stack-overflow
+        // 6.1. Whenever a stack overflow occurs in WebAssembly code, the same class of exception is thrown as for a stack overflow in JavaScript.
+        Trap::StackExhausted => {
+            thrown(vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]))
+        }
+        Trap::UncaughtException(exception) => {
+            // https://webassembly.github.io/spec/js-api/#call-an-exported-function
+            // 11. If ret is of the form exception exnaddr, then
+            //     1. Let tagaddr be exn_tag(store, exnaddr).
+            //     2. Let payload be exn_read(store, exnaddr).
+            //     3. Let jsTagAddr be the result of getting the JavaScript exception tag.
+            let store = agent.store();
+            let tagaddr = store.exception(exception).tag;
+
+            //     4. If tagaddr is equal to jsTagAddr,
+            if tagaddr == agent.js_tag() {
+                //     1. Throw ToJSValue(payload[0]).
+                let payload = store.exception_values(exception)[0];
+                return Throw::new(to_js_value(vm, payload, EXTERNREF).unwrap_or_else(|throw| throw.value()));
+            }
+
+            //     5. Otherwise,
+            //         1. Let exception be a new Exception created from exnaddr.
+            //         2. Throw exception.
+            Throw::new(Exception::wrapper_of_address(vm, realm, exception))
+        }
+        // FIXME: Use the convoluted mapping of errors defined in the spec.
+        trap => throw_webassembly_error(
+            vm,
+            realm,
+            WebAssemblyError::Runtime,
+            &format!("Wasm execution trapped (WIP): {}", trap.message()),
+        ),
+    }
+}
+
+pub(crate) fn throw_of_instantiation_error(vm: &Vm, error: InstantiationError) -> Throw {
+    match error {
+        InstantiationError::Link(message) => throw_webassembly_error(
+            vm,
+            vm.current_realm().expect("instantiation runs in a realm"),
+            WebAssemblyError::Link,
+            &message,
+        ),
+        InstantiationError::Trap(trap) => throw_of_trap(vm, trap),
+    }
+}
+
+fn thrown(completion: ThrowCompletionOr<()>) -> Throw {
+    match completion {
+        Err(throw) => throw,
+        Ok(()) => unreachable!("throwing a completion throws"),
+    }
+}

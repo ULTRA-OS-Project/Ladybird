@@ -20,7 +20,8 @@
 #include <LibDevTools/Actors/WatcherActor.h>
 #include <LibDevTools/DevToolsDelegate.h>
 #include <LibDevTools/DevToolsServer.h>
-#include <LibWebView/ConsoleOutput.h>
+#include <LibTextCodec/Decoder.h>
+#include <LibWebCommon/WebView/ConsoleOutput.h>
 
 namespace DevTools {
 
@@ -52,12 +53,12 @@ static void set_resources_available_message(JsonObject& message, StringView reso
     message.set("array"sv, move(array));
 }
 
-NonnullRefPtr<FrameActor> FrameActor::create(DevToolsServer& devtools, String name, WeakPtr<TabActor> tab, WeakPtr<WatcherActor> watcher, WeakPtr<CSSPropertiesActor> css_properties, WeakPtr<ConsoleActor> console, WeakPtr<InspectorActor> inspector, WeakPtr<StyleSheetsActor> style_sheets, WeakPtr<ThreadActor> thread, WeakPtr<AccessibilityActor> accessibility)
+NonnullRefPtr<FrameActor> FrameActor::create(DevToolsServer& devtools, String name, WeakPtr<TabActor> tab, WeakPtr<WatcherActor> watcher, CSSPropertiesActor& css_properties, ConsoleActor& console, InspectorActor& inspector, StyleSheetsActor& style_sheets, ThreadActor& thread, AccessibilityActor& accessibility)
 {
-    return adopt_ref(*new FrameActor(devtools, move(name), move(tab), move(watcher), move(css_properties), move(console), move(inspector), move(style_sheets), move(thread), move(accessibility)));
+    return adopt_ref(*new FrameActor(devtools, move(name), move(tab), move(watcher), css_properties, console, inspector, style_sheets, thread, accessibility));
 }
 
-FrameActor::FrameActor(DevToolsServer& devtools, String name, WeakPtr<TabActor> tab, WeakPtr<WatcherActor> watcher, WeakPtr<CSSPropertiesActor> css_properties, WeakPtr<ConsoleActor> console, WeakPtr<InspectorActor> inspector, WeakPtr<StyleSheetsActor> style_sheets, WeakPtr<ThreadActor> thread, WeakPtr<AccessibilityActor> accessibility)
+FrameActor::FrameActor(DevToolsServer& devtools, String name, WeakPtr<TabActor> tab, WeakPtr<WatcherActor> watcher, CSSPropertiesActor& css_properties, ConsoleActor& console, InspectorActor& inspector, StyleSheetsActor& style_sheets, ThreadActor& thread, AccessibilityActor& accessibility)
     : Actor(devtools, move(name))
     , m_tab(move(tab))
     , m_watcher(move(watcher))
@@ -68,6 +69,13 @@ FrameActor::FrameActor(DevToolsServer& devtools, String name, WeakPtr<TabActor> 
     , m_thread(move(thread))
     , m_accessibility(move(accessibility))
 {
+    add_child_actor(css_properties);
+    add_child_actor(console);
+    add_child_actor(inspector);
+    add_child_actor(style_sheets);
+    add_child_actor(thread);
+    add_child_actor(accessibility);
+
     if (auto tab = m_tab.strong_ref()) {
         devtools.delegate().listen_for_console_messages(
             tab->description(),
@@ -76,13 +84,18 @@ FrameActor::FrameActor(DevToolsServer& devtools, String name, WeakPtr<TabActor> 
             }));
 
         // FIXME: We should adopt WebContent to inform us when style sheets are available or removed.
-        Core::deferred_invoke([weak_self = make_weak_ptr<FrameActor>(), tab] {
-            if (auto self = weak_self.strong_ref()) {
-                self->devtools().delegate().retrieve_style_sheets(tab->description(),
-                    self->async_handler<FrameActor>({}, [](auto& self, auto style_sheets, auto& response) {
-                        self.style_sheets_available(response, move(style_sheets));
-                    }));
-            }
+        Core::deferred_invoke([weak_self = make_weak_ptr<FrameActor>()] {
+            auto self = weak_self.strong_ref();
+            if (!self)
+                return;
+            auto tab = self->m_tab.strong_ref();
+            if (!tab)
+                return;
+
+            self->devtools().delegate().retrieve_style_sheets(tab->description(),
+                self->async_handler<FrameActor>({}, [](auto& self, auto style_sheets, auto& response) {
+                    self.style_sheets_available(response, move(style_sheets));
+                }));
         });
 
         devtools.delegate().listen_for_network_events(
@@ -109,6 +122,13 @@ FrameActor::FrameActor(DevToolsServer& devtools, String name, WeakPtr<TabActor> 
                 self.on_navigation_finished(move(url), move(title));
             }));
 
+        devtools.delegate().listen_for_inspect_element_requests(
+            tab->description(),
+            weak_callback(*this, [](auto& self, Web::UniqueNodeID node_id) {
+                if (auto console = self.m_console.strong_ref())
+                    console->inspect_element(node_id);
+            }));
+
         m_is_listening = true;
     }
 }
@@ -116,6 +136,18 @@ FrameActor::FrameActor(DevToolsServer& devtools, String name, WeakPtr<TabActor> 
 FrameActor::~FrameActor()
 {
     stop_listening();
+}
+
+// A frame target is replaced once its navigation finishes, but the page's requests outlive it: Some are still in
+// flight, and the client asks for the details of finished ones later.
+void FrameActor::take_network_events_from(FrameActor& previous_target)
+{
+    for (auto& [request_id, network_event] : previous_target.m_network_events) {
+        previous_target.forget_child_actor(*network_event);
+        add_child_actor(*network_event);
+        m_network_events.set(request_id, network_event);
+    }
+    previous_target.m_network_events.clear();
 }
 
 void FrameActor::stop_listening()
@@ -127,6 +159,7 @@ void FrameActor::stop_listening()
         devtools().delegate().stop_listening_for_console_messages(tab->description());
         devtools().delegate().stop_listening_for_network_events(tab->description());
         devtools().delegate().stop_listening_for_navigation_events(tab->description());
+        devtools().delegate().stop_listening_for_inspect_element_requests(tab->description());
     }
 
     m_is_listening = false;
@@ -230,7 +263,7 @@ JsonObject FrameActor::serialize_target() const
     traits.set("logInPage"sv, false);
     traits.set("navigation"sv, true);
     traits.set("supportsTopLevelTargetFlag"sv, true);
-    traits.set("watchpoints"sv, true);
+    traits.set("watchpoints"sv, false);
 
     JsonObject target;
     target.set("actor"sv, name());
@@ -353,7 +386,7 @@ void FrameActor::send_source_resource_available_message()
         }));
 }
 
-void FrameActor::send_source_resource_available_message(Web::HTML::ScriptRegistry::Description const& source)
+void FrameActor::send_source_resource_available_message(Web::HTML::ScriptRegistryDescription const& source)
 {
     auto thread = m_thread.strong_ref();
     if (!thread)
@@ -367,6 +400,30 @@ void FrameActor::send_source_resource_available_message(Web::HTML::ScriptRegistr
     send_message(move(message));
 }
 
+void FrameActor::send_thread_state_resource_available_message(JsonObject resource)
+{
+    JsonArray resources;
+    resources.must_append(move(resource));
+
+    JsonObject message;
+    set_resources_available_message(message, "thread-state"sv, move(resources));
+    send_message(move(message));
+}
+
+static JsonArray serialize_console_stacktrace(Vector<WebView::StackFrame> const& stack)
+{
+    JsonArray stack_array;
+    for (auto const& frame : stack) {
+        JsonObject frame_object;
+        frame_object.set("functionName"sv, frame.function.value_or("<anonymous>"_string));
+        frame_object.set("filename"sv, frame.file.value_or("unknown"_string));
+        frame_object.set("lineNumber"sv, static_cast<i64>(frame.line.value_or(0)));
+        frame_object.set("columnNumber"sv, static_cast<i64>(frame.column.value_or(0)));
+        stack_array.must_append(move(frame_object));
+    }
+    return stack_array;
+}
+
 void FrameActor::on_console_message(WebView::ConsoleOutput console_output)
 {
     JsonArray console_messages;
@@ -376,32 +433,79 @@ void FrameActor::on_console_message(WebView::ConsoleOutput console_output)
 
     console_output.output.visit(
         [&](WebView::ConsoleLog& log) {
-            switch (log.level) {
-            case JS::Console::LogLevel::Debug:
-                message.set("level"sv, "debug"sv);
+            switch (log.type) {
+            case WebView::ConsoleLogType::ConsoleAPI:
+                switch (log.level) {
+                // The client prefixes an assertion's message with "Assertion failed", which the console has done already.
+                case JS::ConsoleLogLevel::Assert:
+                case JS::ConsoleLogLevel::Error:
+                    message.set("level"sv, "error"sv);
+                    break;
+                // The client formats a count or a time itself, from fields the console doesn't send, so these go as the text
+                // that the console formatted.
+                case JS::ConsoleLogLevel::Count:
+                case JS::ConsoleLogLevel::TimeEnd:
+                case JS::ConsoleLogLevel::TimeLog:
+                case JS::ConsoleLogLevel::Log:
+                    message.set("level"sv, "log"sv);
+                    break;
+                // The console reports a reset only for a label that has no count, which the client shows as a warning.
+                case JS::ConsoleLogLevel::CountReset:
+                case JS::ConsoleLogLevel::Warn:
+                    message.set("level"sv, "warn"sv);
+                    break;
+                case JS::ConsoleLogLevel::Debug:
+                    message.set("level"sv, "debug"sv);
+                    break;
+                case JS::ConsoleLogLevel::Dir:
+                    message.set("level"sv, "dir"sv);
+                    break;
+                case JS::ConsoleLogLevel::DirXML:
+                    message.set("level"sv, "dirxml"sv);
+                    break;
+                case JS::ConsoleLogLevel::Group:
+                    message.set("level"sv, "group"sv);
+                    break;
+                case JS::ConsoleLogLevel::GroupCollapsed:
+                    message.set("level"sv, "groupCollapsed"sv);
+                    break;
+                case JS::ConsoleLogLevel::Info:
+                    message.set("level"sv, "info"sv);
+                    break;
+                case JS::ConsoleLogLevel::Table:
+                    message.set("level"sv, "table"sv);
+                    break;
+                case JS::ConsoleLogLevel::Trace:
+                    // A trace arrives as a ConsoleTrace instead.
+                    return;
+                }
                 break;
-            case JS::Console::LogLevel::Error:
-                message.set("level"sv, "error"sv);
+            case WebView::ConsoleLogType::LogPoint:
+                message.set("level"sv, "logPoint"sv);
                 break;
-            case JS::Console::LogLevel::Info:
-                message.set("level"sv, "info"sv);
+            case WebView::ConsoleLogType::LogPointError:
+                message.set("level"sv, "logPointError"sv);
                 break;
-            case JS::Console::LogLevel::Log:
-                message.set("level"sv, "log"sv);
-                break;
-            case JS::Console::LogLevel::Warn:
-                message.set("level"sv, "warn"sv);
-                break;
-            default:
-                // FIXME: Implement remaining console levels.
-                return;
             }
 
-            message.set("filename"sv, "<eval>"sv);
-            message.set("lineNumber"sv, 1);
-            message.set("columnNumber"sv, 1);
+            if (log.location.has_value()) {
+                message.set("filename"sv, log.location->file.value_or("unknown"_string));
+                message.set("lineNumber"sv, static_cast<i64>(log.location->line.value_or(0)));
+                message.set("columnNumber"sv, static_cast<i64>(log.location->column.value_or(0)));
+            } else {
+                message.set("filename"sv, "<eval>"sv);
+                message.set("lineNumber"sv, 1);
+                message.set("columnNumber"sv, 1);
+            }
+            if (log.stacktrace.has_value())
+                message.set("stacktrace"sv, serialize_console_stacktrace(*log.stacktrace));
             message.set("timeStamp"sv, console_output.timestamp.milliseconds_since_epoch());
-            message.set("arguments"sv, JsonArray { move(log.arguments) });
+            // An object argument names the object by its ID, which needs an actor before the client can expand it.
+            JsonArray arguments;
+            auto thread = m_thread.strong_ref();
+            for (auto& argument : log.arguments)
+                arguments.must_append(thread ? thread->resolve_object_references(argument, WebView::DebuggerObjectScope::Console) : move(argument));
+            message.set("arguments"sv, move(arguments));
 
             console_messages.must_append(move(message));
         },
@@ -414,16 +518,7 @@ void FrameActor::on_console_message(WebView::ConsoleOutput console_output)
                 arguments.must_append(trace.label);
             message.set("arguments"sv, move(arguments));
 
-            JsonArray stack_array;
-            for (auto const& frame : trace.stack) {
-                JsonObject frame_object;
-                frame_object.set("functionName"sv, frame.function.value_or("<anonymous>"_string));
-                frame_object.set("filename"sv, frame.file.value_or("unknown"_string));
-                frame_object.set("lineNumber"sv, static_cast<i64>(frame.line.value_or(0)));
-                frame_object.set("columnNumber"sv, static_cast<i64>(frame.column.value_or(0)));
-                stack_array.must_append(move(frame_object));
-            }
-            message.set("stacktrace"sv, move(stack_array));
+            message.set("stacktrace"sv, serialize_console_stacktrace(trace.stack));
 
             if (trace.stack.is_empty()) {
                 message.set("filename"sv, "unknown"sv);
@@ -435,6 +530,16 @@ void FrameActor::on_console_message(WebView::ConsoleOutput console_output)
                 message.set("lineNumber"sv, static_cast<i64>(first_frame.line.value_or(0)));
                 message.set("columnNumber"sv, static_cast<i64>(first_frame.column.value_or(0)));
             }
+
+            console_messages.must_append(move(message));
+        },
+        [&](WebView::ConsoleGroupEnd const&) {
+            message.set("level"sv, "groupEnd"sv);
+            message.set("filename"sv, "<eval>"sv);
+            message.set("lineNumber"sv, 1);
+            message.set("columnNumber"sv, 1);
+            message.set("timeStamp"sv, console_output.timestamp.milliseconds_since_epoch());
+            message.set("arguments"sv, JsonArray {});
 
             console_messages.must_append(move(message));
         },
@@ -501,6 +606,7 @@ void FrameActor::on_console_message(WebView::ConsoleOutput console_output)
 void FrameActor::on_network_request_started(DevToolsDelegate::NetworkRequestData data)
 {
     auto& actor = devtools().register_actor<NetworkEventActor>(data.request_id);
+    add_child_actor(actor);
     actor.set_request_info(move(data.url), move(data.method), data.start_time, move(data.request_headers), move(data.request_body), move(data.initiator_type));
     if (auto tab = m_tab.strong_ref())
         actor.set_browsing_context_ids(tab->description().id, tab->inner_window_id());
@@ -533,7 +639,7 @@ void FrameActor::on_network_response_headers_received(DevToolsDelegate::NetworkR
 
     auto& actor = *it->value;
     actor.set_response_start(data.status_code, data.reason_phrase);
-    auto loaded_from_cache = data.came_from_cache == Requests::CameFromCache::Yes;
+    auto loaded_from_cache = data.cache_state != Requests::CacheState::NotCached;
     actor.set_loaded_from_cache(loaded_from_cache);
 
     // Extract Content-Type before moving headers
@@ -542,7 +648,7 @@ void FrameActor::on_network_response_headers_received(DevToolsDelegate::NetworkR
     for (auto const& header : data.response_headers) {
         headers_size += static_cast<i64>(header.name.bytes().size() + header.value.bytes().size() + 4);
         if (header.name.equals_ignoring_ascii_case("content-type"sv))
-            mime_type = MUST(String::from_byte_string(header.value));
+            mime_type = TextCodec::isomorphic_decode(header.value);
     }
 
     actor.set_response_headers(move(data.response_headers));
@@ -673,6 +779,9 @@ void FrameActor::send_document_event(StringView name, String const& url, Optiona
 
 void FrameActor::on_navigation_started(String url)
 {
+    if (auto thread = m_thread.strong_ref())
+        thread->resume(WebView::DebuggerResumeMode::Continue);
+
     if (auto inspector = m_inspector.strong_ref())
         inspector->on_navigation_started();
 

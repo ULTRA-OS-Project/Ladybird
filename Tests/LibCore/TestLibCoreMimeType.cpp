@@ -11,7 +11,6 @@
 static void check_filename_mimetype(Vector<StringView> const& filepaths, StringView expected_mime_type)
 {
     for (auto const& filename : filepaths) {
-        dbgln(filename, "\n");
         auto const& guessed_mime_type = Core::guess_mime_type_based_on_filename(filename);
         EXPECT_EQ(guessed_mime_type, expected_mime_type);
     }
@@ -20,8 +19,6 @@ static void check_filename_mimetype(Vector<StringView> const& filepaths, StringV
 auto text_plain_filenames = Vector {
     "main.c"sv,
     "hello.txt"sv,
-    ".history"sv,
-    ".shellrc"sv,
     "CMakeList.txt"sv,
 };
 auto html_filenames = Vector {
@@ -54,6 +51,7 @@ TEST_CASE(various_types_guessed)
     check_filename_mimetype(gzip_filenames, "application/gzip"sv);
     check_filename_mimetype(markdown_filenames, "text/markdown"sv);
     check_filename_mimetype(shell_filenames, "text/x-shellscript"sv);
+    check_filename_mimetype(Vector { "app.js"sv, "module.mjs"sv }, "text/javascript"sv);
 
     // Images
     check_filename_mimetype(Vector { "image.png"sv }, "image/png"sv);

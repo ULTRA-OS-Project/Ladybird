@@ -1,24 +1,33 @@
 // https://dom.spec.whatwg.org/#shadowroot
-[Exposed=Window]
+[Exposed=Window, RustBindings]
 interface ShadowRoot : DocumentFragment {
-    readonly attribute ShadowRootMode mode;
-    readonly attribute boolean delegatesFocus;
-    readonly attribute SlotAssignmentMode slotAssignment;
-    readonly attribute boolean clonable;
-    readonly attribute boolean serializable;
-    readonly attribute Element host;
+    [ImplementedIn=Rust] readonly attribute ShadowRootMode mode;
+    [ImplementedIn=Rust] readonly attribute boolean delegatesFocus;
+    [ImplementedIn=Rust] readonly attribute boolean serializable;
+    [ImplementedIn=Rust] readonly attribute SlotAssignmentMode slotAssignment;
+    [ImplementedIn=Rust] readonly attribute boolean clonable;
+    [ImplementedIn=Rust] readonly attribute Element host;
+
     attribute EventHandler onslotchange;
+};
 
-    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-parsing-and-serialization
+enum ShadowRootMode { "open", "closed" };
 
-    [CEReactions, ImplementedInBindings] undefined setHTMLUnsafe((TrustedHTML or Utf16DOMString) html);
+[MissingValueDefault=named, InvalidValueDefault=named]
+enum SlotAssignmentMode { "manual", "named" };
+
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-parsing-and-serialization
+partial interface ShadowRoot {
+    [CEReactions] undefined setHTML(DOMString html, optional SetHTMLOptions options = {});
+    [CEReactions] undefined appendHTML(DOMString html, optional SetHTMLOptions options = {});
+    [CEReactions] undefined prependHTML(DOMString html, optional SetHTMLOptions options = {});
+    [CEReactions, ImplementedInBindings] undefined setHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+    [CEReactions, ImplementedInBindings] undefined appendHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+    [CEReactions, ImplementedInBindings] undefined prependHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
     DOMString getHTML(optional GetHTMLOptions options = {});
 
-    [CEReactions, ImplementedInBindings, LegacyNullToEmptyString] attribute (TrustedHTML or Utf16DOMString) innerHTML;
+    // FIXME: Only the DOMString variant should have the LegacyNullToEmptyString attribute.
+    [CEReactions, ImplementedInBindings, LegacyNullToEmptyString] attribute (TrustedHTML or DOMString) innerHTML;
 };
 
 ShadowRoot includes DocumentOrShadowRoot;
-
-enum ShadowRootMode { "open", "closed" };
-[MissingValueDefault=named, InvalidValueDefault=named]
-enum SlotAssignmentMode { "manual", "named" };

@@ -7,12 +7,12 @@
 #pragma once
 
 #include <AK/Vector.h>
+#include <LibGC/Cell.h>
 #include <LibGC/CellAllocator.h>
-#include <LibJS/Heap/Cell.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
-#include <LibWeb/Page/EventResult.h>
 #include <LibWeb/TextAffinity.h>
+#include <LibWebCommon/Page/EventResult.h>
 
 namespace Web::Editing {
 
@@ -70,8 +70,8 @@ struct SelectionSnapshot {
 // the selections to restore when moving through history. Undoing a step unapplies its commands
 // in reverse order and restores the starting selection; redoing reapplies them in order and
 // restores the ending selection.
-class UndoStep final : public JS::Cell {
-    GC_CELL(UndoStep, JS::Cell);
+class UndoStep final : public GC::Cell {
+    GC_CELL(UndoStep, GC::Cell);
     GC_DECLARE_ALLOCATOR(UndoStep);
 
 public:
@@ -134,8 +134,8 @@ private:
 // Modeled on the undo stacks in Blink and Gecko: each entry is an UndoStep that knows how to
 // reverse and replay itself, together with the selections to restore around it. Only mutations
 // performed by editing commands enter the history; script-driven DOM mutation is invisible to it.
-class EditingHistory final : public JS::Cell {
-    GC_CELL(EditingHistory, JS::Cell);
+class EditingHistory final : public GC::Cell {
+    GC_CELL(EditingHistory, GC::Cell);
     GC_DECLARE_ALLOCATOR(EditingHistory);
 
 public:
@@ -174,6 +174,9 @@ public:
 
     GC::Ptr<UndoStep> next_undo_step();
     GC::Ptr<UndoStep> next_redo_step();
+
+    // Forgets the undo and redo steps of an editing host, e.g. when a script sets the value of a text control.
+    void forget_steps_for(DOM::Node& editing_host);
 
     // Called whenever the document selection changes; ends typing coalescence unless the change
     // came from an editing command or from history application itself.

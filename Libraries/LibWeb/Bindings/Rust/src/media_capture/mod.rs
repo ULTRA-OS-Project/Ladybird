@@ -1,0 +1,13 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+//! Media Capture and Streams, https://w3c.github.io/mediacapture-main/
+
+pub(crate) mod canvas_capture_media_stream_track;
+pub(crate) mod media_device_info;
+pub(crate) mod media_stream;
+pub(crate) mod media_stream_track;
+pub(crate) mod media_stream_track_event;

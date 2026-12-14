@@ -1,69 +1,158 @@
 set(SOURCES
+    AccessibilityTreeManager.cpp
     Application.cpp
-    Attribute.cpp
+    ApplyHistoryStep.cpp
+    AudioServerActivity.cpp
+    AudioServerControlClient.cpp
+    Authenticator.cpp
+    AuthenticatorManager.cpp
+    BluetoothAdvertScanner.cpp
     Autocomplete.cpp
     AutocompleteMuxer.cpp
     AutocompleteRanker.cpp
     AutocompleteService.cpp
-    BookmarkStore.cpp
+    BlobURLStore.cpp
+    BrowsingSession.cpp
+    CameraServerControlClient.cpp
+    CanonicalBrowsingContext.cpp
+    CanonicalBrowsingContextGroup.cpp
+    CanonicalDocument.cpp
+    CanonicalEnvironmentSettingsObject.cpp
     CanonicalNavigable.cpp
+    CanonicalSessionHistoryEntry.cpp
     CanonicalTraversable.cpp
+    CanonicalWindow.cpp
     BrowserProcess.cpp
     CompositorClient.cpp
-    CompositorConnection.cpp
-    CompositorHostBase.cpp
-    ConsoleOutput.cpp
+    CompositorPresentationClient.cpp
     CookieJar.cpp
-    DictionaryLookup.cpp
-    DOMNodeProperties.cpp
-    DownloadPresentation.cpp
+    CrashReport.cpp
+    CrashReportDiagnostics.cpp
+    CrashReportOutbox.cpp
+    CrashReportReview.cpp
+    CrashReportStore.cpp
+    CrashReportSubmission.cpp
     DownloadSegmentation.cpp
     DownloadStore.cpp
+    ExternalURLHandler.cpp
+    FaviconStore.cpp
+    FetchController.cpp
     FileDownloader.cpp
-    Geolocation.cpp
+    FileSystemStore.cpp
+    FontService.cpp
+    FontServiceHost.cpp
+    GamepadManager.cpp
     HeadlessWebView.cpp
     HelperProcess.cpp
     HistoryDebug.cpp
     HistoryStore.cpp
+    HybridSession.cpp
     HSTSStore.cpp
-    Menu.cpp
-    Mutation.cpp
+    ImageDecoderControlClient.cpp
+    ImageDecoderManager.cpp
+    LingeringIndicator.cpp
+    MediaSessionCoordinator.cpp
+    NavigationLoader.cpp
+    NavigationParamsCreation.cpp
+    NavigationRequest.cpp
     Omnibox.cpp
     OmniboxEngagement.cpp
-    Plugins/ImageCodecPlugin.cpp
-    PrivateBrowsing.cpp
+    NotificationAttribution.cpp
+    NotificationFreedesktopArguments.cpp
+    NotificationManager.cpp
+    NowPlayingInfo.cpp
+    PageBackingStores.cpp
+    PageTranslation.cpp
+    PartitionedRequestServerClient.cpp
+    PictureInPictureManager.cpp
+    PictureInPictureWindow.cpp
+    PermissionManager.cpp
+    PlatformAuthenticatorBackend.cpp
+    PlatformFeatureDecisions.cpp
     Process.cpp
-    ProcessHandle.cpp
     ProcessManager.cpp
+    ProcessSnapshot.cpp
+    SecurityKey.cpp
+    TabDiscarder.cpp
+    TabIndicators.cpp
+    TabPerformanceStats.cpp
+    TabPerformanceMonitor.cpp
     ProcessMonitor.cpp
     Profile.cpp
+    RecentLossCounter.cpp
+    ReportSubmission.cpp
+    RecordingNotificationBackend.cpp
+    RequestServerManager.cpp
+    RequestServerSiteBindings.cpp
     SearchEngine.cpp
     SessionHistory.cpp
+    SessionHistoryTraversalQueue.cpp
     Settings.cpp
-    SiteIsolation.cpp
-    SiteIsolationManager.cpp
-    SourceHighlighter.cpp
+    SiteCompatibility.cpp
+    IndexedDBRegistry.cpp
+    IndexedDBStore.cpp
+    StorageAreaRegistry.cpp
     StorageJar.cpp
+    SystemDescription.cpp
+    SystemProbeClient.cpp
+    TestSpellChecker.cpp
+    TestTranslator.cpp
+    Translator.cpp
     URL.cpp
+    UpdateCheck.cpp
     UserAgent.cpp
     Utilities.cpp
+    VideoDecoderServerControlClient.cpp
     ViewImplementation.cpp
+    WebCompatReport.cpp
     WebContentClient.cpp
+    WebContentPage.cpp
+    WebContentTestClient.cpp
+    WebDriverBiDi.cpp
+    WebDriverBiDiNetwork.cpp
+    WebDriverBiDiNetworkEvents.cpp
+    WebDriverBrowserConnection.cpp
     WebUI.cpp
-    WebUI/BookmarksUI.cpp
-    WebUI/DownloadsUI.cpp
-    WebUI/HistoryUI.cpp
-    WebUI/ProcessesUI.cpp
+    WebUI/AboutUI.cpp
+    WebUI/ApplicationWebUI.cpp
+    WebUI/CertificateUI.cpp
+    WebUI/CrashReportsUI.cpp
+    WebUI/SupportUI.cpp
     WebUI/SettingsUI.cpp
-    WebUI/VersionUI.cpp
     WebWorkerClient.cpp
-    WorkerProcessManager.cpp
+    WorkerAgentManager.cpp
 )
 
 if (APPLE)
     list(APPEND SOURCES
-        PlatformColorsMacOS.cpp
+        BluetoothAdvertScannerMacOS.mm
+        CrashReportPOSIX.cpp
+        FidoHIDDeviceMacOS.cpp
+        MediaSessionPlatformBackendMacOS.mm
+        NotificationBackendMacOS.mm
+        PlatformAuthenticatorBackendMacOS.mm
+        ProcessReaper.cpp
+        QuarantineMacOS.mm
+        StringConversionsMacOS.mm
     )
+    set_source_files_properties(BluetoothAdvertScannerMacOS.mm MediaSessionPlatformBackendMacOS.mm NotificationBackendMacOS.mm PlatformAuthenticatorBackendMacOS.mm QuarantineMacOS.mm StringConversionsMacOS.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+elseif (LINUX)
+    list(APPEND SOURCES AudioDaemonSocket.cpp BluetoothAdvertScannerLinux.cpp CameraDaemonSocket.cpp CrashReportPOSIX.cpp FidoHIDDeviceLinux.cpp PlatformAuthenticatorBackendLinux.cpp)
+endif()
+
+if (NOT WIN32)
+    list(APPEND SOURCES TerminalInputParser.cpp TerminalWebView.cpp)
+else()
+    list(APPEND SOURCES CrashReportWindows.cpp HelperOutputRelay.cpp)
+endif()
+
+if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    # Web notifications reach the desktop's notification daemon over the session bus, and a sandboxed browser's
+    # positions and external URLs go through the desktop portals on it. On Linux, the passkeys of the browser reach the
+    # keyring of the user over it too, and a passkey ceremony with a phone reaches the Bluetooth daemon over the system
+    # bus.
+    pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
+    list(APPEND SOURCES DBusEventLoopConnection.cpp DesktopPortal.cpp GeolocationProviderPortal.cpp NotificationBackendFreedesktop.cpp)
 endif()
 
 set(GENERATED_SOURCES ${CURRENT_LIB_GENERATED})
@@ -71,43 +160,95 @@ set(GENERATED_SOURCES ${CURRENT_LIB_GENERATED})
 compile_ipc(UIProcessServer.ipc UIProcessServerEndpoint.h)
 compile_ipc(UIProcessClient.ipc UIProcessClientEndpoint.h)
 
-file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/Services/Compositor)
-
-if (NOT APPLE AND NOT CMAKE_INSTALL_LIBEXECDIR STREQUAL "libexec")
-    set_source_files_properties(Utilities.cpp PROPERTIES COMPILE_DEFINITIONS LADYBIRD_LIBEXECDIR="${CMAKE_INSTALL_LIBEXECDIR}")
-endif()
-
 set(GENERATED_SOURCES
     ${GENERATED_SOURCES}
-    ../../Services/Compositor/CompositorControlClientEndpoint.h
-    ../../Services/Compositor/CompositorControlServerEndpoint.h
-    ../../Services/Compositor/CompositorWebContentClientEndpoint.h
-    ../../Services/Compositor/CompositorWebContentServerEndpoint.h
+    ../../Services/AudioServer/AudioServerControlClientEndpoint.h
+    ../../Services/AudioServer/AudioServerControlEndpoint.h
+    ../../Services/CameraServer/CameraServerControlClientEndpoint.h
+    ../../Services/CameraServer/CameraServerControlEndpoint.h
+    ../../Services/ImageDecoder/ImageDecoderControlClientEndpoint.h
+    ../../Services/ImageDecoder/ImageDecoderControlEndpoint.h
     ../../Services/RequestServer/RequestClientEndpoint.h
     ../../Services/RequestServer/RequestServerEndpoint.h
-    ../../Services/WebContent/WebContentClientEndpoint.h
-    ../../Services/WebContent/WebContentServerEndpoint.h
-    ../../Services/WebContent/WebDriverClientEndpoint.h
-    ../../Services/WebContent/WebDriverServerEndpoint.h
-    ../../Services/WebContent/WebUIClientEndpoint.h
-    ../../Services/WebContent/WebUIServerEndpoint.h
+    ../../Services/VideoDecoderServer/VideoDecoderServerControlClientEndpoint.h
+    ../../Services/VideoDecoderServer/VideoDecoderServerControlEndpoint.h
     UIProcessClientEndpoint.h
     UIProcessServerEndpoint.h
 )
 
-compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/Compositor/CompositorControlClient.ipc ${CMAKE_BINARY_DIR}/Services/Compositor/CompositorControlClientEndpoint.h)
-compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/Compositor/CompositorControlServer.ipc ${CMAKE_BINARY_DIR}/Services/Compositor/CompositorControlServerEndpoint.h)
-compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/Compositor/CompositorWebContentClient.ipc ${CMAKE_BINARY_DIR}/Services/Compositor/CompositorWebContentClientEndpoint.h)
-compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/Compositor/CompositorWebContentServer.ipc ${CMAKE_BINARY_DIR}/Services/Compositor/CompositorWebContentServerEndpoint.h)
-compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/WebContent/WebContentClient.ipc ${CMAKE_BINARY_DIR}/Services/WebContent/WebContentClientEndpoint.h)
-compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/WebContent/WebContentServer.ipc ${CMAKE_BINARY_DIR}/Services/WebContent/WebContentServerEndpoint.h)
-compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/WebContent/WebDriverClient.ipc ${CMAKE_BINARY_DIR}/Services/WebContent/WebDriverClientEndpoint.h)
-compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/WebContent/WebDriverServer.ipc ${CMAKE_BINARY_DIR}/Services/WebContent/WebDriverServerEndpoint.h)
-compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/WebContent/WebUIClient.ipc ${CMAKE_BINARY_DIR}/Services/WebContent/WebUIClientEndpoint.h)
-compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/WebContent/WebUIServer.ipc ${CMAKE_BINARY_DIR}/Services/WebContent/WebUIServerEndpoint.h)
+set(build_information_header "${CMAKE_CURRENT_BINARY_DIR}/BuildInformation.h")
+set(build_information_stamp "${CMAKE_CURRENT_BINARY_DIR}/BuildInformation.stamp")
+set(build_information_depfile "${CMAKE_CURRENT_BINARY_DIR}/BuildInformation.d")
+set(build_information_generator "${LADYBIRD_SOURCE_DIR}/Meta/Generators/generate-build-information.py")
+
+add_custom_command(
+    COMMAND
+        "${Python3_EXECUTABLE}" "${build_information_generator}"
+        "${LADYBIRD_SOURCE_DIR}" "${CMAKE_BINARY_DIR}" "${build_information_header}"
+        "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}"
+        --depfile "${build_information_depfile}"
+        --stamp "${build_information_stamp}"
+    COMMAND
+        ${CMAKE_COMMAND} -E touch "${build_information_stamp}"
+    DEPENDS
+        "${build_information_generator}"
+        "${LADYBIRD_BUILD_HEAD}"
+        "${LADYBIRD_BUILD_HEAD_LOG}"
+        "${CMAKE_BINARY_DIR}/CMakeCache.txt"
+        "${CMAKE_BINARY_DIR}/compile_commands.json"
+    DEPFILE "${build_information_depfile}"
+    OUTPUT "${build_information_stamp}"
+    BYPRODUCTS "${build_information_header}"
+    VERBATIM
+)
+add_custom_target(generate_build_information DEPENDS ${build_information_stamp})
 
 ladybird_lib(LibWebView webview EXPLICIT_SYMBOL_EXPORT)
-target_link_libraries(LibWebView PRIVATE LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibJS LibMedia LibWeb LibUnicode LibURL LibSync LibSyntax LibTextCodec LibThreading)
+add_dependencies(LibWebView generate_build_information)
+if (LADYBIRD_ENABLE_UPDATE_CHECK)
+    target_compile_definitions(LibWebView PUBLIC LADYBIRD_HAS_UPDATE_CHECK)
+endif()
+
+target_link_libraries(LibWebView PUBLIC LibCompositing LibFetch LibPlatformFeatures LibSandbox LibWebCommon)
+target_link_libraries(LibWebView PRIVATE LibCamera LibCore LibCrypto LibDatabase LibDevTools LibFileSystem LibGfx LibHTTP LibImageDecoderClient LibIPC LibRequests LibMedia LibMediaClient LibUnicode LibURL LibTextCodec LibThreading LibWakeLock)
+
+import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust FEATURES allocator FFI_HEADER RustFFI.h)
+# The crate calls OpenSSL through libcrypto_rust, which leaves linking it to its users.
+target_link_libraries(libwebview_rust INTERFACE OpenSSL::Crypto)
+target_link_libraries(LibWebView PRIVATE libwebview_rust)
+if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
+    # NB: The crate is an implementation detail of this library. Keep its symbols, including its copy of the Rust
+    #     standard library, out of the dynamic symbol table, as ELF symbol interposition would otherwise let the other
+    #     copies in the process bind to this one.
+    target_link_options(LibWebView PRIVATE LINKER:--exclude-libs=liblibwebview_rust.a)
+endif()
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebview_rust)
+
+get_target_property(_libwebview_rust_lib libwebview_rust IMPORTED_LOCATION)
+set_property(SOURCE Authenticator.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE AuthenticatorManager.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE HybridSession.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+set_property(SOURCE SecurityKey.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+if (LINUX)
+    set_property(SOURCE PlatformAuthenticatorBackendLinux.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebview_rust_lib})
+endif()
+
+if (LINUX)
+    # The connect broker asks the audio library where the daemon is before connecting a helper to it.
+    include(audio)
+    if (LADYBIRD_AUDIO_BACKEND STREQUAL "PULSE")
+        target_compile_definitions(LibWebView PRIVATE HAVE_PULSEAUDIO=1)
+        target_link_libraries(LibWebView PRIVATE PkgConfig::PULSEAUDIO)
+    endif()
+endif()
+
+if (APPLE)
+    target_link_libraries(LibWebView PRIVATE "-framework AppKit" "-framework CoreBluetooth" "-framework CoreServices" "-framework Foundation" "-framework IOKit" "-framework LocalAuthentication" "-framework MediaPlayer" "-framework Security" "-framework UserNotifications")
+endif()
+
+if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    target_link_libraries(LibWebView PRIVATE PkgConfig::DBUS)
+endif()
 
 # Third-party
 if (HAS_FONTCONFIG)

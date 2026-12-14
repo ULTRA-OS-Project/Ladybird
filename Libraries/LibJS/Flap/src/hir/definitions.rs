@@ -49,6 +49,7 @@ pub(crate) struct Variable {
     pub(crate) name: String,
     pub(crate) ty: Type,
     pub(crate) parameter_mode: Option<ParameterMode>,
+    pub(crate) mutable: bool,
     pub(crate) span: SourceSpan,
 }
 
@@ -173,6 +174,12 @@ pub(crate) enum Condition {
         relation: ComparisonRelation,
         signed: bool,
     },
+    /// A comparison of two f64s with IEEE semantics: false if either is NaN, except for inequality.
+    FloatComparison {
+        lhs: Value,
+        rhs: Value,
+        comparison: crate::intrinsic::OrderedFloatComparison,
+    },
     BitTest {
         value: Value,
         mask: Value,
@@ -265,6 +272,7 @@ pub(crate) enum StatementKindIr {
         arms: Vec<ScalarMatchArmIr>,
         fallback: Vec<Statement>,
     },
+    Assert(Condition),
     Guard {
         condition: Condition,
         failure: String,

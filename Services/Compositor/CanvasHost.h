@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <LibCompositing/DisplayList/DisplayListResources.h>
+
 #include <AK/ByteBuffer.h>
 #include <AK/Error.h>
 #include <AK/HashMap.h>
@@ -17,16 +19,28 @@
 #include <AK/String.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
+#include <Compositor/BitmapExport.h>
+#include <Compositor/CompositorCoreRustFFI.h>
+#include <Compositor/DrawnResources.h>
+#include <Compositor/Forward.h>
+#include <Compositor/OpenGLContext.h>
+#include <Compositor/PresentableSurface.h>
+#include <LibCompositing/DisplayList/DisplayListResourceIds.h>
+#include <LibCompositing/Forward.h>
+#include <LibCompositing/Types.h>
+#include <LibCompositing/WebGL/Types.h>
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/Forward.h>
 #include <LibGfx/ShareableBitmap.h>
-#include <LibWeb/Compositor/Types.h>
-#include <LibWeb/Forward.h>
-#include <LibWeb/Painting/DisplayListResourceIds.h>
-#include <LibWeb/WebGL/Types.h>
-#include <LibWeb/WebGL/WebGLSharedCommandBuffer.h>
+#include <LibMedia/VideoSinkHandle.h>
+#include <LibMediaCodecs/Forward.h>
 
-namespace Web::Painting {
+class SkImage;
+
+template<typename T>
+class sk_sp;
+
+namespace Compositing {
 
 class CanvasSurfaceRegistry;
 
@@ -34,52 +48,66 @@ class CanvasSurfaceRegistry;
 
 namespace Compositor {
 
-class HostWebGLContext;
+class Canvas2DCommandPlayer;
+class VideoFrameHolds;
 
 class CanvasHost {
 public:
-    struct CreateWebGLContextResult {
-        bool success { false };
-        Web::Painting::CanvasId canvas_id { 0 };
-        Vector<String> supported_extensions;
-    };
-
-    CanvasHost(RefPtr<Gfx::SkiaBackendContext>, Web::Painting::CanvasSurfaceRegistry&);
+    CanvasHost(RefPtr<Gfx::SkiaBackendContext>, CanvasSurfaceRegistry&, VideoFrameHolds const&);
     ~CanvasHost();
 
-    Optional<Web::Painting::CanvasId> create_2d_context(Gfx::IntSize, bool alpha);
-    CreateWebGLContextResult create_webgl_context(Web::WebGL::WebGLVersion, Gfx::IntSize, bool depth, bool stencil, bool antialias);
-    void destroy_context(Web::Painting::CanvasId);
-    bool has_context(Web::Painting::CanvasId) const;
+    bool create_2d_context(Compositing::CanvasId, Gfx::IntSize, bool alpha, bool will_read_frequently, Gfx::ColorSpace const&);
+    bool create_webgl_context(Compositing::CanvasId, OpenGLContext::WebGLVersion, OpenGLContext::DrawingBufferOptions, Gfx::IntSize);
+    void destroy_2d_context(Compositing::CanvasId);
+    void destroy_webgl_context(Compositing::CanvasId);
 
-    void execute_canvas_2d_stream(Vector<Web::Painting::Canvas2DCommandStreamSegment> const&);
-    void execute_webgl_commands(Web::Painting::CanvasId, ReadonlyBytes, Vector<Gfx::DecodedImageFrame> const&);
-    void set_webgl_shared_command_buffer(Web::Painting::CanvasId, Web::WebGL::WebGLSharedCommandBuffer);
-    [[nodiscard]] bool execute_webgl_commands_from_shared_buffer(Web::Painting::CanvasId, u64 offset, u64 size_in_bytes, u64 flush_sequence_number, Vector<Gfx::DecodedImageFrame> const&);
-    ErrorOr<ByteBuffer> execute_webgl_sync_call(Web::Painting::CanvasId, ByteBuffer request);
-    Web::WebGL::ReadPixelsResult webgl_read_pixels_robust_angle(Web::Painting::CanvasId, Web::WebGL::GLint x, Web::WebGL::GLint y, Web::WebGL::GLsizei width, Web::WebGL::GLsizei height, Web::WebGL::GLenum format, Web::WebGL::GLenum type, Web::WebGL::GLsizei buf_size, Core::AnonymousBuffer pixels);
-    bool webgl_read_buffer_sub_data(Web::Painting::CanvasId, Web::WebGL::GLenum target, Web::WebGL::GLintptr offset, Web::WebGL::GLintptr size, Core::AnonymousBuffer data);
+    [[nodiscard]] bool describe_canvas_2d_fonts(Vector<Compositing::DisplayListFontDescription> const&, Compositing::RegisteredTypefaces const&);
+    Canvas2DCommandPlayer& begin_2d_painting(Compositing::CanvasId, Compositing::RegisteredImageFrames const&);
+    bool end_2d_painting_reporting_whether_video_frames_were_sampled_on_gpu();
+    bool try_present_2d_context(Compositing::CanvasId);
+    void flush_2d_contexts(ReadonlySpan<Compositing::CanvasId>);
 
-    void present_webgl_canvas(Web::Painting::CanvasId, bool preserve_drawing_buffer);
-    Gfx::ShareableBitmap read_back_pixels(Web::Painting::CanvasId, Gfx::IntRect);
+    Compositing::CanvasSurfaceOwnerId canvas_surface_owner_id() const { return m_canvas_surface_owner_id; }
+
+    OpenGLContext& webgl_context(Compositing::CanvasId);
+    RustFFI::PresentOutcome present_webgl_context(Compositing::CanvasId, bool preserve_drawing_buffer, bool show_presented_frame);
+    Optional<Gfx::IntSize> read_back_webgl_drawing_buffer(Compositing::CanvasId, bool from_presented_frame, Gfx::IntRect, Bytes pixels);
+    RefPtr<Media::VideoFrame> held_video_frame(Media::VideoSinkHandle, u64 generation) const;
+    RustFFI::FfiImageConversionOutcome convert_image_for_webgl_upload(RustFFI::FfiImageSource, Compositing::RegisteredImageFrames const&, Gfx::ExportFormat, int export_flags, Optional<Gfx::IntSize> target_size, Gfx::BitmapExportResult& out_pixels) const;
+    // The pixels come back in the color space.
+    Optional<Gfx::IntSize> read_back_canvas_2d_pixels(Compositing::CanvasId, Gfx::IntRect, Gfx::AlphaType, Gfx::ColorSpace const&, Bytes pixels);
+    RefPtr<Gfx::PaintingSurface> presented_surface(Compositing::CanvasId);
+
+    void forget_video_sink(Media::VideoSinkHandle);
+
+    static Gfx::ShareableBitmap read_back_surface(Gfx::PaintingSurface&, Gfx::IntRect, Gfx::AlphaType = Gfx::AlphaType::Premultiplied, Gfx::ColorSpace const& = {});
+    static Optional<Gfx::IntSize> read_back_surface_into(Gfx::PaintingSurface&, Gfx::IntRect, Gfx::AlphaType, Gfx::ColorSpace const&, Bytes pixels);
 
 private:
     struct Canvas2DContext {
-        NonnullOwnPtr<Gfx::CanvasCommandPlayer> command_player;
+        NonnullOwnPtr<Canvas2DCommandPlayer> command_player;
+        PresentableSurfacePool presented_surfaces;
         NonnullRefPtr<Gfx::PaintingSurface> presented_surface;
-        bool has_uncommitted_commands { false };
     };
-    using WebGLContext = NonnullOwnPtr<HostWebGLContext>;
+    using WebGLContext = NonnullOwnPtr<OpenGLContext>;
     using Context = Variant<Canvas2DContext, WebGLContext>;
 
-    Context* context(Web::Painting::CanvasId);
-    OwnPtr<Gfx::CanvasCommandPlayer> create_2d_command_player(Gfx::IntSize, bool alpha);
-    static HostWebGLContext& as_webgl(Context&);
-    void present_canvas_2d_context(Web::Painting::CanvasId, Canvas2DContext&);
+    Context* context(Compositing::CanvasId);
+    OwnPtr<Canvas2DCommandPlayer> create_2d_command_player(Gfx::IntSize, bool alpha, bool will_read_frequently, Gfx::ColorSpace const&);
+    Canvas2DContext& canvas_2d_context(Compositing::CanvasId);
+    sk_sp<SkImage> held_video_frame_image(Media::VideoSinkHandle, u64 generation, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context_of_canvas, Gfx::IntSize& picture_size);
 
     RefPtr<Gfx::SkiaBackendContext> m_skia_backend_context;
-    Web::Painting::CanvasSurfaceRegistry& m_canvas_surface_registry;
-    HashMap<Web::Painting::CanvasId, Context> m_contexts;
+    CanvasSurfaceRegistry& m_canvas_surface_registry;
+    Compositing::CanvasSurfaceOwnerId m_canvas_surface_owner_id;
+    HashMap<Compositing::CanvasId, Context> m_contexts;
+    DrawnFonts m_described_canvas_2d_fonts;
+    Compositing::RegisteredImageFrames const* m_image_frames_registered_while_painting { nullptr };
+
+    VideoFrameHolds const& m_video_frame_holds;
+    struct VideoFrameImage;
+    HashMap<Media::VideoSinkHandle, NonnullOwnPtr<VideoFrameImage>> m_video_frame_images;
+    bool m_painting_sampled_video_frame_on_gpu { false };
 };
 
 }

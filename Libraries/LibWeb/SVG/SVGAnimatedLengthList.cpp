@@ -4,27 +4,25 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
 #include <LibWeb/SVG/SVGAnimatedLengthList.h>
+#include <LibWeb/SVG/SVGElement.h>
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGAnimatedLengthList);
-
-GC::Ref<SVGAnimatedLengthList> SVGAnimatedLengthList::create(GC::Ref<SVGLengthList> base_val)
-{
-    return GC::Heap::the().allocate<SVGAnimatedLengthList>(base_val);
+extern "C" {
+// Defined in Bindings/Rust/src/svg/svg_animated_length_list.rs.
+SVGAnimatedLengthList* web_rust_svg_animated_length_list_create(SVGElement*, size_t reflected_attribute, SVGLength::Directionality);
+void web_rust_svg_animated_length_list_synchronize(SVGAnimatedLengthList*);
 }
 
-SVGAnimatedLengthList::SVGAnimatedLengthList(GC::Ref<SVGLengthList> base_val)
-    : m_base_val(base_val)
+GC::Ref<SVGAnimatedLengthList> SVGAnimatedLengthList::create(SVGElement& element, Utf16FlyString const& reflected_attribute, SVGLength::Directionality directionality)
 {
+    return *web_rust_svg_animated_length_list_create(&element, reflected_attribute.to_utf16_string().into_raw(), directionality);
 }
 
-void SVGAnimatedLengthList::visit_edges(Visitor& visitor)
+void SVGAnimatedLengthList::synchronize()
 {
-    Base::visit_edges(visitor);
-    visitor.visit(m_base_val);
+    web_rust_svg_animated_length_list_synchronize(this);
 }
 
 }

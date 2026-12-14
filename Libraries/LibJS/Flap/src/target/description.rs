@@ -43,8 +43,9 @@
 //! These are the registers an `is_call=true` instruction kills (in addition
 //! to any explicitly listed clobbers). Pinned registers survive calls
 //! because they live in callee-saved slots. AArch64 pins its values base,
-//! x21 (ip cache), and x22-x24 (tag constants); x86-64 pins values and the
-//! shifted Int32 tag, and derives exec_ctx from values.
+//! x21 (ip cache), and x22-x23 (tag constants), plus x24 for the heap region
+//! base; x86-64 pins values and the heap region base, and derives exec_ctx
+//! from values.
 //!
 //! - x86_64: rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, xmm0-xmm5
 //! - aarch64: x0-x17, d0-d7
@@ -56,10 +57,9 @@
 
 use crate::Architecture;
 pub(crate) use crate::intrinsic::{
-    AssertionOperation, BranchOperation, CallOperation as CallKind, ControlOperation, EqualityCondition,
-    FloatBinaryOperation, FloatConversion, FloatUnaryOperation, FloatingPointOperation, IntegerBinaryOperation,
-    IntegerSignedness, IntegerWidth, MemoryOperation, MemoryWidth, PairWidth, SignCondition, TestCondition,
-    ZeroCondition,
+    BranchOperation, CallOperation as CallKind, ControlOperation, EqualityCondition, FloatBinaryOperation,
+    FloatConversion, FloatUnaryOperation, FloatingPointOperation, IntegerBinaryOperation, IntegerSignedness,
+    IntegerWidth, MemoryOperation, MemoryWidth, PairWidth, SignCondition, TestCondition, ZeroCondition,
 };
 use crate::target::ir::Operand;
 use crate::target::registers::{PhysicalRegister, RegisterClass, aarch64, x86_64};
@@ -153,6 +153,12 @@ pub(crate) enum Operation {
     Store64IndexedOffset,
     StorePairIndexed(PairWidth),
     Increment32Memory,
+    /// Read-modify-write of a memory location with a register or an
+    /// immediate.
+    MemoryUpdate {
+        operation: BinaryOperation,
+        width: MemoryWidth,
+    },
     LoadEffectiveAddress,
     Move(IntegerWidth),
     IntegerBinary {
@@ -162,20 +168,30 @@ pub(crate) enum Operation {
     Or32Branch(SignCondition),
     Negate,
     Not(IntegerWidth),
-    Modulo,
+    Modulo(IntegerWidth),
     Overflow(OverflowOperation),
     ExtractTag,
     UnboxInt32,
     UnboxObject,
+    /// The cell pointer a compressed cell pointer (zero-extended to 64 bits) names, in the heap region; 0 stays 0 if
+    /// `nullable`.
+    DecompressCellPointer {
+        nullable: bool,
+    },
     BoxInt32 {
         clean: bool,
     },
     ToggleBit,
     ClearBit,
     Float(FloatingPointOperation),
+    Numeric(crate::intrinsic::NumericOperation),
+    Vector(crate::intrinsic::VectorOperation),
+    Atomic(crate::intrinsic::AtomicOperation),
     FloatMove,
     Branch(BranchOperation),
-    Assertion(AssertionOperation),
+    AssertNonzero,
+    AssertBranch(BranchOperation),
+    AssertFailure,
 }
 
 impl Operation {
@@ -303,10 +319,6 @@ impl Operation {
 
     pub(crate) const fn load_pair(width: PairWidth) -> Self {
         Self::Memory(MemoryOperation::LoadPair(width))
-    }
-
-    pub(crate) const fn store_pair(width: PairWidth) -> Self {
-        Self::Memory(MemoryOperation::StorePair(width))
     }
 
     pub(crate) const fn branch_equality(width: IntegerWidth, condition: EqualityCondition) -> Self {
@@ -751,18 +763,61 @@ use x86_64::{R11, RAX, RCX, RDX, XMM3};
 const X86_64_LARGE_IMMEDIATE_STORE_DESCRIPTION: InstructionDescription =
     plain(&[Memory, GprInOrImm]).scratches(&[R11], &[]);
 
+fn numeric_description(operation: crate::intrinsic::NumericOperation) -> &'static InstructionDescription {
+    use crate::intrinsic::NumericOperation::*;
+    match operation {
+        DivideSigned32 | DivideUnsigned32 | DivideSigned64 | DivideUnsigned64 => {
+            &const {
+                plain(&[GprOut, GprIn, GprIn])
+                    .x86_64(spec().outputs(&[RAX]).fixed(&[(0, RAX)]).scratches(&[RDX]))
+                    .aarch64(spec().scratches(&[X9]))
+            }
+        }
+        RemainderSigned32 | RemainderUnsigned32 | RemainderSigned64 | RemainderUnsigned64 => {
+            &const {
+                plain(&[GprOut, GprIn, GprIn])
+                    .x86_64(spec().outputs(&[RDX]).fixed(&[(0, RDX)]).scratches(&[RAX]))
+                    .aarch64(spec().scratches(&[X9]))
+            }
+        }
+        CountLeadingZeros32 | CountTrailingZeros32 | PopulationCount32 | CountLeadingZeros64 | CountTrailingZeros64
+        | PopulationCount64 => &const { plain(&[GprOut, GprIn]) },
+        RotateLeft32 | RotateRight32 | RotateLeft64 | RotateRight64 => {
+            &const { plain(&[GprInOut, GprIn]).x86_64(spec().fixed(&[(1, RCX)])) }
+        }
+        Float64FromBits | Float32FromBits | ConvertSigned64ToFloat32 | ConvertSigned64ToFloat64 => {
+            &const { plain(&[FprOut, GprIn]) }
+        }
+        Float64ToBits | Float32ToBits | TruncateFloat64ToSigned64 => &const { plain(&[GprOut, FprIn]) },
+        RoundFloat64ToZero
+        | RoundFloat64ToNearest
+        | RoundFloat64Up
+        | RoundFloat64Down
+        | SquareRootFloat64
+        | SquareRootFloat32
+        | PromoteFloat32
+        | DemoteFloat64 => &const { plain(&[FprOut, FprIn]) },
+        AddFloat32 | SubtractFloat32 | MultiplyFloat32 | DivideFloat32 => &const { plain(&[FprInOut, FprIn]) },
+    }
+}
+
 fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
     use BinaryOperation::*;
     use IntegerWidth::*;
     use OverflowOperation::*;
 
     match operation {
+        Operation::AssertBranch(branch) => lookup_operation(Operation::Branch(branch)),
+        Operation::AssertFailure => &const { plain(&[Label]) },
         Operation::Cold => &const { plain(&[Label]) },
         Operation::Label => &const { plain(&[Label]) },
         Operation::Control(ControlOperation::JumpLabel) => &const { plain(&[Label]).terminal() },
         Operation::Control(ControlOperation::Exit) => &const { plain(&[]).terminal() },
         Operation::Control(ControlOperation::DispatchNext | ControlOperation::Dispatch) => {
             &const { plain(&[]).terminal().scratches(&[RAX], &[X9, X10]) }
+        }
+        Operation::Control(ControlOperation::DispatchSecondary) => {
+            &const { plain(&[Imm, GprIn]).terminal().scratches(&[RAX], &[X9, X10]) }
         }
         Operation::Control(ControlOperation::DispatchVariable | ControlOperation::GotoHandler) => {
             &const { plain(&[GprIn]).terminal().scratches(&[RAX], &[X9, X10]) }
@@ -813,6 +868,24 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
                     .aarch64(spec().outputs(&[X0]).fixed(&[(1, X0)]))
             }
         }
+        Operation::Call(CallKind::HelperWithTwoArguments) => {
+            &const {
+                plain(&[FuncSymbol, GprIn, GprIn, GprOut])
+                    .call()
+                    .x86_64(
+                        spec()
+                            .inputs(&[RCX, RDX])
+                            .outputs(&[RAX])
+                            .fixed(&[(1, RCX), (2, RDX), (3, RAX)]),
+                    )
+                    .aarch64(
+                        spec()
+                            .inputs(&[X0, X1])
+                            .outputs(&[X0])
+                            .fixed(&[(1, X0), (2, X1), (3, X0)]),
+                    )
+            }
+        }
         Operation::Call(CallKind::RawNative) => {
             &const {
                 plain(&[GprIn, GprOut, GprOut])
@@ -837,12 +910,13 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
         }
         Operation::LoadLabel => &const { plain(&[GprOut, Imm]).scratches(&[], &[X9]) },
         Operation::Memory(MemoryOperation::Load {
-            width: MemoryWidth::Word | MemoryWidth::DoubleWord | MemoryWidth::Float,
+            width:
+                MemoryWidth::Word | MemoryWidth::DoubleWord | MemoryWidth::Float | MemoryWidth::Double | MemoryWidth::Vector,
             signed: true,
             ..
         }) => unreachable!("unsupported signed load width"),
         Operation::Memory(MemoryOperation::Load {
-            width: MemoryWidth::Float,
+            width: MemoryWidth::Float | MemoryWidth::Double | MemoryWidth::Vector,
             signed: false,
         }) => &const { plain(&[FprOut, Memory]).pre_scratches(&[], &[X9]) },
         Operation::Memory(MemoryOperation::Load { .. }) => {
@@ -853,7 +927,7 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
         )) => &const { plain(&[Memory, GprInOrImm]).pre_scratches(&[], &[X9, X10]) },
         Operation::StoreExecutionContext => &const { plain(&[Memory]).pre_scratches(&[R11], &[X9, X10]) },
         Operation::Store64IndexedOffset => &const { plain(&[GprIn, GprIn, Imm, Imm, GprIn]).pre_scratches(&[], &[X9]) },
-        Operation::Memory(MemoryOperation::Store(MemoryWidth::Float)) => {
+        Operation::Memory(MemoryOperation::Store(MemoryWidth::Float | MemoryWidth::Double | MemoryWidth::Vector)) => {
             &const { plain(&[Memory, FprIn]).pre_scratches(&[], &[X9, X10]) }
         }
         Operation::Memory(MemoryOperation::LoadPair(_)) => {
@@ -866,6 +940,7 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
             &const { plain(&[GprIn, GprIn, Imm, GprIn, GprIn]).pre_scratches(&[], &[X10]) }
         }
         Operation::Increment32Memory => &const { plain(&[Memory]).pre_scratches(&[], &[X9, X10]) },
+        Operation::MemoryUpdate { .. } => &const { plain(&[Memory, GprInOrImm]).pre_scratches(&[], &[X9, X10]) },
         Operation::LoadEffectiveAddress => &const { plain(&[GprOut, GprInOrMemory]).pre_scratches(&[], &[X9]) },
         Operation::Move(U64) => {
             &const {
@@ -875,10 +950,17 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
             }
         }
         Operation::Move(U32) => &const { plain(&[GprOut, GprInOrImm]) },
-        Operation::ExtractTag | Operation::UnboxObject | Operation::BoxInt32 { clean: true } => {
-            &const { plain(&[GprOut, GprIn]).coalesces(&[(0, 1)]) }
+        Operation::ExtractTag => &const { plain(&[GprOut, GprIn]).coalesces(&[(0, 1)]) },
+        Operation::BoxInt32 { clean: true } => {
+            &const { plain(&[GprOut, GprIn]).coalesces(&[(0, 1)]).scratches(&[R11], &[]) }
         }
-        Operation::UnboxInt32 | Operation::BoxInt32 { clean: false } => &const { plain(&[GprOut, GprIn]) },
+        Operation::UnboxObject => &const { plain(&[GprOut, GprIn]).coalesces(&[(0, 1)]).scratches(&[R11], &[]) },
+        Operation::DecompressCellPointer { nullable: false } => &const { plain(&[GprOut, GprIn]).coalesces(&[(0, 1)]) },
+        Operation::DecompressCellPointer { nullable: true } => {
+            &const { plain(&[GprOut, GprIn]).coalesces(&[(0, 1)]).scratches(&[R11], &[X9]) }
+        }
+        Operation::UnboxInt32 => &const { plain(&[GprOut, GprIn]) },
+        Operation::BoxInt32 { clean: false } => &const { plain(&[GprOut, GprIn]).scratches(&[R11], &[]) },
         Operation::IntegerBinary {
             operation: IntegerBinaryOperation::Binary(Add | Subtract | Or),
             width: U64,
@@ -912,15 +994,25 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
         Operation::IntegerBinary {
             operation: IntegerBinaryOperation::Binary(And),
             width: U64,
-        } => &const { plain(&[GprInOut, GprInOrImm]).scratches(&[RAX, R11], &[X9]) },
+        } => &const { plain(&[GprInOut, GprInOrImm]).scratches(&[], &[X9]) },
         Operation::IntegerBinary {
-            operation: IntegerBinaryOperation::Binary(And | Or | Xor),
+            operation: IntegerBinaryOperation::Binary(And | Or | Xor | Add | Multiply),
             width: U32,
         } => {
             &const {
                 plain(&[GprOut, GprIn, GprInOrImm])
                     .scratches(&[], &[X9])
                     .coalesces(&[(0, 1), (0, 2)])
+            }
+        }
+        Operation::IntegerBinary {
+            operation: IntegerBinaryOperation::Binary(Subtract),
+            width: U32,
+        } => {
+            &const {
+                plain(&[GprOut, GprIn, GprInOrImm])
+                    .scratches(&[], &[X9])
+                    .coalesces(&[(0, 1)])
             }
         }
         Operation::Or32Branch(_) => {
@@ -944,7 +1036,31 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
                     .coalesces(&[(0, 1)])
             }
         }
-        Operation::Modulo => {
+        Operation::Numeric(operation) => numeric_description(operation),
+        Operation::Atomic(operation) => match operation.kind() {
+            crate::intrinsic::AtomicOperationKind::CompareExchange => {
+                &const {
+                    plain(&[GprInOut, Memory, GprIn])
+                        .x86_64(spec().fixed(&[(0, RAX)]))
+                        .aarch64(spec().scratches(&[X9, X10]))
+                }
+            }
+            crate::intrinsic::AtomicOperationKind::Exchange | crate::intrinsic::AtomicOperationKind::FetchAdd => {
+                &const { plain(&[GprInOut, Memory]).aarch64(spec().scratches(&[X9, X10])) }
+            }
+            crate::intrinsic::AtomicOperationKind::Load => {
+                &const { plain(&[GprOut, Memory]).aarch64(spec().scratches(&[X9, X10])) }
+            }
+            crate::intrinsic::AtomicOperationKind::Fence => &const { plain(&[]) },
+        },
+        Operation::Vector(operation) => match operation.kind() {
+            crate::intrinsic::VectorOperationKind::FromU64Pair => &const { plain(&[FprOut, GprIn, GprIn]) },
+            crate::intrinsic::VectorOperationKind::Binary => &const { plain(&[FprInOut, FprIn]) },
+            crate::intrinsic::VectorOperationKind::Unary => &const { plain(&[FprOut, FprIn]) },
+            crate::intrinsic::VectorOperationKind::ToGeneralPurpose
+            | crate::intrinsic::VectorOperationKind::ToGeneralPurpose32 => &const { plain(&[GprOut, FprIn]) },
+        },
+        Operation::Modulo(_) => {
             &const {
                 plain(&[GprOut, GprIn, GprIn])
                     .x86_64(spec().outputs(&[RDX]).fixed(&[(0, RDX)]).scratches(&[RAX]))
@@ -988,8 +1104,11 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
             }
         }
         Operation::Float(FloatingPointOperation::Convert(
-            FloatConversion::Int32ToFloat64 | FloatConversion::Uint32ToFloat64,
+            FloatConversion::Int32ToFloat64 | FloatConversion::Int64ToFloat64 | FloatConversion::Uint32ToFloat64,
         )) => &const { plain(&[FprOut, GprIn]) },
+        Operation::Float(FloatingPointOperation::Convert(FloatConversion::Float64ToInt64)) => {
+            &const { plain(&[GprOut, FprIn, Label]).scratches(&[XMM3], &[D16]) }
+        }
         Operation::Float(FloatingPointOperation::Convert(FloatConversion::Float64ToInt32)) => {
             &const { plain(&[GprOut, FprIn, Label]).scratches(&[RCX, XMM3], &[D16]) }
         }
@@ -1036,17 +1155,19 @@ fn lookup_operation(operation: Operation) -> &'static InstructionDescription {
                     .pre_scratches(&[], &[X9])
             }
         }
-        Operation::Branch(BranchOperation::Float(_)) => &const { plain(&[FprIn, FprIn, Label]) },
-        Operation::Assertion(AssertionOperation::UnsignedLess | AssertionOperation::UnsignedGreaterOrEqual) => {
-            &const { plain(&[GprIn, GprInOrImm]).scratches(&[], &[X9]) }
+        Operation::Branch(BranchOperation::Float(_) | BranchOperation::OrderedFloat(_)) => {
+            &const { plain(&[FprIn, FprIn, Label]) }
         }
-        Operation::Assertion(AssertionOperation::NonZero) => &const { plain(&[GprIn]) },
-        Operation::Assertion(AssertionOperation::TagEqual | AssertionOperation::TagNotEqual) => {
-            &const { plain(&[GprIn, GprInOrImm]).scratches(&[R11], &[X9, X10]) }
-        }
+        Operation::AssertNonzero => &const { plain(&[GprIn]) },
         Operation::StorePairIndexed(PairWidth::Word) => unreachable!("indexed 32-bit pair stores are unsupported"),
-        Operation::Memory(MemoryOperation::Load64NonZero) => {
-            unreachable!("checked loads must be lowered before target selection")
+        Operation::Memory(
+            MemoryOperation::Load64NonZero
+            | MemoryOperation::LoadCellPointer
+            | MemoryOperation::LoadNonnullCellPointer
+            | MemoryOperation::LoadCompressedCellPointer
+            | MemoryOperation::LoadNonnullCompressedCellPointer,
+        ) => {
+            unreachable!("specialized loads must be lowered before target selection")
         }
         Operation::Move(U8 | U16) => unreachable!("narrow moves are unsupported"),
         Operation::IntegerBinary { .. } => unreachable!("unsupported integer operation width"),
@@ -1069,22 +1190,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn and_declares_x86_large_immediate_scratch_operands() {
+    fn and_needs_no_x86_scratch_registers() {
         let info = lookup_operation(Operation::IntegerBinary {
             operation: IntegerBinaryOperation::Binary(BinaryOperation::And),
             width: IntegerWidth::U64,
         });
-        assert_eq!(info.x86_64.trailing_scratch_registers, &[RAX, R11]);
+        assert!(info.x86_64.trailing_scratch_registers.is_empty());
     }
 
     #[test]
-    fn direct_value_operations_have_no_scratch_registers() {
+    fn direct_value_operations_declare_their_scratch_registers() {
         for operation in [
             Operation::BoxInt32 { clean: false },
             Operation::BoxInt32 { clean: true },
-            Operation::ToggleBit,
-            Operation::ClearBit,
         ] {
+            let info = lookup_operation(operation);
+            assert_eq!(info.x86_64.trailing_scratch_registers, &[R11]);
+            assert!(info.aarch64.trailing_scratch_registers.is_empty());
+        }
+
+        for operation in [Operation::ToggleBit, Operation::ClearBit] {
             let info = lookup_operation(operation);
             assert!(info.x86_64.trailing_scratch_registers.is_empty());
             assert!(info.aarch64.trailing_scratch_registers.is_empty());

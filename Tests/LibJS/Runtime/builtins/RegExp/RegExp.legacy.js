@@ -141,6 +141,27 @@ test("replace should all behave as if exec were called.", () => {
     expect(RegExp.$9).toBe("");
 });
 
+test("split uses the constructed splitter's legacy state", () => {
+    function NewTarget() {}
+    NewTarget.prototype = RegExp.prototype;
+    const separator = Reflect.construct(RegExp, ["(-)"], NewTarget);
+
+    /(PROTECTED)/.test("PROTECTED");
+    expect(JSON.stringify("A-B".split(separator))).toBe('["A","-","B"]');
+    expect(RegExp.input).toBe("A-B");
+    expect(RegExp.$1).toBe("-");
+    expect(RegExp.lastMatch).toBe("-");
+});
+
+test("split commits legacy state for an ignored zero-width match", () => {
+    /(PROTECTED)/.test("PROTECTED");
+
+    expect(JSON.stringify("A".split(/(?:)/))).toBe('["A"]');
+    expect(RegExp.input).toBe("A");
+    expect(RegExp.$1).toBe("");
+    expect(RegExp.lastMatch).toBe("");
+});
+
 test("test should all behave as if exec were called.", () => {
     var re = /((\d+)\.(\d+))/;
     var s = "ghi789.012jkl";
@@ -179,6 +200,21 @@ test("replace must interleave matching and replacing when a global regexp is mat
 test("the last parenthesis didn't match.", () => {
     expect(/foo(?:a(x))?/.exec("foobx")).toEqual(["foo", undefined]);
     expect(RegExp.lastParen).toBe("");
+});
+
+test("the last parenthesis can be past $9", () => {
+    /(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/.exec("abcdefghij");
+    expect(RegExp.lastParen).toBe("j");
+    expect(RegExp.$9).toBe("i");
+
+    /(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)?/.exec("abcdefghij");
+    expect(RegExp.lastParen).toBe("");
+
+    "abcdefghij".replace(/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/g, "");
+    expect(RegExp.lastParen).toBe("j");
+
+    "abcdefghij".split(/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/);
+    expect(RegExp.lastParen).toBe("j");
 });
 
 test("$1 to $9", () => {

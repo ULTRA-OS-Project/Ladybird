@@ -1,5 +1,5 @@
 // https://wicg.github.io/speech-api/#speechsynthesis
-[Exposed=Window]
+[Exposed=Window, ImplementedIn=Rust]
 interface SpeechSynthesis : EventTarget {
     readonly attribute boolean pending;
     readonly attribute boolean speaking;
@@ -16,5 +16,5 @@ interface SpeechSynthesis : EventTarget {
 
 // https://wicg.github.io/speech-api/#tts-section
 partial interface Window {
-    [SameObject] readonly attribute SpeechSynthesis speechSynthesis;
+    [SameObject, ImplementedIn=Rust, ReturnsJSValue] readonly attribute SpeechSynthesis speechSynthesis;
 };

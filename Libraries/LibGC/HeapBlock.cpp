@@ -4,11 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <AK/Assertions.h>
-#include <AK/NonnullOwnPtr.h>
 #include <AK/Platform.h>
+#include <LibGC/BlockDescriptor.h>
 #include <LibGC/CellAllocator.h>
-#include <LibGC/Forward.h>
 #include <LibGC/Heap.h>
 #include <LibGC/HeapBlock.h>
 
@@ -18,47 +16,52 @@
 
 namespace GC {
 
-NonnullOwnPtr<HeapBlock> HeapBlock::create_with_cell_size(Heap& heap, CellAllocator& cell_allocator, size_t cell_size, bool overrides_finalize)
+static_assert(HeapBlock::min_possible_cell_size >= FFI::MIN_CELL_SIZE);
+
+FFI::BlockDescriptor* const g_block_descriptors = FFI::rust_gc_block_descriptor_table(HEAP_REGION_SIZE);
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+size_t HeapBlock::cells_offset()
 {
-    char const* name = nullptr;
-    auto* block = static_cast<HeapBlock*>(cell_allocator.block_allocator().allocate_block(name));
-    new (block) HeapBlock(heap, cell_allocator, cell_size, overrides_finalize);
-    heap.m_live_heap_blocks.set(block);
-    return NonnullOwnPtr<HeapBlock>(NonnullOwnPtr<HeapBlock>::Adopt, *block);
+    // NB: The cells start at the largest alignment that a cell may have, which is more than 16 bytes in builds for some
+    //     CPUs.
+    static_assert(offsetof(HeapBlock, m_storage) == round_up_to_power_of_two(112, max_cell_alignment));
+    // NB: A block counts its cells from its size, and the Rust core from this offset, so the two have to match.
+    static_assert(sizeof(HeapBlock) == offsetof(HeapBlock, m_storage));
+    return offsetof(HeapBlock, m_storage);
+}
+#pragma GCC diagnostic pop
+
+void HeapBlock::initialize(void* block, Heap& heap, CellAllocator& cell_allocator)
+{
+    new (block) HeapBlock(heap, cell_allocator);
 }
 
-HeapBlock::HeapBlock(Heap& heap, CellAllocator& cell_allocator, size_t cell_size, bool overrides_finalize)
-    : HeapBlockBase(heap)
+HeapBlock::HeapBlock(Heap& heap, CellAllocator& cell_allocator)
+    : HeapBlockBase(heap, cell_allocator.type_info(), cell_allocator.foreign_type())
     , m_cell_allocator(cell_allocator)
-    , m_cell_size(cell_size)
-    , m_overrides_finalize(overrides_finalize)
+    , m_cell_size(cell_allocator.cell_size())
+    // NB: A large cell is the only cell of its blocks.
+    , m_cell_count(cell_allocator.is_large() ? 1 : (BLOCK_SIZE - sizeof(HeapBlock)) / m_cell_size)
 {
-    VERIFY(cell_size >= sizeof(FreelistEntry));
+    VERIFY(m_cell_size >= min_possible_cell_size);
     ASAN_POISON_MEMORY_REGION(m_storage, BLOCK_SIZE - sizeof(HeapBlock));
 }
 
-void HeapBlock::deallocate(Cell* cell)
+bool HeapBlock::is_pending_sweep() const
 {
-    VERIFY(is_valid_cell_pointer(cell));
-    VERIFY(!m_freelist || is_valid_cell_pointer(m_freelist));
-    VERIFY(cell->state() == Cell::State::Live);
-    VERIFY(!cell->is_marked());
+    return block_descriptor_for(this).pending_sweep;
+}
 
-    cell->~Cell();
-    auto* freelist_entry = new (cell) FreelistEntry();
-    freelist_entry->set_state(Cell::State::Dead);
-    freelist_entry->next = m_freelist;
-    m_freelist = freelist_entry;
+bool HeapBlock::is_being_swept() const
+{
+    return block_descriptor_for(this).being_swept;
+}
 
-#ifdef HAS_ADDRESS_SANITIZER
-    auto dword_after_freelist = round_up_to_power_of_two(reinterpret_cast<uintptr_t>(freelist_entry) + sizeof(FreelistEntry), 8);
-    VERIFY((dword_after_freelist - reinterpret_cast<uintptr_t>(freelist_entry)) <= m_cell_size);
-    VERIFY(m_cell_size >= sizeof(FreelistEntry));
-    // We can't poision the cell tracking data, nor the FreeListEntry's vtable or next pointer
-    // This means there's sizeof(FreelistEntry) data at the front of each cell that is always read/write
-    // On x86_64, this ends up being 24 bytes due to the size of the FreeListEntry's vtable, while on x86, it's only 12 bytes.
-    ASAN_POISON_MEMORY_REGION(reinterpret_cast<void*>(dword_after_freelist), m_cell_size - sizeof(FreelistEntry));
-#endif
+u32 HeapBlock::allocated_cell_count() const
+{
+    return allocated_cell_count_of(block_descriptor_for(this));
 }
 
 }

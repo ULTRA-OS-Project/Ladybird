@@ -7,78 +7,228 @@
  */
 
 #include <AK/CharacterTypes.h>
+#include <AK/Debug.h>
+#include <AK/IPv4Address.h>
+#include <AK/IPv6Address.h>
 #include <AK/String.h>
 #include <AK/StringBuilder.h>
+#include <LibCore/MimeData.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibURL/Parser.h>
 #include <LibURL/PublicSuffixData.h>
+#include <LibWebCommon/Fetch/Infrastructure/URL.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/Autocomplete.h>
+#include <LibWebView/ExternalURLHandler.h>
 #include <LibWebView/URL.h>
 
 namespace WebView {
 
-Optional<URL::URL> sanitize_url(StringView location, Optional<SearchEngine> const& search_engine, AppendTLD append_tld)
+bool is_url_handled_internally(URL::URL const& url)
 {
-    auto search_url_or_error = [&]() -> Optional<URL::URL> {
-        if (!search_engine.has_value())
-            return {};
+    return Web::Fetch::Infrastructure::is_fetch_scheme(url.scheme());
+}
 
-        return URL::Parser::basic_parse(search_engine->format_search_query_for_navigation(location));
-    };
+static bool has_valid_explicit_port(StringView input)
+{
+    auto authority_end = input.find_any_of("/\\?#"sv).value_or(input.length());
+    auto authority = input.substring_view(0, authority_end);
 
+    Optional<size_t> port_separator;
+    if (authority.starts_with('[')) {
+        auto closing_bracket = authority.find(']');
+        if (!closing_bracket.has_value() || *closing_bracket + 1 >= authority.length() || authority[*closing_bracket + 1] != ':')
+            return false;
+        port_separator = *closing_bracket + 1;
+    } else {
+        port_separator = authority.find_last(':');
+        if (!port_separator.has_value())
+            return false;
+    }
+
+    auto port = authority.substring_view(*port_separator + 1);
+    if (port.is_empty())
+        return false;
+    for (auto byte : port.bytes()) {
+        if (!is_ascii_digit(byte))
+            return false;
+    }
+
+    auto url = URL::Parser::basic_parse(MUST(String::formatted("https://{}", input)));
+    return url.has_value() && url->scheme() == "https"sv;
+}
+
+// AD-HOC: When guessing the scheme for schemeless input, we prefer "https" — except for hosts that can't generally
+//         obtain publicly-trusted TLS certs, and whose traffic never leaves the machine: loopback addresses and
+//         localhost names (which the Secure Contexts spec treats as "potentially trustworthy", even over plain http),
+//         as well as the unspecified addresses 0.0.0.0 and [::] (which reach loopback in practice), and private-use and
+//         link-local addresses. Gecko and Blink likewise exempt all of those hosts from their HTTPS-upgrade machinery.
+//         Names without a known public suffix (a single label such as "devbox", or a name under .local, .internal,
+//         or .lan) are exempt too, as only a local network or the machine itself can resolve them.
+static bool should_guess_http_scheme_for_host(URL::Host const& host)
+{
+    if (host.is_loopback_or_localhost())
+        return true;
+
+    if (host.is_domain()) {
+        auto const& domain = host.get<String>();
+        return !URL::PublicSuffixData::find_matching_public_suffix(domain, URL::PublicSuffixData::IncludeStarRule::No).has_value();
+    }
+
+    // NOTE: For hosts produced by the URL parser, to_u32() is the URL spec's IPv4 number — with the first octet in the
+    //       most-significant byte.
+    if (host.has<IPv4Address>()) {
+        u32 const value = host.get<IPv4Address>().to_u32();
+        return (value >> 24) == 0x00    // 0.0.0.0/8: "this network" (RFC 791).
+            || (value >> 24) == 0x0a    // 10.0.0.0/8: private use (RFC 1918).
+            || (value >> 20) == 0xac1   // 172.16.0.0/12: private use (RFC 1918).
+            || (value >> 16) == 0xc0a8  // 192.168.0.0/16: private use (RFC 1918).
+            || (value >> 16) == 0xa9fe; // 169.254.0.0/16: link-local (RFC 3927).
+    }
+
+    if (host.has<IPv6Address>()) {
+        auto const& address = host.get<IPv6Address>();
+        return address.is_zero()                // [::]: the unspecified address.
+            || (address[0] & 0xfe00) == 0xfc00  // fc00::/7: unique local (RFC 4193).
+            || (address[0] & 0xffc0) == 0xfe80; // fe80::/10: link-local (RFC 4291).
+    }
+
+    return false;
+}
+
+// The URL parser accepts abbreviated IPv4 addresses, so numeric text such as "88" parses as 0.0.0.88. Text without a
+// scheme or a port is only taken for an IPv4 address when all four parts are there.
+static bool is_abbreviated_ipv4_hostname(StringView text)
+{
+    auto hostname_end = text.find_any_of(":/\\?#"sv).value_or(text.length());
+    auto hostname = text.substring_view(0, hostname_end);
+    auto host = URL::Parser::parse_host(hostname);
+    if (!host.has_value() || !host->has<IPv4Address>())
+        return false;
+    auto parts = hostname.split_view('.', SplitBehavior::KeepEmpty);
+    return parts.size() != 4 || any_of(parts, [](auto part) { return part.is_empty(); });
+}
+
+ClassifiedUserInput classify_user_input(StringView location, AppendTLD append_tld)
+{
     location = location.trim_whitespace();
 
     if (FileSystem::exists(location)) {
         auto path = FileSystem::real_path(location);
         if (!path.is_error())
-            return URL::create_with_file_scheme(path.value());
-        return search_url_or_error();
+            return { UserInputClassification::InternalURL, URL::create_with_file_scheme(path.value()) };
+        return {};
     }
 
+    return classify_user_input_ignoring_local_files(location, append_tld);
+}
+
+ClassifiedUserInput classify_user_input_ignoring_local_files(StringView location, AppendTLD append_tld)
+{
+    location = location.trim_whitespace();
+
     bool https_scheme_was_guessed = false;
+    bool input_has_explicit_port = false;
+    ByteString schemeless_location;
 
     auto url = URL::create_with_url_or_path(location);
+    // These known schemes do not use an authority, so recognize them before
+    // testing whether the text could instead be a host and port.
+    auto has_known_external_scheme = url.has_value() && url->scheme().is_one_of("geo"sv, "mailto"sv, "sms"sv, "tel"sv);
 
-    if (!url.has_value() || url->scheme() == "localhost"sv) {
+    if (url.has_value() && is_url_handled_internally(*url)) {
+        // Continue below to apply the existing domain and public suffix checks.
+    } else if (url.has_value() && ExternalURLRequestPolicy::is_denied_scheme(url->scheme())) {
+        return {};
+    } else if (has_known_external_scheme) {
+        return { UserInputClassification::ExternalURL, move(url) };
+    } else if (has_valid_explicit_port(location)) {
+        schemeless_location = location;
         url = URL::create_with_url_or_path(ByteString::formatted("https://{}", location));
         if (!url.has_value())
-            return search_url_or_error();
+            return {};
+
+        https_scheme_was_guessed = true;
+        input_has_explicit_port = true;
+    } else if (url.has_value()) {
+        return { UserInputClassification::ExternalURL, move(url) };
+    } else if (is_abbreviated_ipv4_hostname(location)) {
+        // NB: With a port, the text is taken for an address all the same.
+        return {};
+    } else {
+        schemeless_location = location;
+
+        // AD-HOC: A bare IPv6 address can't be a URL host until it's wrapped in square brackets. Wrap it here, so that
+        //         e.g., "::1" becomes a navigation — instead of falling through to a search. Chromium's omnibox
+        //         likewise classifies bare IPv6 addresses as navigations.
+        if (auto ipv6_address = IPv6Address::from_string(location); ipv6_address.has_value())
+            schemeless_location = ByteString::formatted("[{}]", MUST(ipv6_address->to_string()));
+
+        url = URL::create_with_url_or_path(ByteString::formatted("https://{}", schemeless_location));
+        if (!url.has_value())
+            return {};
 
         https_scheme_was_guessed = true;
     }
 
-    // FIXME: Add support for other schemes, e.g. "mailto:". Firefox and Chrome open mailto: locations.
-    static constexpr Array SUPPORTED_SCHEMES { "about"sv, "data"sv, "file"sv, "http"sv, "https"sv, "resource"sv };
-    if (!any_of(SUPPORTED_SCHEMES, [&](StringView const& scheme) { return scheme == url->scheme(); }))
-        return search_url_or_error();
+    if (!is_url_handled_internally(*url))
+        return {};
 
     if (auto const& host = url->host(); host.has_value() && host->is_domain()) {
         auto const& domain = host->get<String>();
 
         if (domain.contains('"'))
-            return search_url_or_error();
+            return {};
 
         // https://datatracker.ietf.org/doc/html/rfc2606
         static constexpr Array RESERVED_TLDS { ".test"sv, ".example"sv, ".invalid"sv, ".localhost"sv };
-        if (any_of(RESERVED_TLDS, [&](StringView const& tld) { return domain.byte_count() > tld.length() && domain.ends_with_bytes(tld); }))
-            return url;
+        bool has_reserved_tld = any_of(RESERVED_TLDS, [&](StringView const& tld) { return domain.byte_count() > tld.length() && domain.ends_with_bytes(tld); });
 
-        auto public_suffix = URL::PublicSuffixData::find_matching_public_suffix(domain, URL::PublicSuffixData::IncludeStarRule::No);
-        if (!public_suffix.has_value() || *public_suffix == domain) {
-            if (append_tld == AppendTLD::Yes)
-                url->set_host(MUST(String::formatted("{}.com", domain)));
-            else if (https_scheme_was_guessed && domain != "localhost"sv)
-                return search_url_or_error();
+        if (!has_reserved_tld) {
+            auto public_suffix = URL::PublicSuffixData::find_matching_public_suffix(domain, URL::PublicSuffixData::IncludeStarRule::No);
+            if (!public_suffix.has_value() || *public_suffix == domain) {
+                if (append_tld == AppendTLD::Yes)
+                    url->set_host(URL::Host { MUST(String::formatted("{}.com", domain)) });
+                else if (https_scheme_was_guessed && !host->is_loopback_or_localhost() && !input_has_explicit_port)
+                    return {};
+            }
         }
     }
 
-    return url;
+    // AD-HOC: We guessed "https" above without knowing the host. Now that the host is known, guess "http" instead where
+    //         https can't reasonably work. Reparsing the input keeps intact a port that's default for one scheme but
+    //         not the other. An AppendTLD::Yes rewrite above never produces a host for which this branch is taken — so,
+    //         the rewrite can't be lost by reparsing.
+    if (https_scheme_was_guessed && url->host().has_value() && should_guess_http_scheme_for_host(*url->host()))
+        url = URL::create_with_url_or_path(ByteString::formatted("http://{}", schemeless_location));
+
+    return { UserInputClassification::InternalURL, move(url) };
+}
+
+Optional<URL::URL> sanitize_url(StringView location, Optional<SearchEngine> const& search_engine, AppendTLD append_tld)
+{
+    location = location.trim_whitespace();
+
+    auto classified_input = classify_user_input(location, append_tld);
+    if (classified_input.classification == UserInputClassification::InternalURL)
+        return classified_input.url;
+
+    if (!search_engine.has_value())
+        return {};
+
+    return URL::Parser::basic_parse(search_engine->format_search_query_for_navigation(location));
 }
 
 bool location_looks_like_url(StringView location, AppendTLD append_tld)
 {
-    return sanitize_url(location, {}, append_tld).has_value();
+    switch (classify_user_input(location, append_tld).classification) {
+    case UserInputClassification::InternalURL:
+    case UserInputClassification::ExternalURL:
+        return true;
+    case UserInputClassification::Search:
+        return false;
+    }
+    VERIFY_NOT_REACHED();
 }
 
 Optional<URL::URL> url_from_text(StringView text)
@@ -87,27 +237,15 @@ Optional<URL::URL> url_from_text(StringView text)
     if (trimmed_text.is_empty() || trimmed_text.is_whitespace())
         return {};
 
-    if (trimmed_text.starts_with('.') || trimmed_text.starts_with('/'))
+    // NB: Text that starts with a port, path, query or fragment has no host to go to.
+    if (trimmed_text.starts_with('.') || trimmed_text.starts_with('/') || trimmed_text.starts_with('\\') || trimmed_text.starts_with(':') || trimmed_text.starts_with('?') || trimmed_text.starts_with('#'))
+        return {};
+
+    // NB: Selected numbers such as "12:30" aren't addresses either, even though they look like a host and a port.
+    if (is_abbreviated_ipv4_hostname(trimmed_text))
         return {};
 
     return sanitize_url(trimmed_text);
-}
-
-bool autocomplete_urls_match(StringView left, StringView right)
-{
-    auto parse_destination = [](StringView value) {
-        auto url = URL::Parser::basic_parse(value);
-        if (url.has_value() && url->scheme().is_one_of("about"sv, "data"sv, "file"sv, "http"sv, "https"sv, "resource"sv))
-            return url;
-        return URL::Parser::basic_parse(MUST(String::formatted("https://{}", value)));
-    };
-
-    auto left_url = parse_destination(left);
-    auto right_url = parse_destination(right);
-    if (!left_url.has_value() || !right_url.has_value())
-        return false;
-
-    return left_url->equals(*right_url, URL::ExcludeFragment::Yes);
 }
 
 bool autocomplete_url_can_complete(StringView query, StringView suggestion)
@@ -123,7 +261,7 @@ bool autocomplete_url_can_complete(StringView query, StringView suggestion)
             && form.starts_with(query, CaseSensitivity::CaseInsensitive);
     };
 
-    auto serialized_suggestion = suggestion_url->serialize(URL::ExcludeFragment::Yes);
+    auto serialized_suggestion = suggestion_url->serialize();
     if (can_complete_form(serialized_suggestion))
         return true;
 
@@ -167,11 +305,8 @@ Vector<URL::URL> sanitize_urls(ReadonlySpan<ByteString> raw_urls)
     return sanitized_urls;
 }
 
-String url_for_display(URL::URL const& url)
+String authority_for_display(URL::URL const& url)
 {
-    if (!url.scheme().is_one_of("http"sv, "https"sv))
-        return url.serialize();
-
     StringBuilder builder;
 
     if (!url.username().is_empty() || !url.password().is_empty()) {
@@ -183,14 +318,24 @@ String url_for_display(URL::URL const& url)
         builder.append('@');
     }
 
-    auto host = url.serialized_host();
-    auto host_view = host.bytes_as_string_view();
+    auto host_view = url.serialized_host();
     if (host_view.starts_with("www."sv, CaseSensitivity::CaseInsensitive))
         host_view = host_view.substring_view(4);
     builder.append(host_view);
 
     if (url.port().has_value())
         builder.appendff(":{}", *url.port());
+
+    return MUST(builder.to_string());
+}
+
+String url_for_display(URL::URL const& url)
+{
+    if (!url.scheme().is_one_of("http"sv, "https"sv))
+        return url.serialize();
+
+    StringBuilder builder;
+    builder.append(authority_for_display(url));
 
     auto path = url.serialize_path();
     if (path != "/"sv || url.query().has_value() || url.fragment().has_value())
@@ -211,7 +356,7 @@ String url_for_display(URL::URL const& url)
 
 static URLParts break_internal_url_into_parts(URL::URL const& url, StringView url_string)
 {
-    auto scheme = url_string.substring_view(0, url.scheme().bytes_as_string_view().length() + ":"sv.length());
+    auto scheme = url_string.substring_view(0, url.scheme().length() + ":"sv.length());
     auto path = url_string.substring_view(scheme.length());
 
     return URLParts { scheme, path, {} };
@@ -219,7 +364,7 @@ static URLParts break_internal_url_into_parts(URL::URL const& url, StringView ur
 
 static URLParts break_file_url_into_parts(URL::URL const& url, StringView url_string)
 {
-    auto scheme = url_string.substring_view(0, url.scheme().bytes_as_string_view().length() + "://"sv.length());
+    auto scheme = url_string.substring_view(0, url.scheme().length() + "://"sv.length());
     auto path = url_string.substring_view(scheme.length());
 
     return URLParts { scheme, path, {} };
@@ -227,7 +372,7 @@ static URLParts break_file_url_into_parts(URL::URL const& url, StringView url_st
 
 static URLParts break_web_url_into_parts(URL::URL const& url, StringView url_string)
 {
-    auto scheme = url_string.substring_view(0, url.scheme().bytes_as_string_view().length() + "://"sv.length());
+    auto scheme = url_string.substring_view(0, url.scheme().length() + "://"sv.length());
     auto url_without_scheme = url_string.substring_view(scheme.length());
 
     StringView domain;
@@ -265,8 +410,8 @@ Optional<URLParts> break_url_into_parts(StringView url_string)
         return {};
     auto const& url = maybe_url.value();
 
-    auto const& scheme = url.scheme();
-    auto scheme_length = scheme.bytes_as_string_view().length();
+    auto scheme = url.scheme();
+    auto scheme_length = scheme.length();
 
     if (!url_string.starts_with(scheme))
         return {};
@@ -304,6 +449,87 @@ ByteString url_text_to_copy(URL::URL const& url)
     if (url.scheme() == "tel"sv)
         return url_text.substring("tel:"sv.length());
     return url_text;
+}
+
+ByteString image_filename_with_extension(ByteString filename, StringView image_mime_type)
+{
+    // NB: The type comes from the page's process, so only an image's type may pick an extension here.
+    if (!image_mime_type.starts_with("image/"sv))
+        return filename;
+    auto extension = Core::common_extension_for_mime_type(image_mime_type);
+    if (!extension.has_value())
+        return filename;
+
+    // A name with an extension we know stays as the server gave it.
+    if (Core::guess_mime_type_based_on_filename(filename) != "application/octet-stream"sv)
+        return filename;
+
+    if (filename.is_empty())
+        filename = "download"sv;
+    return ByteString::formatted("{}{}", filename, *extension);
+}
+
+// History records web pages and local files only. The browser opens what its history lists, and a javascript: URL would
+// run in whatever document opened it, such as about:history. A store holds other URLs only if something other than the
+// browser wrote to it, so the queries listing and suggesting entries skip them too.
+static bool is_browsable_url(URL::URL const& url)
+{
+    return url.scheme().is_one_of("http"sv, "https"sv, "file"sv);
+}
+
+Optional<String> normalize_url_for_history(URL::URL const& url)
+{
+    if (url.scheme().is_empty()) {
+        dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Skipping history entry without a scheme: {}", url);
+        return {};
+    }
+
+    if (!is_browsable_url(url)) {
+        dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Skipping non-browsable history URL: {}", url);
+        return {};
+    }
+
+    auto normalized_url = url.serialize(URL::ExcludeFragment::Yes);
+    if (normalized_url.is_empty()) {
+        dbgln_if(WEBVIEW_HISTORY_DEBUG, "[History] Skipping history entry with an empty normalized URL: {}", url);
+        return {};
+    }
+
+    return normalized_url;
+}
+
+URL::URL favicon_page_url(URL::URL url)
+{
+    if (url.includes_credentials()) {
+        url.set_username(""sv);
+        url.set_password(""sv);
+    }
+    return url;
+}
+
+Optional<String> favicon_site_key(URL::URL const& url)
+{
+    if (!url.scheme().is_one_of("http"sv, "https"sv))
+        return {};
+
+    auto host = url.serialized_host();
+    if (host.starts_with("www."sv))
+        host = host.substring_view(4);
+    if (host.is_empty())
+        return {};
+
+    if (auto port = url.port(); port.has_value())
+        return MUST(String::formatted("{}:{}", host, *port));
+    return MUST(String::from_utf8(host));
+}
+
+bool is_root_favicon(URL::URL const& page_url, URL::URL const& icon_url)
+{
+    if (icon_url.serialize_path() != "/favicon.ico"sv || icon_url.query().has_value() || icon_url.fragment().has_value())
+        return false;
+
+    auto icon_site = favicon_site_key(icon_url);
+    return icon_site.has_value() && icon_site == favicon_site_key(page_url);
 }
 
 }

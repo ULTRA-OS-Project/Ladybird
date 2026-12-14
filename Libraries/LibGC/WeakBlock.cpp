@@ -4,29 +4,25 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <LibCore/System.h>
+#include <LibGC/BlockDescriptor.h>
 #include <LibGC/Cell.h>
 #include <LibGC/WeakBlock.h>
-#include <sys/mman.h>
-
-#if defined(AK_OS_WINDOWS)
-#    include <AK/Windows.h>
-#    include <memoryapi.h>
-#endif
 
 namespace GC {
 
-WeakImpl WeakImpl::the_null_weak_impl;
+constinit WeakImpl WeakImpl::the_null_weak_impl { WeakImpl::State::Null };
 
 WeakBlock* WeakBlock::create()
 {
-#if !defined(AK_OS_WINDOWS)
-    auto* block = (HeapBlock*)mmap(nullptr, WeakBlock::BLOCK_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-    VERIFY(block != MAP_FAILED);
-#else
-    auto* block = (HeapBlock*)VirtualAlloc(NULL, WeakBlock::BLOCK_SIZE, MEM_COMMIT, PAGE_READWRITE);
-    VERIFY(block);
-#endif
+    auto* block = MUST(Core::System::allocate_anonymous_memory(WeakBlock::BLOCK_SIZE, Core::System::MemoryTag::GarbageCollector));
     return new (block) WeakBlock;
+}
+
+void WeakBlock::destroy(WeakBlock* block)
+{
+    block->~WeakBlock();
+    MUST(Core::System::release_address_space(block, WeakBlock::BLOCK_SIZE));
 }
 
 WeakBlock::WeakBlock()
@@ -39,6 +35,15 @@ WeakBlock::WeakBlock()
 }
 
 WeakBlock::~WeakBlock() = default;
+
+bool WeakBlock::has_referenced_impls() const
+{
+    for (auto const& impl : m_impls) {
+        if (impl.ref_count() != 0)
+            return true;
+    }
+    return false;
+}
 
 WeakImpl* WeakBlock::allocate(Cell* cell)
 {
@@ -67,7 +72,7 @@ void WeakBlock::sweep()
         if (impl.state() == WeakImpl::State::Freelist)
             continue;
         auto* cell = static_cast<Cell*>(impl.ptr());
-        if (!cell || !cell->is_marked())
+        if (!cell || !GC::is_marked(cell))
             impl.set_ptr({}, nullptr);
         if (impl.ref_count() == 0)
             deallocate(&impl);

@@ -2,115 +2,65 @@
  * Copyright (c) 2020, Matthew Olsson <mattco@serenityos.org>
  * Copyright (c) 2022-2025, Sam Atkins <sam@ladybird.org>
  * Copyright (c) 2024, Tim Ledbetter <timledbetter@gmail.com>
+ * Copyright (c) 2026-present, the Ladybird developers.
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
 #pragma once
 
-#include <AK/Span.h>
-#include <AK/Types.h>
+#include <AK/String.h>
+#include <AK/Utf16View.h>
 #include <AK/Vector.h>
-#include <LibGfx/Forward.h>
 #include <LibGfx/Point.h>
+#include <LibGfx/Vector2.h>
+
+namespace Web::Layout::RustFFI {
+
+struct FfiPathVertex;
+
+}
 
 namespace Web::SVG {
 
-struct MoveToInstruction {
-    bool absolute;
+// A vertex of polylines through a path, at `distance` along it, where the path heads in `direction`.
+struct PathVertex {
     Gfx::FloatPoint point;
-
-    bool operator==(MoveToInstruction const&) const = default;
+    float distance { 0 };
+    Gfx::FloatVector2 direction;
 };
 
-struct ClosePathInstruction {
-    bool operator==(ClosePathInstruction const&) const = default;
-};
+// Appends the `count` vertices of a path that Rust measured to the Vector<PathVertex> `context` points to.
+void append_path_vertices(void* context, Layout::RustFFI::FfiPathVertex const*, size_t count);
 
-struct LineToInstruction {
-    bool absolute;
-    Gfx::FloatPoint point;
-
-    bool operator==(LineToInstruction const&) const = default;
-};
-
-struct HorizontalLineToInstruction {
-    bool absolute;
-    float x;
-
-    bool operator==(HorizontalLineToInstruction const&) const = default;
-};
-
-struct VerticalLineToInstruction {
-    bool absolute;
-    float y;
-
-    bool operator==(VerticalLineToInstruction const&) const = default;
-};
-
-struct CurveToInstruction {
-    bool absolute;
-    Gfx::FloatPoint control_point_1;
-    Gfx::FloatPoint control_point_2;
-    Gfx::FloatPoint point;
-
-    bool operator==(CurveToInstruction const&) const = default;
-};
-
-struct SmoothCurveToInstruction {
-    bool absolute;
-    Gfx::FloatPoint control_point_2;
-    Gfx::FloatPoint point;
-
-    bool operator==(SmoothCurveToInstruction const&) const = default;
-};
-
-struct QuadraticBezierCurveToInstruction {
-    bool absolute;
-    Gfx::FloatPoint control_point;
-    Gfx::FloatPoint point;
-
-    bool operator==(QuadraticBezierCurveToInstruction const&) const = default;
-};
-
-struct SmoothQuadraticBezierCurveToInstruction {
-    bool absolute;
-    Gfx::FloatPoint point;
-
-    bool operator==(SmoothQuadraticBezierCurveToInstruction const&) const = default;
-};
-
-struct EllipticalArcInstruction {
-    float rx;
-    float ry;
-    float x_axis_rotation;
-    bool absolute;
-    bool large_arc;
-    bool sweep;
-    Gfx::FloatPoint point;
-
-    bool operator==(EllipticalArcInstruction const&) const = default;
-};
-
-using PathInstruction = Variant<MoveToInstruction, ClosePathInstruction, LineToInstruction, HorizontalLineToInstruction, VerticalLineToInstruction, CurveToInstruction, SmoothCurveToInstruction, QuadraticBezierCurveToInstruction, SmoothQuadraticBezierCurveToInstruction, EllipticalArcInstruction>;
+class Path;
+Path parse_path_data(Utf16View);
 
 class Path {
 public:
-    Path() = default;
+    Path();
+    Path(Path const&);
+    Path(Path&&);
+    ~Path();
 
-    explicit Path(Vector<PathInstruction> instructions)
-        : m_instructions(move(instructions))
-    {
-    }
-    ReadonlySpan<PathInstruction> instructions() const { return m_instructions; }
+    Path& operator=(Path const&);
+    Path& operator=(Path&&);
 
-    [[nodiscard]] Gfx::Path to_gfx_path() const;
+    // The vertices of polylines through the path, as close to its curves as its length is measured.
+    Vector<PathVertex> vertices() const;
     String serialize() const;
 
-    bool operator==(Path const&) const = default;
+    bool operator==(Path const&) const;
 
 private:
-    Vector<PathInstruction> m_instructions;
+    friend Path parse_path_data(Utf16View);
+
+    explicit Path(void* rust_path)
+        : m_rust_path(rust_path)
+    {
+    }
+
+    void* m_rust_path { nullptr };
 };
 
 }

@@ -1,0 +1,91 @@
+/*
+ * Copyright (c) 2026-present, the Ladybird developers.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/ByteString.h>
+#include <AK/HashMap.h>
+#include <AK/NonnullOwnPtr.h>
+#include <AK/OwnPtr.h>
+#include <AK/RefCounted.h>
+#include <AK/RefPtr.h>
+#include <AK/Time.h>
+#include <AK/Types.h>
+#include <AK/Vector.h>
+#include <AK/Weakable.h>
+#include <LibRequests/CertificateError.h>
+#include <LibWebView/Export.h>
+#include <LibWebView/Forward.h>
+
+namespace Web::Fetch::Engine {
+
+class FetchExecutor;
+
+}
+
+namespace WebView {
+
+enum class IsPrivate : u8 {
+    No,
+    Yes,
+};
+
+// The ordinary session lives as long as the application. A private one is owned by its views and content processes,
+// and everything else holds it weakly, so nothing outliving them can bring one back.
+class WEBVIEW_API BrowsingSession
+    : public RefCounted<BrowsingSession>
+    , public Weakable<BrowsingSession> {
+public:
+    static NonnullRefPtr<BrowsingSession> create(IsPrivate);
+    ~BrowsingSession();
+
+    IsPrivate is_private() const { return m_is_private; }
+
+    // No two sessions of the application share an ID.
+    u64 id() const { return m_id; }
+
+    // NB: Null for the ordinary session until Application fills these in during startup.
+    OwnPtr<CookieJar> cookie_jar;
+    OwnPtr<StorageJar> storage_jar;
+    OwnPtr<IndexedDBStore> indexed_db_store;
+    OwnPtr<BlobURLStore> blob_url_store;
+    // NB: Null if the store could not be created, which leaves the session without an origin private file system.
+    OwnPtr<FileSystemStore> file_system_store;
+    OwnPtr<HSTSStore> hsts_store;
+    OwnPtr<PermissionManager> permission_manager;
+    RefPtr<Web::Fetch::Engine::FetchExecutor> fetch_executor;
+    HashMap<u64, NonnullRefPtr<FetchController>> pending_download_fetches;
+
+    struct CertificateException {
+        ByteString host;
+        u16 port { 0 };
+        ByteString fingerprint;
+        // Trust covers only the errors the user reviewed.
+        Requests::CertificateError errors { Requests::CertificateError::None };
+        // RequestServer's description of unnamed errors.
+        ByteString error_details;
+
+        bool operator==(CertificateException const&) const = default;
+    };
+
+    // Keep recent rejections until their warnings arrive, so users can only trust certificates actually presented.
+    struct RejectedCertificate {
+        CertificateException certificate;
+        MonotonicTime rejected_at;
+    };
+    HashMap<ByteString, Vector<RejectedCertificate>> rejected_certificates;
+
+    // Every RequestServer of the session accepts these, including those launched after the user trusted them.
+    Vector<CertificateException> trusted_certificates;
+
+private:
+    explicit BrowsingSession(IsPrivate);
+
+    u64 m_id { 0 };
+    IsPrivate m_is_private { IsPrivate::No };
+};
+
+}

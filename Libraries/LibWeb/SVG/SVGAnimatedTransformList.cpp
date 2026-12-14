@@ -4,29 +4,25 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <LibGC/Heap.h>
 #include <LibWeb/SVG/SVGAnimatedTransformList.h>
+#include <LibWeb/SVG/SVGElement.h>
 
 namespace Web::SVG {
 
-GC_DEFINE_ALLOCATOR(SVGAnimatedTransformList);
-
-GC::Ref<SVGAnimatedTransformList> SVGAnimatedTransformList::create(GC::Ref<SVGTransformList> base_val, GC::Ref<SVGTransformList> anim_val)
-{
-    return GC::Heap::the().allocate<SVGAnimatedTransformList>(base_val, anim_val);
+extern "C" {
+// Defined in Bindings/Rust/src/svg/svg_animated_transform_list.rs.
+SVGAnimatedTransformList* web_rust_svg_animated_transform_list_create(SVGElement*, size_t reflected_attribute);
+void web_rust_svg_animated_transform_list_synchronize(SVGAnimatedTransformList*);
 }
 
-SVGAnimatedTransformList::SVGAnimatedTransformList(GC::Ref<SVGTransformList> base_val, GC::Ref<SVGTransformList> anim_val)
-    : m_base_val(base_val)
-    , m_anim_val(anim_val)
+GC::Ref<SVGAnimatedTransformList> SVGAnimatedTransformList::create(SVGElement& element, Utf16FlyString const& reflected_attribute)
 {
+    return *web_rust_svg_animated_transform_list_create(&element, reflected_attribute.to_utf16_string().into_raw());
 }
 
-void SVGAnimatedTransformList::visit_edges(Cell::Visitor& visitor)
+void SVGAnimatedTransformList::synchronize()
 {
-    Base::visit_edges(visitor);
-    visitor.visit(m_base_val);
-    visitor.visit(m_anim_val);
+    web_rust_svg_animated_transform_list_synchronize(this);
 }
 
 }

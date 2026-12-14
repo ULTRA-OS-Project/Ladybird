@@ -5,19 +5,22 @@
  */
 
 #include <AK/Checked.h>
-#include <LibMedia/AudioBlock.h>
+#include <AK/OwnPtr.h>
 #include <LibMedia/DecodeAudioStream.h>
 #include <LibMedia/Demuxer.h>
+#include <LibMedia/DemuxerRegistry.h>
 #include <LibMedia/FFmpeg/FFmpegAudioConverter.h>
-#include <LibMedia/FFmpeg/FFmpegAudioDecoder.h>
-#include <LibMedia/PlaybackManager.h>
 #include <LibMedia/Track.h>
+#include <LibMediaCodecs/AudioBlock.h>
+#include <LibMediaCodecs/AudioDecoder.h>
+#include <LibMediaCodecs/AudioDecoderRegistry.h>
+#include <LibMediaCodecs/CodedFrame.h>
 
 namespace Media {
 
 // Materializing an entire stream can require a large amount of memory for long inputs, so all sample storage is
 // allocated fallibly and any failure is reported as a decoder error instead of crashing the process.
-static DecoderErrorOr<void> append_block_samples(AudioBlock const& block, DecodedAudioData& data)
+static DecoderErrorOr<void> append_block_samples(AudioBlock const& block, DecodedAudioData& data, size_t maximum_decoded_byte_count)
 {
     if (block.frame_count() == 0)
         return {};
@@ -31,7 +34,10 @@ static DecoderErrorOr<void> append_block_samples(AudioBlock const& block, Decode
 
     Checked<size_t> new_frame_count { data.channels[0].size() };
     new_frame_count += block.frame_count();
-    if (new_frame_count.has_overflow())
+    auto new_byte_count = new_frame_count;
+    new_byte_count *= data.channels.size();
+    new_byte_count *= sizeof(float);
+    if (new_byte_count.has_overflow() || new_byte_count.value() > maximum_decoded_byte_count)
         return DecoderError::with_description(DecoderErrorCategory::Memory, "Decoded audio stream is too large"sv);
 
     for (size_t channel = 0; channel < data.channels.size(); channel++) {
@@ -46,9 +52,9 @@ static DecoderErrorOr<void> append_block_samples(AudioBlock const& block, Decode
 // to a single sample specification: the requested output sample rate (or the stream's native rate) combined with the
 // stream's native channel map. Routing all blocks through the converter also makes streams whose sample specification
 // changes mid-stream come out uniform.
-DecoderErrorOr<DecodedAudioData> decode_entire_audio_stream(NonnullRefPtr<MediaStream> const& stream, Optional<u32> output_sample_rate)
+DecoderErrorOr<DecodedAudioData> decode_entire_audio_stream(NonnullRefPtr<MediaStream> const& stream, Optional<u32> output_sample_rate, size_t maximum_decoded_byte_count)
 {
-    auto demuxer = TRY(PlaybackManager::create_demuxer_for_stream(stream));
+    auto demuxer = TRY(create_demuxer(stream));
     auto track = TRY(demuxer->get_preferred_track_for_type(TrackType::Audio));
     if (!track.has_value()) {
         // NB: Not all containers mark a default track; fall back to the first audio track in that case.
@@ -59,9 +65,7 @@ DecoderErrorOr<DecodedAudioData> decode_entire_audio_stream(NonnullRefPtr<MediaS
     }
     TRY(demuxer->create_context_for_track(*track));
 
-    auto codec_id = TRY(demuxer->get_codec_id_for_track(*track));
-    auto codec_initialization_data = TRY(demuxer->get_codec_initialization_data_for_track(*track));
-    auto decoder = TRY(FFmpeg::FFmpegAudioDecoder::try_create(codec_id, track->audio_data().sample_specification, codec_initialization_data));
+    OwnPtr<AudioDecoder> decoder;
     auto converter = DECODER_TRY_ALLOC(FFmpeg::FFmpegAudioConverter::try_create());
 
     DecodedAudioData data;
@@ -101,17 +105,33 @@ DecoderErrorOr<DecodedAudioData> decode_entire_audio_stream(NonnullRefPtr<MediaS
         }
     };
 
+    // Padding, an encoder's alignment or a generously sized buffer leaves bytes behind the last frame, so once a
+    // stream has produced samples, data that no longer parses ends the audio instead of discarding it.
+    auto is_trailing_data = [&data](DecoderError const& error) {
+        return error.category() == DecoderErrorCategory::Corrupted && data.sample_specification.is_valid();
+    };
+
     AudioBlock block;
     auto end_of_stream_reached = false;
     while (!end_of_stream_reached) {
         auto sample_result = demuxer->get_next_sample_for_track(*track);
         if (sample_result.is_error()) {
-            if (sample_result.error().category() != DecoderErrorCategory::EndOfStream)
+            if (sample_result.error().category() != DecoderErrorCategory::EndOfStream && !is_trailing_data(sample_result.error()))
                 return sample_result.release_error();
+            if (!decoder)
+                break;
             decoder->signal_end_of_stream();
         } else {
             auto sample = sample_result.release_value();
-            TRY(decoder->receive_coded_data(sample.timestamp(), sample.data()));
+            if (!decoder) {
+                auto codec_initialization_data = sample.new_codec_configuration();
+                if (!codec_initialization_data.has_value())
+                    return DecoderError::with_description(DecoderErrorCategory::Corrupted, "Coded frame starting a decode sequence carries no codec configuration"sv);
+                decoder = TRY(create_audio_decoder(parsed_codec_for_coded_frame(sample, track->parsed_codec()), track->audio_data().sample_specification, *codec_initialization_data)).decoder;
+            }
+            // A frame the decoder cannot read costs only the audio it carried; the frames behind it still decode.
+            if (auto result = decoder->receive_coded_data(sample); result.is_error() && result.error().category() != DecoderErrorCategory::Corrupted)
+                return result.release_error();
         }
 
         while (true) {
@@ -119,14 +139,14 @@ DecoderErrorOr<DecodedAudioData> decode_entire_audio_stream(NonnullRefPtr<MediaS
             if (block_result.is_error()) {
                 if (block_result.error().category() == DecoderErrorCategory::NeedsMoreInput)
                     break;
-                if (block_result.error().category() == DecoderErrorCategory::EndOfStream) {
+                if (block_result.error().category() == DecoderErrorCategory::EndOfStream || is_trailing_data(block_result.error())) {
                     end_of_stream_reached = true;
                     break;
                 }
                 return block_result.release_error();
             }
 
-            TRY(append_block_samples(block, data));
+            TRY(append_block_samples(block, data, maximum_decoded_byte_count));
         }
     }
 

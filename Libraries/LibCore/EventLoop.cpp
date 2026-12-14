@@ -9,6 +9,7 @@
 #include <AK/Assertions.h>
 #include <AK/Badge.h>
 #include <AK/Platform.h>
+#include <AK/Time.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/EventLoopImplementation.h>
 #include <LibCore/EventReceiver.h>
@@ -105,9 +106,9 @@ void EventLoop::unregister_signal(int handler_id)
     EventLoopManager::the().unregister_signal(handler_id);
 }
 
-intptr_t EventLoop::register_timer(EventReceiver& object, int milliseconds, bool should_reload)
+intptr_t EventLoop::register_timer(EventReceiver& object, AK::Duration interval, bool should_reload)
 {
-    return EventLoopManager::the().register_timer(object, milliseconds, should_reload);
+    return EventLoopManager::the().register_timer(object, interval, should_reload);
 }
 
 void EventLoop::unregister_timer(intptr_t timer_id)
@@ -125,9 +126,9 @@ void EventLoop::unregister_notifier(Badge<Notifier>, Notifier& notifier)
     EventLoopManager::the().unregister_notifier(notifier);
 }
 
-void EventLoop::register_process(pid_t pid, ESCAPING Function<void(pid_t)> exit_handler)
+ErrorOr<void> EventLoop::register_process(Process const& process, ESCAPING Function<void(pid_t, Optional<int> exit_code)> exit_handler)
 {
-    EventLoopManager::the().register_process(pid, move(exit_handler));
+    return EventLoopManager::the().register_process(process, move(exit_handler));
 }
 
 void EventLoop::unregister_process(pid_t pid)
@@ -157,13 +158,22 @@ WeakEventLoopReference::WeakEventLoopReference(EventLoop& event_loop)
 
 void WeakEventLoopReference::revoke()
 {
-    Sync::RWLockLocker<Sync::LockMode::Write> locker { m_lock };
+    RWLockLocker<RWLock::Mode::Write> locker { m_lock };
     m_event_loop = nullptr;
 }
 
 StrongEventLoopReference WeakEventLoopReference::take()
 {
     return StrongEventLoopReference(*this);
+}
+
+bool WeakEventLoopReference::deferred_invoke(Function<void()> invokee)
+{
+    auto event_loop = take();
+    if (!event_loop.is_alive())
+        return false;
+    event_loop->deferred_invoke(move(invokee));
+    return true;
 }
 
 StrongEventLoopReference::StrongEventLoopReference(WeakEventLoopReference& event_loop_weak)

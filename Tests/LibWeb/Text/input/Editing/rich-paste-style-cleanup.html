@@ -4,7 +4,7 @@
     // These clipboard payloads and resulting DOM/selection states were recorded from Chromium using WebDriver.
     // Chromium's native serializer annotates copied content with its rendered style, then native paste removes the
     // declarations which the destination cascade already supplies.
-    asyncTest(async done => {
+    promiseTest(async () => {
         const platformControl = internals.MOD_CTRL | internals.MOD_SUPER;
         const platformControlShift = platformControl | internals.MOD_SHIFT;
         const selection = getSelection();
@@ -49,8 +49,7 @@
             }, { once: true });
             selection.setBaseAndExtent(host.firstChild, 0, host.firstChild, 1);
             internals.sendKey(host, "C", platformControl);
-            internals.dispatchUserActivatedEvent(host, new Event("mousedown"));
-            await navigator.clipboard.read();
+            await readClipboardFromPaste(host);
 
             selection.collapse(host.firstChild, 1);
             const pasteInput = new Promise(resolve => host.addEventListener("input", event => {
@@ -92,6 +91,5 @@
             println(`FAIL: ${failures.length}/${assertionCount} rich paste style cleanup assertions failed\n${failures.join("\n")}`);
         else
             println(`PASS: ${assertionCount} rich paste style cleanup assertions match Chromium`);
-        done();
     });
 </script>

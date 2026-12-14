@@ -20,10 +20,10 @@ use crate::frontend::layout;
 use crate::hash::{HashMap, HashSet};
 use crate::identity::{ExternalSymbol, InlineFunctionId};
 use crate::intrinsic::{
-    AddressOperation, AggregateOperation, BinaryOperation, BytecodeOperation, CallOperation, ComparisonRelation,
-    ControlOperation, FieldAccess, FieldAccessKind, FieldPair, FieldWidth, FloatBinaryOperation,
-    FloatingPointOperation, IntegerBinaryOperation, IntegerComparisonOperation, Intrinsic, LowLevelOperation,
-    MemoryOperation, OperandLoad, OperandOperation, OperationValue, ShiftOperation, ValueOperation,
+    AddressOperation, BinaryOperation, BytecodeOperation, CallOperation, ComparisonRelation, ControlOperation,
+    FieldAccess, FieldAccessKind, FieldPair, FieldWidth, FloatBinaryOperation, FloatingPointOperation,
+    IntegerBinaryOperation, IntegerComparisonOperation, Intrinsic, LowLevelOperation, MemoryOperation, OperandLoad,
+    OperandOperation, OperationValue, ShiftOperation, ValueOperation,
 };
 use crate::types::{BlockTemperature, InterpreterRegister, Type};
 use capture::{collect_captures, collect_input_captures};
@@ -90,6 +90,8 @@ struct LayoutField {
     offset: layout::LayoutValue,
     nonnull: bool,
     embedded: bool,
+    cell_pointer: bool,
+    compressed: bool,
     pair: Option<FieldPair>,
     pinned_base: Option<String>,
     pinned_offset: Option<layout::LayoutValue>,
@@ -155,6 +157,28 @@ impl<'a> Checker<'a> {
         parameter_mode: Option<ParameterMode>,
         span: SourceSpan,
     ) -> Result<VariableId, Diagnostic> {
+        let mutable = matches!(parameter_mode, Some(ParameterMode::Out | ParameterMode::InOut));
+        self.declare_with_mutability(name, ty, parameter_mode, mutable, span)
+    }
+
+    fn declare_local(
+        &mut self,
+        name: &str,
+        ty: Type,
+        mutable: bool,
+        span: SourceSpan,
+    ) -> Result<VariableId, Diagnostic> {
+        self.declare_with_mutability(name, ty, None, mutable, span)
+    }
+
+    fn declare_with_mutability(
+        &mut self,
+        name: &str,
+        ty: Type,
+        parameter_mode: Option<ParameterMode>,
+        mutable: bool,
+        span: SourceSpan,
+    ) -> Result<VariableId, Diagnostic> {
         if self.scopes.last().unwrap().contains_key(name) {
             return self.error(span, format!("duplicate binding '{name}' in the same scope"));
         }
@@ -163,6 +187,7 @@ impl<'a> Checker<'a> {
             name: name.to_string(),
             ty: ty.clone(),
             parameter_mode,
+            mutable,
             span,
         });
         self.scopes
@@ -195,7 +220,12 @@ impl<'a> Checker<'a> {
                     }
                     continuation_parameters.push(ContinuationParameter {
                         name: parameter.name.clone(),
-                        id: self.declare_hidden(&parameter.name, parameter.ty.clone(), parameter.span),
+                        id: self.declare_hidden_with_mutability(
+                            &parameter.name,
+                            parameter.ty.clone(),
+                            false,
+                            parameter.span,
+                        ),
                         ty: parameter.ty.clone(),
                     });
                 }
@@ -355,7 +385,11 @@ impl<'a> Checker<'a> {
             .iter()
             .zip(element_types)
             .map(|(pattern, ty)| match pattern {
-                ast::Pattern::Binding { name, ty: None } => self.declare(name, ty, None, span),
+                ast::Pattern::Binding {
+                    name,
+                    ty: None,
+                    mutable,
+                } => self.declare_local(name, ty, *mutable, span),
                 ast::Pattern::Wildcard => Ok(self.declare_hidden("discard", ty, span)),
                 _ => self.error(span, "invalid tuple binding pattern"),
             })
@@ -375,6 +409,7 @@ impl<'a> Checker<'a> {
     fn check_bound_block(
         &mut self,
         binding: Option<&str>,
+        binding_mutable: bool,
         ty: Type,
         block: &ast::Block,
         span: SourceSpan,
@@ -382,7 +417,7 @@ impl<'a> Checker<'a> {
         let facts = self.type_facts();
         self.scopes.push(HashMap::default());
         let binding = binding
-            .map(|binding| self.declare(binding, ty, None, span))
+            .map(|binding| self.declare_local(binding, ty, binding_mutable, span))
             .transpose()?;
         let start = self.statements.len();
         let result = self.check_block(block, false);
@@ -396,6 +431,7 @@ impl<'a> Checker<'a> {
     fn check_bound_value_block(
         &mut self,
         binding: Option<&str>,
+        binding_mutable: bool,
         binding_type: Type,
         block: &ast::Block,
         expected: Option<&Type>,
@@ -404,7 +440,7 @@ impl<'a> Checker<'a> {
         let facts = self.type_facts();
         self.scopes.push(HashMap::default());
         let binding = binding
-            .map(|binding| self.declare(binding, binding_type, None, span))
+            .map(|binding| self.declare_local(binding, binding_type, binding_mutable, span))
             .transpose()?;
         let result = self.check_value_block(block, expected);
         self.scopes.pop();
@@ -473,6 +509,7 @@ impl<'a> Checker<'a> {
             let (binding, mut body, value) = if name.is_some() {
                 let (binding, body, value) = self.check_bound_value_block(
                     arm.binding.as_deref(),
+                    arm.binding_mutable,
                     binding_type,
                     &arm.body,
                     result_type.as_ref(),
@@ -496,8 +533,13 @@ impl<'a> Checker<'a> {
                 result_type = Some(arm_type);
                 (binding, body, Some(value))
             } else {
-                let (binding, body) =
-                    self.check_bound_block(arm.binding.as_deref(), binding_type, &arm.body, statement.span)?;
+                let (binding, body) = self.check_bound_block(
+                    arm.binding.as_deref(),
+                    arm.binding_mutable,
+                    binding_type,
+                    &arm.body,
+                    statement.span,
+                )?;
                 if !body.last().is_some_and(statement_is_terminal) {
                     return self.error(statement.span, "every match arm must terminate control flow");
                 }
@@ -591,9 +633,6 @@ impl<'a> Checker<'a> {
         let Some(else_body) = else_body else {
             let then_body = self.check_scoped_block(then_body)?;
             let terminal = then_body.last().is_some_and(statement_is_terminal);
-            if *temperature == BlockTemperature::Cold && !terminal {
-                return self.error(statement.span, "a continuing if cannot be @cold");
-            }
             let captures = collect_captures(&then_body, outer_variable_count);
             self.statements.push(Statement::new(
                 StatementKindIr::If {
@@ -727,6 +766,7 @@ impl<'a> Checker<'a> {
         let Some(ast::Pattern::Binding {
             name: binding,
             ty: None,
+            mutable,
         }) = binding.as_deref()
         else {
             return self.error(statement.span, "Value refinement requires an untyped binding");
@@ -766,7 +806,7 @@ impl<'a> Checker<'a> {
             self.ensure_writable(&binding_symbol, statement.span)?;
             binding_symbol.id
         } else {
-            self.declare(binding, binding_type, None, statement.span)?
+            self.declare_local(binding, binding_type, *mutable, statement.span)?
         };
         let value = self.check_materialized_value(value, &Type::Value)?;
         let failure = self.check_guard_continuation(failure, statement.span)?;
@@ -1000,12 +1040,14 @@ impl<'a> Checker<'a> {
     fn check_guard_let_binding_statement(
         &mut self,
         statement: &ast::Statement,
-        name: &str,
-        ty: &Option<Type>,
+        pattern: &ast::Pattern,
         callee: &str,
         arguments: &[ast::Expression],
         failure: &ast::ElseContinuation,
     ) -> Result<(), Diagnostic> {
+        let ast::Pattern::Binding { name, ty, mutable } = pattern else {
+            unreachable!()
+        };
         let outer_variable_count = self.variables.len();
         let failure = self.check_else_continuation(failure, statement.span)?;
         let structured_failure = resolve_intrinsic(callee, arguments.len()).is_some_and(|resolved| {
@@ -1039,7 +1081,7 @@ impl<'a> Checker<'a> {
                 format!("cannot initialize '{name}' of type {destination_type} with {return_type}"),
             );
         }
-        let destination = self.declare(name, destination_type, None, statement.span)?;
+        let destination = self.declare_local(name, destination_type, *mutable, statement.span)?;
         if let Some(failure) = failure {
             call.failure = Some(CallFailure {
                 captures: collect_captures(&failure.body, outer_variable_count),
@@ -1058,6 +1100,7 @@ impl<'a> Checker<'a> {
         statement: &ast::Statement,
         name: &str,
         ty: &Option<Type>,
+        mutable: bool,
         initializer: &Option<ast::Expression>,
     ) -> Result<(), Diagnostic> {
         if let Some(initializer) = initializer {
@@ -1081,17 +1124,17 @@ impl<'a> Checker<'a> {
                 );
             }
             let declared_type = ty.clone().unwrap_or(return_type);
-            let id = self.declare(name, declared_type.clone(), None, statement.span)?;
+            let id = self.declare_local(name, declared_type.clone(), mutable, statement.span)?;
             self.update_known_null_pointer(id, initializer, &declared_type);
             self.update_known_integer_literal(id, initializer, &declared_type);
             self.statements
                 .push(Statement::new(StatementKindIr::call([id], call), statement.span));
         } else {
-            self.declare(
+            self.declare_local(
                 name,
                 ty.clone()
                     .expect("parser rejects inferred declarations without initializers"),
-                None,
+                mutable,
                 statement.span,
             )?;
         }
@@ -1132,9 +1175,9 @@ impl<'a> Checker<'a> {
     fn check_statement(&mut self, statement: &ast::Statement) -> Result<(), Diagnostic> {
         match &statement.kind {
             StatementKind::Let {
-                pattern: ast::Pattern::Binding { name, ty },
+                pattern: ast::Pattern::Binding { name, ty, mutable },
                 initializer,
-            } => self.check_let_binding_statement(statement, name, ty, initializer)?,
+            } => self.check_let_binding_statement(statement, name, ty, *mutable, initializer)?,
             StatementKind::Let {
                 pattern: ast::Pattern::Tuple(patterns),
                 initializer: Some(initializer),
@@ -1150,14 +1193,14 @@ impl<'a> Checker<'a> {
                 failure,
             } => self.check_guard_let_tuple_statement(statement, patterns, callee, arguments, failure)?,
             StatementKind::GuardLet {
-                pattern: ast::Pattern::Binding { name, ty },
+                pattern: pattern @ ast::Pattern::Binding { .. },
                 initializer:
                     ast::Expression {
                         kind: ExpressionKind::Call { callee, arguments },
                         ..
                     },
                 failure,
-            } => self.check_guard_let_binding_statement(statement, name, ty, callee, arguments, failure)?,
+            } => self.check_guard_let_binding_statement(statement, pattern, callee, arguments, failure)?,
             StatementKind::Assign { name, initializer } => self.check_assign_statement(statement, name, initializer)?,
             StatementKind::IndexAssign { base, index, value } => {
                 let (base, element_type) = self.check_index_base(base)?;
@@ -1200,6 +1243,15 @@ impl<'a> Checker<'a> {
                     ExpressionKind::Name(callee) => (callee.as_str(), &[][..]),
                     _ => return self.error(expression.span, "expected a call statement"),
                 };
+                if callee == "assert" {
+                    let [expression] = arguments else {
+                        return self.error(expression.span, "assert expects one condition");
+                    };
+                    let condition = self.check_condition(expression)?;
+                    self.statements
+                        .push(Statement::new(StatementKindIr::Assert(condition), statement.span));
+                    return Ok(());
+                }
                 let call = self.check_call(callee, arguments, None, expression.span)?;
                 if call.return_type.is_some() {
                     return self.error(expression.span, format!("return value of '{callee}' is ignored"));
@@ -1299,11 +1351,16 @@ impl<'a> Checker<'a> {
     }
 
     fn declare_hidden(&mut self, base: &str, ty: Type, span: SourceSpan) -> VariableId {
+        self.declare_hidden_with_mutability(base, ty, true, span)
+    }
+
+    fn declare_hidden_with_mutability(&mut self, base: &str, ty: Type, mutable: bool, span: SourceSpan) -> VariableId {
         let id = self.variables.len();
         self.variables.push(Variable {
             name: format!("{base}_{id}"),
             ty,
             parameter_mode: None,
+            mutable,
             span,
         });
         id
@@ -1340,9 +1397,21 @@ impl<'a> Checker<'a> {
             let symbol = self.lookup(name)?;
             if matches!(
                 symbol.ty,
-                Type::EnvironmentCoordinateCacheIndex | Type::GlobalVariableCacheIndex | Type::PropertyLookupCacheIndex
+                Type::EnvironmentCoordinateCacheIndex
+                    | Type::GlobalVariableCacheIndex
+                    | Type::PropertyLookupCacheIndex
+                    | Type::ProfiledPropertyLookupCacheIndex
             ) {
-                return Some((symbol.ty.clone(), Type::U32, BytecodeOperation::Load(FieldWidth::U32)));
+                return Some((symbol.ty.clone(), Type::U32, BytecodeOperation::Load(FieldWidth::U16)));
+            }
+            if matches!(
+                symbol.ty,
+                Type::ArithFeedbackIndex
+                    | Type::ValueFeedbackIndex
+                    | Type::CallFeedbackIndex
+                    | Type::KeyedFeedbackIndex
+            ) {
+                return Some((symbol.ty.clone(), Type::U32, BytecodeOperation::Load(FieldWidth::U16)));
             }
             if !self.bytecode_fields.contains(&symbol.id) {
                 return None;
@@ -1439,15 +1508,11 @@ impl<'a> Checker<'a> {
             } else if *mode == ParameterMode::In
                 && (matches!(
                     argument.kind,
-                    ExpressionKind::Call { .. }
-                        | ExpressionKind::Binary {
-                            operator: BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply,
-                            ..
-                        }
-                        | ExpressionKind::Index { .. }
-                ) || matches!(&argument.kind, ExpressionKind::Name(name) if name.contains('.') && !name.starts_with('.')))
+                    ExpressionKind::Call { .. } | ExpressionKind::Index { .. }
+                ) || integer_arithmetic_lhs(argument).is_some()
+                    || matches!(&argument.kind, ExpressionKind::Name(name) if name.contains('.') && !name.starts_with('.')))
             {
-                let call = self.check_initializer(argument)?;
+                let call = self.check_initializer_with_expected(argument, Some(expected_type))?;
                 if call.return_type.as_ref() != Some(expected_type) {
                     let found = call
                         .return_type
@@ -1473,6 +1538,12 @@ impl<'a> Checker<'a> {
                         parameter_mode: self.variables[*id].parameter_mode,
                     };
                     self.ensure_writable(&symbol, argument.span)?;
+                    if !self.variables[*id].mutable {
+                        return self.error(
+                            argument.span,
+                            format!("cannot assign to immutable binding '{}'", self.variables[*id].name),
+                        );
+                    }
                 } else if !matches!(value.kind, ValueKind::MachineRegister(_)) {
                     return self.error(argument.span, "an output argument must be a writable binding");
                 }
@@ -1524,14 +1595,20 @@ impl<'a> Checker<'a> {
         }
         let width = field_width(&field.ty, false)
             .ok_or_else(|| Diagnostic::new(self.filename, span, format!("cannot load field of type {}", field.ty)))?;
+        let kind = if field.compressed {
+            debug_assert_eq!(width, FieldWidth::U64);
+            FieldAccessKind::LoadCompressedCellPointer { nonzero: field.nonnull }
+        } else if field.cell_pointer {
+            debug_assert_eq!(width, FieldWidth::U64);
+            FieldAccessKind::LoadCellPointer { nonzero: field.nonnull }
+        } else {
+            FieldAccessKind::Load {
+                width,
+                nonzero: field.nonnull && width == FieldWidth::U64,
+            }
+        };
         Ok(Call::new(
-            CallTarget::FieldAccess(FieldAccess {
-                kind: FieldAccessKind::Load {
-                    width,
-                    nonzero: field.nonnull && width == FieldWidth::U64,
-                },
-                pair: field.pair,
-            }),
+            CallTarget::FieldAccess(FieldAccess { kind, pair: field.pair }),
             vec![memory],
             vec![ParameterMode::In],
             Some(field.ty),
@@ -1609,84 +1686,17 @@ impl<'a> Checker<'a> {
         if field.embedded {
             return self.error(span, format!("cannot assign embedded field '{}.{field_name}'", base.ty));
         }
+        if field.compressed {
+            return self.error(
+                span,
+                format!("cannot store compressed cell pointer field '{}.{field_name}'", base.ty),
+            );
+        }
         if field.nonnull && self.initializer_is_known_null_pointer(initializer, &field.ty) {
             return self.error(
                 initializer.span,
                 format!("cannot assign null to non-null field '{}.{field_name}'", base.ty),
             );
-        }
-        if matches!(
-            &initializer.kind,
-            ExpressionKind::Call { callee, arguments }
-                if callee == "zeroed" && arguments.is_empty()
-        ) {
-            if field.ty != Type::ScriptOrModule {
-                return self.error(
-                    initializer.span,
-                    format!(
-                        "cannot zero-initialize field '{}.{field_name}' of type {}",
-                        base.ty, field.ty
-                    ),
-                );
-            }
-            return Ok(Call::new(
-                CallTarget::Intrinsic(Intrinsic::Aggregate(AggregateOperation::Zero16)),
-                vec![Value::new(
-                    ValueKind::Memory(vec![
-                        base,
-                        Value::new(ValueKind::LayoutValue(field.offset), Type::U64, span),
-                    ]),
-                    Type::Memory,
-                    span,
-                )],
-                vec![ParameterMode::In],
-                None,
-            ));
-        }
-        if field.ty == Type::ScriptOrModule {
-            let ExpressionKind::Name(source_name) = &initializer.kind else {
-                return self.error(
-                    initializer.span,
-                    "a ScriptOrModule field can only be copied from another ScriptOrModule field",
-                );
-            };
-            let (source_base, source_field_name) = self.check_field_projection_base(source_name, initializer.span)?;
-            let source_field = self
-                .layouts
-                .get(&(source_base.ty.clone(), source_field_name.clone()))
-                .cloned()
-                .ok_or_else(|| {
-                    Diagnostic::new(
-                        self.filename,
-                        initializer.span,
-                        format!("type {} has no field '{source_field_name}'", source_base.ty),
-                    )
-                })?;
-            if source_field.ty != Type::ScriptOrModule {
-                return self.error(
-                    initializer.span,
-                    format!("expected ScriptOrModule, got {}", source_field.ty),
-                );
-            }
-            let memory = |base, offset: layout::LayoutValue, value_span| {
-                Value::new(
-                    ValueKind::Memory(vec![
-                        base,
-                        Value::new(ValueKind::LayoutValue(offset), Type::U64, value_span),
-                    ]),
-                    Type::Memory,
-                    value_span,
-                )
-            };
-            return Ok(Call::new(
-                CallTarget::Intrinsic(Intrinsic::Aggregate(AggregateOperation::Copy16)),
-                vec![
-                    memory(base, field.offset, span),
-                    memory(source_base, source_field.offset, initializer.span),
-                ],
-                vec![ParameterMode::In, ParameterMode::In],
-                None,
-            ));
         }
         let memory = self.field_memory(base, &field, span);
         let value = self.check_materialized_value(initializer, &field.ty)?;
@@ -1879,19 +1889,27 @@ impl<'a> Checker<'a> {
                 ))
             }
             ExpressionKind::Call { callee, arguments }
-                if callee == "call_helper" && arguments.len() == 2 && expected.is_some() =>
+                if ((callee == "call_helper" && arguments.len() == 2)
+                    || (callee == "call_helper_with_two_arguments" && arguments.len() == 3))
+                    && expected.is_some() =>
             {
                 let return_type = expected.expect("guarded by expected.is_some()");
                 if !is_gpr_type(return_type) {
-                    return self.error(expression.span, format!("call_helper cannot return {return_type}"));
+                    return self.error(expression.span, format!("{callee} cannot return {return_type}"));
+                }
+                let operation = if arguments.len() == 2 {
+                    CallOperation::Helper
+                } else {
+                    CallOperation::HelperWithTwoArguments
+                };
+                let mut values = vec![self.check_value(&arguments[0], &Type::FunctionSymbol)?];
+                for argument in &arguments[1..] {
+                    values.push(self.check_materialized_gpr_value(argument)?);
                 }
                 Ok(Call::new(
-                    CallTarget::Intrinsic(Intrinsic::Call(CallOperation::Helper)),
-                    vec![
-                        self.check_value(&arguments[0], &Type::FunctionSymbol)?,
-                        self.check_materialized_gpr_value(&arguments[1])?,
-                    ],
-                    vec![ParameterMode::In, ParameterMode::In],
+                    CallTarget::Intrinsic(Intrinsic::Call(operation)),
+                    values,
+                    vec![ParameterMode::In; arguments.len()],
                     Some(return_type.clone()),
                 ))
             }
@@ -1935,8 +1953,12 @@ impl<'a> Checker<'a> {
                     return self.error(operand.span, format!("unknown binding '{name}'"));
                 };
                 let return_type = if symbol.ty == Type::EnvironmentCoordinate {
-                    Type::EnvironmentCoordinateEntry
-                } else if self.bytecode_fields.contains(&symbol.id) && matches!(symbol.ty, Type::Sequence(_)) {
+                    Type::BytecodeEnvironmentCoordinate
+                } else if (self.bytecode_fields.contains(&symbol.id) || symbol.parameter_mode.is_some())
+                    && matches!(symbol.ty, Type::Sequence(_))
+                {
+                    // NB: A sequence parameter of an inline function is a bytecode field of the handler
+                    //     that calls it; lowering rejects any other argument.
                     symbol.ty.clone()
                 } else {
                     return self.error(operand.span, format!("cannot take the address of {}", symbol.ty));
@@ -2134,9 +2156,25 @@ impl<'a> Checker<'a> {
         ty: &Type,
         operation: IntegerBinaryOperation,
     ) -> Result<Call, Diagnostic> {
-        let lhs = self.check_materialized_value(lhs, ty)?;
+        let mut lhs = self.check_materialized_value(lhs, ty)?;
         if !matches!(lhs.kind, ValueKind::Variable(_)) {
-            return self.error(lhs.span, "integer arithmetic requires a binding as its left operand");
+            // The arithmetic intrinsics take their left operand in a register, so a literal or constant goes into a
+            // binding of its own first.
+            let span = lhs.span;
+            let destination = self.declare_hidden("arithmetic_lhs", ty.clone(), span);
+            self.statements.push(Statement::new(
+                StatementKindIr::call(
+                    [destination],
+                    Call::new(
+                        CallTarget::Intrinsic(Intrinsic::LowLevel(LowLevelOperation::Move)),
+                        vec![lhs],
+                        vec![ParameterMode::In],
+                        Some(ty.clone()),
+                    ),
+                ),
+                span,
+            ));
+            lhs = Value::new(ValueKind::Variable(destination), ty.clone(), span);
         }
         let rhs = self.check_materialized_value(rhs, ty)?;
         Ok(Call::new(
@@ -2438,6 +2476,20 @@ impl<'a> Checker<'a> {
         let Some((lhs, lhs_type)) = self.check_scalar_condition_lhs(lhs)? else {
             return Ok(None);
         };
+        if lhs_type == Type::F64 {
+            let rhs = self.check_materialized_value(rhs, &lhs_type)?;
+            use crate::intrinsic::OrderedFloatComparison;
+            return Ok(Some(Condition::FloatComparison {
+                lhs,
+                rhs,
+                comparison: match relation {
+                    ComparisonRelation::Less => OrderedFloatComparison::Less,
+                    ComparisonRelation::LessOrEqual => OrderedFloatComparison::LessOrEqual,
+                    ComparisonRelation::Greater => OrderedFloatComparison::Greater,
+                    ComparisonRelation::GreaterOrEqual => OrderedFloatComparison::GreaterOrEqual,
+                },
+            }));
+        }
         let signed = match lhs_type {
             Type::I8 | Type::I16 | Type::I32 | Type::I64 => true,
             Type::U8 | Type::U16 | Type::U32 | Type::U64 => false,
@@ -2463,6 +2515,18 @@ impl<'a> Checker<'a> {
         };
         if lhs_type == Type::Value {
             return Ok(None);
+        }
+        if lhs_type == Type::F64 {
+            let rhs = self.check_materialized_value(rhs, &lhs_type)?;
+            return Ok(Some(Condition::FloatComparison {
+                lhs,
+                rhs,
+                comparison: if equal {
+                    crate::intrinsic::OrderedFloatComparison::Equal
+                } else {
+                    crate::intrinsic::OrderedFloatComparison::NotEqual
+                },
+            }));
         }
         let rhs = match &rhs.kind {
             ExpressionKind::Integer(0) => Value::new(ValueKind::Integer(0), lhs_type.clone(), rhs.span),
@@ -2656,7 +2720,10 @@ impl<'a> Checker<'a> {
                     return Ok(Value::new(ValueKind::Integer(value), Type::Bool, expression.span));
                 }
                 if let Some(symbol) = self.lookup(name) {
-                    if &symbol.ty != expected {
+                    // NB: A property lookup cache index that also indexes value feedback is one still.
+                    let is_property_lookup_cache_index = symbol.ty == Type::ProfiledPropertyLookupCacheIndex
+                        && *expected == Type::PropertyLookupCacheIndex;
+                    if &symbol.ty != expected && !is_property_lookup_cache_index {
                         return self.error(
                             expression.span,
                             format!("expected {expected}, found {} for '{name}'", symbol.ty),
@@ -2980,14 +3047,15 @@ fn field_width(ty: &Type, allow_pointer: bool) -> Option<FieldWidth> {
         | Type::EnvironmentShape
         | Type::DeclarativeEnvironmentRareData
         | Type::GlobalVariableCache
+        | Type::CallCache
         | Type::PropertyLookupCache
-        | Type::PropertyNameIterator
         | Type::ObjectPropertyIteratorCacheData
         | Type::ObjectPropertyIteratorCache
-        | Type::PrototypeChainValidity
+        | Type::WatchpointSet
         | Type::FunctionObject
         | Type::ECMAScriptFunctionObject
         | Type::RawNativeFunction
+        | Type::NativeFunctionTableEntry
         | Type::SharedFunctionInstanceData
         | Type::PropertyStorage
         | Type::Sequence(_) => FieldWidth::U64,
@@ -2998,7 +3066,7 @@ fn field_width(ty: &Type, allow_pointer: bool) -> Option<FieldWidth> {
 
 fn is_constant(name: &str, expected: &Type) -> bool {
     match expected {
-        Type::ValueTag => name.ends_with("_TAG"),
+        Type::ValueTag => name.ends_with("_TAG") || name == "IS_CELL_PATTERN",
         Type::Value | Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 | Type::I64 | Type::U64 => {
             name.chars()
                 .all(|character| character.is_ascii_uppercase() || character == '_' || character.is_ascii_digit())
@@ -3192,6 +3260,152 @@ struct InlineCallSummary {
 enum InlineOperationArgument {
     Function(InlineFunctionId),
     Parameter(VariableId),
+}
+
+/// A handler's operand array is a bytecode field: as a value, it is the field's offset in the instruction, and only
+/// its address (`&operands`) finds the operands. Inline functions cannot tell an operand array from a sequence
+/// that holds an address, so a handler may only pass its operand arrays to parameters that are not used as values.
+fn validate_operand_array_uses(
+    filename: &str,
+    inline_functions: &[InlineFunction],
+    handlers: &[Handler],
+) -> Result<(), Diagnostic> {
+    // Visits every use of a variable as a value, with the call and the argument's index for a call argument.
+    fn for_each_use(statements: &[Statement], visit: &mut impl FnMut(VariableId, Option<(&Call, usize)>, SourceSpan)) {
+        for statement in statements {
+            let mut uses = Vec::new();
+            match &statement.kind {
+                StatementKindIr::Call(_, call) => {
+                    for (argument_index, argument) in call.arguments.iter().enumerate() {
+                        match argument.kind {
+                            ValueKind::Variable(variable) => {
+                                visit(variable, Some((call, argument_index)), statement.span)
+                            }
+                            _ => uses.extend(value_variable_ids(argument)),
+                        }
+                    }
+                }
+                StatementKindIr::MachineAssign { arguments, .. } => {
+                    uses.extend(arguments.iter().flat_map(value_variable_ids));
+                }
+                StatementKindIr::ValueRefinement { value, .. } | StatementKindIr::ValueMatch { value, .. } => {
+                    uses.extend(value_variable_ids(value));
+                }
+                StatementKindIr::ScalarMatch { value, arms, .. } => {
+                    uses.extend(value_variable_ids(value));
+                    for arm in arms {
+                        add_scalar_pattern_variables(&mut uses, &arm.pattern);
+                    }
+                }
+                StatementKindIr::Assert(condition)
+                | StatementKindIr::Guard { condition, .. }
+                | StatementKindIr::If { condition, .. }
+                | StatementKindIr::While { condition, .. } => {
+                    uses.extend(condition_uses_and_defs(condition).0);
+                }
+                StatementKindIr::Continuation { .. } => {}
+            }
+            for variable in uses {
+                visit(variable, None, statement.span);
+            }
+            statement.kind.for_each_nested_body(|body| for_each_use(body, visit));
+        }
+    }
+    fn takes_address(call: &Call) -> bool {
+        call.target == CallTarget::Intrinsic(Intrinsic::Address(AddressOperation::BytecodeField))
+    }
+
+    // The sequence parameters that an inline function uses as values, directly or through the inline functions
+    // that it passes them to.
+    let mut used_as_value = HashSet::default();
+    let mut forwards = Vec::new();
+    for (function_index, function) in inline_functions.iter().enumerate() {
+        // NB: The arguments of a call leave out the parameters that the return value becomes.
+        let parameter_indices = function
+            .parameters
+            .iter()
+            .filter(|parameter| !function.body.variables[**parameter].name.starts_with("__return_value"))
+            .enumerate()
+            .filter(|(_, parameter)| matches!(function.body.variables[**parameter].ty, Type::Sequence(_)))
+            .map(|(index, parameter)| (*parameter, index))
+            .collect::<HashMap<_, _>>();
+        for_each_use(&function.body.statements, &mut |variable, argument, _| {
+            let Some(&parameter_index) = parameter_indices.get(&variable) else {
+                return;
+            };
+            match argument {
+                Some((call, argument_index)) => match call.target {
+                    CallTarget::InlineFunction(callee) => {
+                        forwards.push(((function_index, parameter_index), (callee.index(), argument_index)));
+                    }
+                    _ if takes_address(call) => {}
+                    _ => {
+                        used_as_value.insert((function_index, parameter_index));
+                    }
+                },
+                None => {
+                    used_as_value.insert((function_index, parameter_index));
+                }
+            }
+        });
+    }
+    loop {
+        let before = used_as_value.len();
+        for (parameter, forwarded_to) in &forwards {
+            if used_as_value.contains(forwarded_to) {
+                used_as_value.insert(*parameter);
+            }
+        }
+        if used_as_value.len() == before {
+            break;
+        }
+    }
+
+    for handler in handlers {
+        let body = &handler.body;
+        let mut error = None;
+        for_each_use(&body.statements, &mut |variable, argument, span| {
+            if error.is_some()
+                || !body.bytecode_fields.contains(&variable)
+                || !matches!(body.variables[variable].ty, Type::Sequence(_))
+            {
+                return;
+            }
+            let name = &body.variables[variable].name;
+            let value_use_error = || {
+                Diagnostic::new(
+                    filename,
+                    span,
+                    format!(
+                        "the operand array '{name}' as a value is the field's offset; use '&{name}' for its address"
+                    ),
+                )
+            };
+            let Some((call, argument_index)) = argument else {
+                error = Some(value_use_error());
+                return;
+            };
+            match call.target {
+                CallTarget::InlineFunction(callee) if used_as_value.contains(&(callee.index(), argument_index)) => {
+                    let callee = &inline_functions[callee.index()].name;
+                    error = Some(Diagnostic::new(
+                        filename,
+                        span,
+                        format!(
+                            "'{callee}' uses its parameter for the operand array '{name}' as a value, which is the field's offset; it has to take the address with '&'"
+                        ),
+                    ));
+                }
+                CallTarget::InlineFunction(_) => {}
+                _ if takes_address(call) => {}
+                _ => error = Some(value_use_error()),
+            }
+        });
+        if let Some(error) = error {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 struct InlineCallSite {
@@ -3427,6 +3641,8 @@ pub(crate) fn check_with_layouts(
                 offset: field.offset,
                 nonnull: field.nonnull,
                 embedded: field.embedded,
+                cell_pointer: field.cell_pointer,
+                compressed: field.compressed,
                 pair,
                 pinned_base: field.pinned_base.clone(),
                 pinned_offset: field.pinned_offset,
@@ -3587,6 +3803,7 @@ pub(crate) fn check_with_layouts(
         }
     }
     validate_inline_call_graph(filename, &inline_functions)?;
+    validate_operand_array_uses(filename, &inline_functions, &handlers)?;
     Ok(Program {
         inline_functions,
         handlers,
@@ -3693,7 +3910,9 @@ fn statement_uses_and_defs(statement: &Statement) -> (Vec<VariableId>, Vec<Varia
             normalize_variables(&mut uses);
             (uses, Vec::new())
         }
-        StatementKindIr::Guard { condition, .. } => condition_uses_and_defs(condition),
+        StatementKindIr::Guard { condition, .. } | StatementKindIr::Assert(condition) => {
+            condition_uses_and_defs(condition)
+        }
     }
 }
 
@@ -3745,6 +3964,7 @@ pub(crate) fn condition_uses_and_defs(condition: &Condition) -> (Vec<VariableId>
         Condition::LogicalNot(condition) => condition_uses_and_defs(condition),
         Condition::ScalarEquality { lhs, rhs, .. } => (direct_value_variables([lhs, rhs]), Vec::new()),
         Condition::ScalarRelational { lhs, rhs, .. } => (direct_value_variables([lhs, rhs]), Vec::new()),
+        Condition::FloatComparison { lhs, rhs, .. } => (direct_value_variables([lhs, rhs]), Vec::new()),
         Condition::BitTest { value, mask, .. } => (direct_value_variables([value, mask]), Vec::new()),
         Condition::ValueTag {
             value, tag, source_tag, ..
@@ -3809,6 +4029,167 @@ mod tests {
         };
     }
 
+    rejects!(
+        rejects_assertions_without_a_condition,
+        "handler Bad() { assert(); dispatch_next; }",
+        "assert expects one condition"
+    );
+
+    rejects!(
+        rejects_assertions_with_multiple_conditions,
+        "handler Bad() { assert(true, false); dispatch_next; }",
+        "assert expects one condition"
+    );
+
+    rejects!(
+        rejects_legacy_assertion_intrinsics,
+        "handler Bad(value: i32) { assert_nonzero(value); dispatch_next; }",
+        "unknown operation 'assert_nonzero'"
+    );
+
+    rejects!(
+        rejects_assignment_to_immutable_binding,
+        "handler Bad(value: i32) { let binding = value; binding = 1; dispatch_next; }",
+        "cannot assign to immutable binding 'binding'"
+    );
+
+    rejects!(
+        rejects_output_through_immutable_binding,
+        r#"
+inline fn initialize(value: out i32) {
+    value = 1;
+}
+handler Bad() {
+    let value: i32 = 0;
+    initialize(value);
+    dispatch_next;
+}
+"#,
+        "cannot assign to immutable binding 'value'"
+    );
+
+    rejects!(
+        rejects_initialization_through_immutable_output_binding,
+        r#"
+inline fn initialize(value: out i32) {
+    value = 1;
+}
+handler Bad() {
+    let value: i32;
+    initialize(value);
+    dispatch_next;
+}
+"#,
+        "cannot assign to immutable binding 'value'"
+    );
+
+    rejects!(
+        rejects_inout_through_immutable_binding,
+        r#"
+inline fn increment(value: inout i32) {
+    value = value + 1;
+}
+handler Bad() {
+    let value: i32 = 0;
+    increment(value);
+    dispatch_next;
+}
+"#,
+        "cannot assign to immutable binding 'value'"
+    );
+
+    rejects!(
+        rejects_uninitialized_mutable_inout_binding,
+        r#"
+inline fn increment(value: inout i32) {
+    value = value + 1;
+}
+handler Bad() {
+    let mut value: i32;
+    increment(value);
+    dispatch_next;
+}
+"#,
+        "binding 'value' is read before it is initialized"
+    );
+
+    accepts!(
+        accepts_initialization_through_mutable_output_binding,
+        r#"
+inline fn initialize(value: out i32) {
+    value = 1;
+}
+handler Good() {
+    let mut value: i32;
+    initialize(value);
+    assert(value != 0);
+    dispatch_next;
+}
+"#
+    );
+
+    accepts!(
+        accepts_inout_through_mutable_binding,
+        r#"
+inline fn increment(value: inout i32) {
+    value = value + 1;
+}
+handler Good() {
+    let mut value: i32 = 1;
+    increment(value);
+    assert(value != 0);
+    dispatch_next;
+}
+"#
+    );
+
+    accepts!(
+        accepts_assignment_to_mutable_binding,
+        "handler Good(value: i32) { let mut binding = value; binding = 1; dispatch_next; }"
+    );
+
+    accepts!(
+        accepts_single_initialization_of_immutable_binding,
+        "handler Good(value: i32) { let binding: i32; binding = value; assert(binding != 0); dispatch_next; }"
+    );
+
+    rejects!(
+        rejects_reinitialization_of_immutable_binding,
+        "handler Bad(value: i32) { let binding: i32; binding = value; binding = 1; dispatch_next; }",
+        "cannot assign to immutable binding 'binding'"
+    );
+
+    rejects!(
+        rejects_assignment_to_immutable_pattern_binding,
+        r#"
+handler Bad(value: Value) {
+    match value {
+        Value<i32>(integer) => {
+            integer = 1;
+            dispatch_next;
+        },
+        _ => { dispatch_next; },
+    }
+}
+"#,
+        "cannot assign to immutable binding 'integer'"
+    );
+
+    accepts!(
+        accepts_assignment_to_mutable_pattern_binding,
+        r#"
+handler Good(value: Value) {
+    match value {
+        Value<i32>(mut integer) => {
+            integer = 1;
+            dispatch_next;
+        },
+        _ => { dispatch_next; },
+    }
+}
+"#
+    );
+
     #[test]
     fn keeps_int32_refinement_in_typed_ir() {
         let program = check_source(
@@ -3866,7 +4247,7 @@ handler Read(src: in Operand) {
         let program = check_source(
             r#"
 inline fn apply(value: i32, operation: BinaryOperation<i32>) {
-    let result = value;
+    let mut result = value;
     operation(result, 1);
     dispatch_next;
 }
@@ -3998,7 +4379,7 @@ handler Dispatch(value: Value) {
         let program = check_source(
             r#"
 handler Add(lhs: i32, rhs: i32) {
-    let dst = box_i32(lhs);
+    let mut dst = box_i32(lhs);
     guard let sum = checked_add(lhs, rhs) else @cold {
         dst = box_i32(lhs);
         dispatch_next;
@@ -4076,7 +4457,7 @@ handler Check(value: i32) {
 handler Add() {
     let number: f64;
     if true {
-        let integer: i32;
+        let mut integer: i32;
         mov(integer, 0);
         let inner_number = to_f64(integer);
     }
@@ -4132,7 +4513,7 @@ inline fn bad(value: in Value) {
     #[test]
     fn rejects_field_assignment_through_in_parameter() {
         let layouts = crate::frontend::layout::LayoutDatabase::parse(
-            "const PROGRAM_COUNTER = 0\nfield ExecutionContext.program_counter u32 PROGRAM_COUNTER nullable\n",
+            "const PROGRAM_COUNTER = 0\nfield ExecutionContext.program_counter u32 PROGRAM_COUNTER nullable scalar\n",
         )
         .unwrap();
         let ast = parser::parse(
@@ -4156,7 +4537,7 @@ inline fn bad(frame: in ExecutionContext) {
     #[test]
     fn accepts_boolean_literals() {
         let layouts = crate::frontend::layout::LayoutDatabase::parse(
-            "const YIELD_IS_AWAIT = 0\nfield ExecutionContext.yield_is_await bool YIELD_IS_AWAIT nullable\n",
+            "const YIELD_IS_AWAIT = 0\nfield ExecutionContext.yield_is_await bool YIELD_IS_AWAIT nullable scalar\n",
         )
         .unwrap();
         let ast = parser::parse(
@@ -4177,9 +4558,10 @@ handler Initialize(address: u64) {
 
     #[test]
     fn rejects_definitely_null_binding_store_to_nonnull_field() {
-        let layouts =
-            crate::frontend::layout::LayoutDatabase::parse("const SHAPE = 0\nfield Object.shape Shape SHAPE nonnull\n")
-                .unwrap();
+        let layouts = crate::frontend::layout::LayoutDatabase::parse(
+            "const SHAPE = 0\nfield Object.shape Shape SHAPE nonnull cell\n",
+        )
+        .unwrap();
         let ast = parser::parse(
             "test.flap",
             r#"
@@ -4205,9 +4587,10 @@ handler StoreNull(address: u64) {
 
     #[test]
     fn rejects_null_binding_store_after_conditional_assignment() {
-        let layouts =
-            crate::frontend::layout::LayoutDatabase::parse("const SHAPE = 0\nfield Object.shape Shape SHAPE nonnull\n")
-                .unwrap();
+        let layouts = crate::frontend::layout::LayoutDatabase::parse(
+            "const SHAPE = 0\nfield Object.shape Shape SHAPE nonnull cell\n",
+        )
+        .unwrap();
         let ast = parser::parse(
             "test.flap",
             r#"
@@ -4237,15 +4620,16 @@ handler StoreNull(address: u64, flag: u32) {
 
     #[test]
     fn accepts_reassigned_null_binding_store_to_nonnull_field() {
-        let layouts =
-            crate::frontend::layout::LayoutDatabase::parse("const SHAPE = 0\nfield Object.shape Shape SHAPE nonnull\n")
-                .unwrap();
+        let layouts = crate::frontend::layout::LayoutDatabase::parse(
+            "const SHAPE = 0\nfield Object.shape Shape SHAPE nonnull cell\n",
+        )
+        .unwrap();
         let ast = parser::parse(
             "test.flap",
             r#"
 handler StoreShape(address: u64) {
     let object: Object = alias(address);
-    let shape: Shape = null;
+    let mut shape: Shape = null;
     shape = object.shape;
     object.shape = shape;
     dispatch_next;
@@ -4260,7 +4644,7 @@ handler StoreShape(address: u64) {
     #[test]
     fn does_not_apply_pointer_nonzero_checks_to_byte_fields() {
         let layouts = crate::frontend::layout::LayoutDatabase::parse(
-            "const FLAG = 0\nfield ExecutionContext.flag bool FLAG nonnull\n",
+            "const FLAG = 0\nfield ExecutionContext.flag bool FLAG nonnull scalar\n",
         )
         .unwrap();
         let ast = parser::parse(
@@ -4269,7 +4653,7 @@ handler StoreShape(address: u64) {
 handler Read(address: u64) {
     let frame: ExecutionContext = alias(address);
     let flag = frame.flag;
-    assert_nonzero(flag);
+    assert(flag != 0);
     dispatch_next;
 }
 "#,
@@ -4295,11 +4679,102 @@ handler Read(address: u64) {
         );
     }
 
+    #[test]
+    fn routes_cell_pointer_fields_through_cell_pointer_loads() {
+        let layouts = crate::frontend::layout::LayoutDatabase::parse(
+            "const SHAPE = 0\nfield Object.shape Shape SHAPE nonnull cell\n",
+        )
+        .unwrap();
+        let ast = parser::parse(
+            "test.flap",
+            r#"
+handler Read(address: u64) {
+    let object: Object = alias(address);
+    let shape = object.shape;
+    assert(shape != 0);
+    dispatch_next;
+}
+"#,
+        )
+        .unwrap();
+        let program = check_with_layouts("test.flap", &ast, layouts.fields()).unwrap();
+        let field_access = program.handlers[0]
+            .body
+            .statements
+            .iter()
+            .find_map(|statement| match &statement.kind {
+                StatementKindIr::Call(_, call) => call.field_access(),
+                _ => None,
+            })
+            .unwrap();
+
+        assert_eq!(field_access.kind, FieldAccessKind::LoadCellPointer { nonzero: true });
+    }
+
+    #[test]
+    fn routes_compressed_cell_pointer_fields_through_compressed_loads() {
+        let layouts = crate::frontend::layout::LayoutDatabase::parse(
+            "const OUTER = 16\nfield Environment.outer Environment OUTER nullable compressed\n",
+        )
+        .unwrap();
+        let ast = parser::parse(
+            "test.flap",
+            r#"
+handler Read(address: u64) {
+    let environment: Environment = alias(address);
+    let outer = environment.outer;
+    assert(outer != 0);
+    dispatch_next;
+}
+"#,
+        )
+        .unwrap();
+        let program = check_with_layouts("test.flap", &ast, layouts.fields()).unwrap();
+        let field_access = program.handlers[0]
+            .body
+            .statements
+            .iter()
+            .find_map(|statement| match &statement.kind {
+                StatementKindIr::Call(_, call) => call.field_access(),
+                _ => None,
+            })
+            .unwrap();
+
+        assert_eq!(
+            field_access.kind,
+            FieldAccessKind::LoadCompressedCellPointer { nonzero: false }
+        );
+    }
+
+    #[test]
+    fn rejects_stores_to_compressed_cell_pointer_fields() {
+        let layouts = crate::frontend::layout::LayoutDatabase::parse(
+            "const OUTER = 16\nfield Environment.outer Environment OUTER nullable compressed\n",
+        )
+        .unwrap();
+        let ast = parser::parse(
+            "test.flap",
+            r#"
+handler Write(address: u64) {
+    let environment: Environment = alias(address);
+    environment.outer = environment;
+    dispatch_next;
+}
+"#,
+        )
+        .unwrap();
+        let error = check_with_layouts("test.flap", &ast, layouts.fields()).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot store compressed cell pointer field"),
+            "{error}"
+        );
+    }
+
     accepts!(
         explicitly_widens_refined_values,
         r#"
 inline fn box(object: Object) -> Value<Object> {
-    let value: Value<Object>;
+    let mut value: Value<Object>;
     mov(value, object);
     value
 }
@@ -4341,7 +4816,7 @@ handler Box(dst: out Operand, value: bool) {
         rejects_aliasing_conditionally_assigned_integer_literals_to_pointer_types,
         r#"
 handler Bad(address: u64, flag: u32) {
-    let raw: u64 = 1;
+    let mut raw: u64 = 1;
     if load(flag) == 0 {
         raw = address;
     } else {
@@ -4357,10 +4832,10 @@ handler Bad(address: u64, flag: u32) {
         accepts_aliasing_reassigned_integer_variables_to_pointer_types,
         r#"
 handler Good(address: u64) {
-    let raw: u64 = 1;
+    let mut raw: u64 = 1;
     raw = address;
     let object: Object = alias(raw);
-    assert_nonzero(object);
+    assert(object != 0);
     dispatch_next;
 }
 "#
@@ -4372,7 +4847,7 @@ handler Good(address: u64) {
 handler FrameSize(slot_count: u32) {
     let wide_slot_count: u64 = alias(slot_count);
     let bytes = wide_slot_count * 8 + 120;
-    assert_nonzero(bytes);
+    assert(bytes != 0);
     dispatch_next;
 }
 "#
@@ -4382,7 +4857,7 @@ handler FrameSize(slot_count: u32) {
         checks_value_tag_bitwise_arithmetic,
         r#"
 handler Mask(value: Value) {
-    let tag = extract_tag(value);
+    let mut tag = extract_tag(value);
     tag = tag & NAN_BASE_TAG;
     dispatch_next;
 }
@@ -4480,7 +4955,7 @@ inline fn terminal(value: out Value, input: Value, slow: SlowPath) {
         r#"
 handler Jump(target: BytecodeOffset) {
     let take = || {
-        let target_offset: BytecodeOffset;
+        let mut target_offset: BytecodeOffset;
         load_label(target_offset, target);
         goto_handler(target_offset);
     };
@@ -4569,9 +5044,9 @@ inline fn recurse(lhs: inout i32, rhs: i32) {
 }
 
 handler Loop(lhs: i32, rhs: i32) {
-    let value = lhs;
+    let mut value = lhs;
     recurse(value, rhs);
-    assert_nonzero(value);
+    assert(value != 0);
     dispatch_next;
 }
 "#,
@@ -4657,8 +5132,8 @@ handler Bad(value: i32) {
             r#"
 handler Finish(value: i32, other: i32) {
     let finish = |raw: i32| @cold {
-        assert_nonzero(raw);
-        assert_nonzero(other);
+        assert(raw != 0);
+        assert(other != 0);
         dispatch_next;
     };
     goto finish(value);
@@ -4742,7 +5217,7 @@ handler Bad() {
         treats_self_xor_as_initialization,
         r#"
 handler Zero() {
-    let value: u64;
+    let mut value: u64;
     xor(value, value);
     store64([values, 0], value);
     dispatch_next;

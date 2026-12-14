@@ -1,0 +1,7 @@
+initial: "present"/none, "present"/none, "present"/none
+replaced selector: none/"present", none/"present", none/"present"
+one element leaves: none/none, none/"present", none/"present"
+two pseudo kinds: none/"present", "present"/none, "present"/none
+rule removed: none/none, none/none, none/none
+rule inserted: none/none, none/"returned", none/"returned"
+element rejoins: none/"returned", none/"returned", none/"returned"

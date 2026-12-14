@@ -12,7 +12,6 @@
 #include <AK/Vector.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Weak.h>
-#include <LibWeb/ARIA/AriaData.h>
 #include <LibWeb/ARIA/AttributeNames.h>
 #include <LibWeb/ARIA/Roles.h>
 #include <LibWeb/Export.h>
@@ -32,35 +31,28 @@ namespace Web::ARIA {
     __ENUMERATE_ARIA_ATTRIBUTE(aria_labelled_by_elements, aria_labelled_by)     \
     __ENUMERATE_ARIA_ATTRIBUTE(aria_owns_elements, aria_owns)
 
+// OPTIMIZATION: DOM::Element, the only subclass, declares the ARIA attributes, the default semantics and the hooks this
+//               calls, so that this has no virtual functions, and adds no vtable pointer to every element.
 class WEB_API ARIAMixin {
 public:
-    virtual ~ARIAMixin();
-
+    // The value of the given ARIA attribute, falling back to the default ARIA state and property semantics.
 #define __ENUMERATE_ARIA_ATTRIBUTE(name, attribute) \
-    virtual Optional<Utf16String> name() const = 0; \
-    virtual void set_##name(Optional<Utf16String> const&) = 0;
+    Optional<Utf16String> name##_or_default_semantics() const;
     ENUMERATE_ARIA_ATTRIBUTES
 #undef __ENUMERATE_ARIA_ATTRIBUTE
 
-    // https://www.w3.org/TR/html-aria/#docconformance
-    virtual Optional<Role> default_role() const { return {}; }
-
-    virtual DOM::Element& to_element() = 0;
-    virtual DOM::Element const& to_element() const = 0;
+    DOM::Element& to_element();
+    DOM::Element const& to_element() const;
 
     Optional<Role> role_from_role_attribute_value() const;
+    enum class RoleSource : u8 {
+        RoleAttribute,
+        DefaultSemantics,
+    };
+    Optional<Role> role_from_role_value(Optional<Utf16String> const&, RoleSource) const;
     Optional<Role> role_or_default() const;
 
-    // https://www.w3.org/TR/wai-aria-1.2/#tree_exclusion
-    virtual bool exclude_from_accessibility_tree() const = 0;
-
-    // https://www.w3.org/TR/wai-aria-1.2/#tree_inclusion
-    virtual bool include_in_accessibility_tree() const = 0;
-
     bool has_global_aria_attribute() const;
-
-    // https://www.w3.org/TR/wai-aria-1.2/#valuetype_idref
-    Optional<Utf16String> parse_id_reference(Optional<Utf16String> const&) const;
 
     // https://www.w3.org/TR/wai-aria-1.2/#valuetype_idref_list
     Vector<Utf16String> parse_id_reference_list(Optional<Utf16String> const&) const;
@@ -78,22 +70,20 @@ public:
 #undef __ENUMERATE_ARIA_ATTRIBUTE
 
 protected:
-    ARIAMixin();
-
-    void visit_edges(GC::Cell::Visitor&);
-
-    virtual bool id_reference_exists(Utf16View) const = 0;
-
-private:
+    struct RareData {
 #define __ENUMERATE_ARIA_ATTRIBUTE(attribute, referencing_attribute) \
-    GC::Weak<DOM::Element> m_##attribute;
-    ENUMERATE_ARIA_ELEMENT_REFERENCING_ATTRIBUTES
+    GC::Weak<DOM::Element> attribute;
+        ENUMERATE_ARIA_ELEMENT_REFERENCING_ATTRIBUTES
 #undef __ENUMERATE_ARIA_ATTRIBUTE
 
 #define __ENUMERATE_ARIA_ATTRIBUTE(attribute, referencing_attribute) \
-    OwnPtr<Vector<GC::Weak<DOM::Element>>> m_##attribute;
-    ENUMERATE_ARIA_ELEMENT_LIST_REFERENCING_ATTRIBUTES
+    OwnPtr<Vector<GC::Weak<DOM::Element>>> attribute;
+        ENUMERATE_ARIA_ELEMENT_LIST_REFERENCING_ATTRIBUTES
 #undef __ENUMERATE_ARIA_ATTRIBUTE
+    };
+
+    ARIAMixin() = default;
+    ~ARIAMixin() = default;
 };
 
 }

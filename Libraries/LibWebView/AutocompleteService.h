@@ -6,8 +6,10 @@
 
 #pragma once
 
+#include <AK/ConditionVariable.h>
 #include <AK/Function.h>
 #include <AK/HashMap.h>
+#include <AK/Mutex.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
 #include <AK/RefCounted.h>
@@ -15,8 +17,6 @@
 #include <AK/Vector.h>
 #include <LibCore/Forward.h>
 #include <LibDatabase/Forward.h>
-#include <LibSync/ConditionVariable.h>
-#include <LibSync/Mutex.h>
 #include <LibThreading/Thread.h>
 #include <LibWebView/Autocomplete.h>
 #include <LibWebView/Export.h>
@@ -30,6 +30,8 @@ class WEBVIEW_API AutocompleteService {
     AK_MAKE_NONMOVABLE(AutocompleteService);
 
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     using ClientID = u64;
     using OnQueryComplete = Function<void(AutocompleteQueryID, Vector<AutocompleteSuggestion>)>;
 
@@ -39,9 +41,8 @@ public:
     ClientID register_client(OnQueryComplete);
     void unregister_client(ClientID);
 
-    void query(ClientID, AutocompleteQueryID, String, size_t max_suggestions);
+    void query(ClientID, AutocompleteQueryID, String, size_t max_suggestions, Vector<AutocompleteSuggestion> additional_suggestions = {});
     void cancel(ClientID);
-    void update_bookmarks(Vector<AutocompleteBookmark>);
     void record_engagement(OmniboxEngagement);
 
 private:
@@ -60,6 +61,7 @@ private:
         AutocompleteQueryID query_id { 0 };
         String input;
         size_t max_suggestions { 0 };
+        Vector<AutocompleteSuggestion> additional_suggestions;
     };
 
     intptr_t worker_main(Optional<ByteString> history_database_directory);
@@ -70,11 +72,10 @@ private:
     HashMap<ClientID, NonnullRefPtr<Client>> m_clients;
     ClientID m_next_client_id { 0 };
 
-    Sync::Mutex m_worker_mutex;
-    Sync::ConditionVariable m_worker_condition { m_worker_mutex };
+    Mutex m_worker_mutex;
+    ConditionVariable m_worker_condition { m_worker_mutex };
     HashMap<ClientID, Query> m_active_queries;
     Vector<Query> m_pending_queries;
-    Optional<Vector<AutocompleteBookmark>> m_pending_bookmarks;
     Vector<OmniboxEngagement> m_pending_engagements;
     Optional<ClientID> m_running_query_client_id;
     Database::Database* m_interruptible_database { nullptr };

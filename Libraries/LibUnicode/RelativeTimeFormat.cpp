@@ -16,48 +16,6 @@
 
 namespace Unicode {
 
-Optional<TimeUnit> time_unit_from_string(StringView time_unit)
-{
-    if (time_unit == "second"sv)
-        return TimeUnit::Second;
-    if (time_unit == "minute"sv)
-        return TimeUnit::Minute;
-    if (time_unit == "hour"sv)
-        return TimeUnit::Hour;
-    if (time_unit == "day"sv)
-        return TimeUnit::Day;
-    if (time_unit == "week"sv)
-        return TimeUnit::Week;
-    if (time_unit == "month"sv)
-        return TimeUnit::Month;
-    if (time_unit == "quarter"sv)
-        return TimeUnit::Quarter;
-    if (time_unit == "year"sv)
-        return TimeUnit::Year;
-    return {};
-}
-
-Optional<TimeUnit> time_unit_from_string(Utf16View time_unit)
-{
-    if (time_unit == "second"sv)
-        return TimeUnit::Second;
-    if (time_unit == "minute"sv)
-        return TimeUnit::Minute;
-    if (time_unit == "hour"sv)
-        return TimeUnit::Hour;
-    if (time_unit == "day"sv)
-        return TimeUnit::Day;
-    if (time_unit == "week"sv)
-        return TimeUnit::Week;
-    if (time_unit == "month"sv)
-        return TimeUnit::Month;
-    if (time_unit == "quarter"sv)
-        return TimeUnit::Quarter;
-    if (time_unit == "year"sv)
-        return TimeUnit::Year;
-    return {};
-}
-
 Utf16String time_unit_to_string(TimeUnit time_unit)
 {
     switch (time_unit) {
@@ -100,35 +58,6 @@ static constexpr URelativeDateTimeUnit icu_time_unit(TimeUnit unit)
         return URelativeDateTimeUnit::UDAT_REL_UNIT_QUARTER;
     case TimeUnit::Year:
         return URelativeDateTimeUnit::UDAT_REL_UNIT_YEAR;
-    }
-    VERIFY_NOT_REACHED();
-}
-
-NumericDisplay numeric_display_from_string(StringView numeric_display)
-{
-    if (numeric_display == "always"sv)
-        return NumericDisplay::Always;
-    if (numeric_display == "auto"sv)
-        return NumericDisplay::Auto;
-    VERIFY_NOT_REACHED();
-}
-
-NumericDisplay numeric_display_from_string(Utf16View numeric_display)
-{
-    if (numeric_display == "always"sv)
-        return NumericDisplay::Always;
-    if (numeric_display == "auto"sv)
-        return NumericDisplay::Auto;
-    VERIFY_NOT_REACHED();
-}
-
-Utf16String numeric_display_to_string(NumericDisplay numeric_display)
-{
-    switch (numeric_display) {
-    case NumericDisplay::Always:
-        return "always"_utf16;
-    case NumericDisplay::Auto:
-        return "auto"_utf16;
     }
     VERIFY_NOT_REACHED();
 }
@@ -268,16 +197,14 @@ NonnullOwnPtr<RelativeTimeFormat> RelativeTimeFormat::create(Utf16View locale, S
 {
     UErrorCode status = U_ZERO_ERROR;
 
-    auto locale_data = LocaleData::for_locale(locale.bytes());
-    VERIFY(locale_data.has_value());
+    auto& locale_data = LocaleData::for_locale_or_default(locale);
 
-    auto* number_formatter = icu::NumberFormat::createInstance(locale_data->locale(), UNUM_DECIMAL, status);
-    VERIFY(locale_data.has_value());
+    auto* number_formatter = icu::NumberFormat::createInstance(locale_data.locale(), UNUM_DECIMAL, status);
 
     if (number_formatter->getDynamicClassID() == icu::DecimalFormat::getStaticClassID())
         static_cast<icu::DecimalFormat&>(*number_formatter).setMinimumGroupingDigits(UNUM_MINIMUM_GROUPING_DIGITS_AUTO);
 
-    auto formatter = make<icu::RelativeDateTimeFormatter>(locale_data->locale(), number_formatter, icu_relative_date_time_style(style), UDISPCTX_CAPITALIZATION_NONE, status);
+    auto formatter = make<icu::RelativeDateTimeFormatter>(locale_data.locale(), number_formatter, icu_relative_date_time_style(style), UDISPCTX_CAPITALIZATION_NONE, status);
     verify_icu_success(status);
 
     return make<RelativeTimeFormatImpl>(move(formatter));
