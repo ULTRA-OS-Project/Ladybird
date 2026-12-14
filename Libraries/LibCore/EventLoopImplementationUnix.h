@@ -13,7 +13,9 @@
 
 namespace Core {
 
-class EventLoopManagerUnix final : public EventLoopManager {
+// CORE_API: exported so a custom platform EventLoopManager (e.g. the UltraCanvas frontend's)
+// can hold one as a per-worker-thread fallback for threads that can't drive the GUI loop.
+class CORE_API EventLoopManagerUnix final : public EventLoopManager {
 public:
     AK_ALLOC_WITH_KMALLOC;
 

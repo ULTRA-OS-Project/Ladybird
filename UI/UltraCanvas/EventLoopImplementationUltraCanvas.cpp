@@ -96,11 +96,16 @@ EventLoopManagerUltraCanvas::~EventLoopManagerUltraCanvas() = default;
 
 NonnullOwnPtr<Core::EventLoopImplementation> EventLoopManagerUltraCanvas::make_implementation()
 {
+    // Worker threads get a stock Unix loop; only the UI thread drives UltraCanvas.
+    if (!on_main_thread())
+        return m_fallback_manager.make_implementation();
     return EventLoopImplementationUltraCanvas::create(*this);
 }
 
 intptr_t EventLoopManagerUltraCanvas::register_timer(Core::EventReceiver& object, AK::Duration interval, bool should_reload)
 {
+    if (!on_main_thread())
+        return m_fallback_manager.register_timer(object, interval, should_reload);
     auto timer_id = m_app.StartTimer(static_cast<unsigned int>(interval.to_ceiled_milliseconds()), should_reload,
         [weak_object = object.make_weak_ptr(), timer_generation = object.timer_generation()](UltraCanvas::TimerId) {
             auto object = weak_object.strong_ref();
@@ -114,11 +119,17 @@ intptr_t EventLoopManagerUltraCanvas::register_timer(Core::EventReceiver& object
 
 void EventLoopManagerUltraCanvas::unregister_timer(intptr_t timer_id)
 {
+    if (!on_main_thread())
+        return m_fallback_manager.unregister_timer(timer_id);
     m_app.StopTimer(static_cast<UltraCanvas::TimerId>(timer_id));
 }
 
 void EventLoopManagerUltraCanvas::register_notifier(Core::Notifier& notifier)
 {
+    if (!on_main_thread()) {
+        m_fallback_manager.register_notifier(notifier);
+        return;
+    }
     auto type = notifier.type() == Core::Notifier::Type::Write
         ? UltraCanvas::FdWatchType::Write
         : UltraCanvas::FdWatchType::Read;
@@ -137,12 +148,20 @@ void EventLoopManagerUltraCanvas::register_notifier(Core::Notifier& notifier)
 
 void EventLoopManagerUltraCanvas::unregister_notifier(Core::Notifier& notifier)
 {
+    if (!on_main_thread()) {
+        m_fallback_manager.unregister_notifier(notifier);
+        return;
+    }
     if (auto watch_id = m_notifier_watch_ids.take(&notifier); watch_id.has_value())
         m_app.RemoveFdWatch(*watch_id);
 }
 
 void EventLoopManagerUltraCanvas::did_post_event()
 {
+    if (!on_main_thread()) {
+        m_fallback_manager.did_post_event();
+        return;
+    }
     // A Core event was posted (possibly from another thread): wake the UltraCanvas
     // loop and drain the thread event queue on the UI thread.
     m_app.PostToUIThread([] {
@@ -180,6 +199,8 @@ void EventLoopManagerUltraCanvas::unregister_signal(int handler_id)
 #else
 int EventLoopManagerUltraCanvas::register_signal(int signal_number, Function<void(int)> handler)
 {
+    if (!on_main_thread())
+        return m_fallback_manager.register_signal(signal_number, move(handler));
     VERIFY(signal_number != 0);
 
     if (s_signal_pipe[0] < 0) {
@@ -217,6 +238,8 @@ int EventLoopManagerUltraCanvas::register_signal(int signal_number, Function<voi
 
 void EventLoopManagerUltraCanvas::unregister_signal(int handler_id)
 {
+    if (!on_main_thread())
+        return m_fallback_manager.unregister_signal(handler_id);
     VERIFY(handler_id != 0);
     for (auto& entry : s_signal_handlers) {
         auto& handlers = entry.value;

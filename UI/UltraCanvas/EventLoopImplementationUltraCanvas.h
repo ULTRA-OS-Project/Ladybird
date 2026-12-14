@@ -9,8 +9,10 @@
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/ThreadID.h>
 #include <AK/Types.h>
 #include <LibCore/EventLoopImplementation.h>
+#include <LibCore/EventLoopImplementationUnix.h>
 
 // Forward-declared so this header stays free of the UltraCanvas headers (and the
 // <X11/Xlib.h> macros they drag in). The bridge only uses the cross-platform base
@@ -59,6 +61,16 @@ private:
     // Maps each Core::Notifier to the UltraCanvas fd-watch id backing it, so
     // unregister_notifier can tear down the right watch. FdWatchId is u64.
     HashMap<Core::Notifier*, u64> m_notifier_watch_ids;
+
+    // The single UltraCanvas/X11 app loop can only run on its own thread. Other threads that
+    // spin a Core::EventLoop (e.g. LibWebView's FontServiceHost worker) must not drive m_app,
+    // or they would service another thread's IPC connections and trip Connection's
+    // owner-thread VERIFY. Route those threads to a stock Unix manager so each loop services
+    // only its own thread's timers/notifiers (the Qt backend is likewise per-thread). Only the
+    // thread that constructed this manager (the UI thread) uses the UltraCanvas path.
+    Core::EventLoopManagerUnix m_fallback_manager;
+    AK::ThreadID m_main_thread_id { AK::ThreadID::current() };
+    bool on_main_thread() const { return AK::ThreadID::current() == m_main_thread_id; }
 };
 
 class EventLoopImplementationUltraCanvas final : public Core::EventLoopImplementation {
