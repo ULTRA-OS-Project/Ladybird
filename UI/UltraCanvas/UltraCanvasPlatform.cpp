@@ -24,11 +24,14 @@ namespace Ladybird {
 
 // Owns the single UltraCanvas application for the process lifetime. Held here (where
 // the type is complete) rather than in Ladybird::Application, whose TU is X11-free.
-static OwnPtr<UltraCanvas::UltraCanvasApplicationBase> s_ultracanvas_app;
+// A raw pointer rather than OwnPtr/make: UltraCanvasApplication is a vendor type that does
+// not opt into AK's kmalloc allocator tag, so AK::OwnPtr/make would static_assert. It lives
+// for the whole process, so the one-time allocation is intentionally never freed.
+static UltraCanvas::UltraCanvasApplicationBase* s_ultracanvas_app = nullptr;
 
 UltraCanvas::UltraCanvasApplicationBase& create_and_initialize_ultracanvas_application(char const* app_name)
 {
-    s_ultracanvas_app = make<UltraCanvas::UltraCanvasApplication>();
+    s_ultracanvas_app = new UltraCanvas::UltraCanvasApplication();
     s_ultracanvas_app->Initialize(app_name);
     return *s_ultracanvas_app;
 }

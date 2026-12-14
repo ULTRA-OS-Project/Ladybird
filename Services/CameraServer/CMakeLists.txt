@@ -46,7 +46,11 @@ if (APPLE)
     target_compile_definitions(cameraserverservice PRIVATE CAMERASERVER_PLATFORM_BACKEND=1)
     target_link_libraries(cameraserverservice PRIVATE "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo" "-framework Foundation")
 elseif (NOT WIN32)
-    if (LINUX AND NOT ANDROID)
+    # Upstream requires PipeWire for the Linux camera backend. The UltraCanvas fork ships a
+    # feature-trimmed browser without camera support, so treat it as optional there to avoid a
+    # hard dependency on libpipewire-0.3-dev (install it for a real camera backend). The default
+    # (Qt) Linux build keeps the upstream REQUIRED guarantee.
+    if (LINUX AND NOT ANDROID AND NOT LADYBIRD_GUI_FRAMEWORK STREQUAL "UltraCanvas")
         pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
     else()
         pkg_check_modules(PIPEWIRE IMPORTED_TARGET libpipewire-0.3)

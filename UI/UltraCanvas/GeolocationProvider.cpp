@@ -17,6 +17,8 @@ namespace Ladybird {
 // return actual coordinates.
 class GeolocationProviderStub final : public Core::GeolocationProvider {
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     static ErrorOr<NonnullOwnPtr<GeolocationProvider>> create()
     {
         return adopt_nonnull_own_or_enomem(new (nothrow) GeolocationProviderStub);

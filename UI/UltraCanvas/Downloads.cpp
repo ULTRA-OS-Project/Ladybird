@@ -117,7 +117,7 @@ namespace {
 class BridgeDownloadObserver final : public WebView::FileDownloaderObserver {
     virtual void download_added(WebView::FileDownloader::Download const&) override { notify(); }
     virtual void download_updated(WebView::FileDownloader::Download const&) override { notify(); }
-    virtual void download_removed(u64) override { notify(); }
+    virtual void download_removed(u64, WebView::IsPrivate) override { notify(); }
 
     static void notify()
     {

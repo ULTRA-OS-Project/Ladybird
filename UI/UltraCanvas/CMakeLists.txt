@@ -84,6 +84,7 @@ add_executable(ladybird main.cpp)
 target_sources(ladybird PRIVATE
     Application.cpp
     Autocomplete.cpp
+    BookmarkStore.cpp
     Bookmarks.cpp
     DevTools.cpp
     Downloads.cpp
@@ -95,6 +96,29 @@ target_sources(ladybird PRIVATE
     BrowserWindow.cpp
 )
 target_link_libraries(ladybird PRIVATE UltraCanvas)
+# BookmarkStore.cpp uses FileSystem::exists() (the bookmark store moved into the frontend upstream),
+# so link LibFileSystem explicitly as the Qt frontend does.
+target_link_libraries(ladybird PRIVATE LibFileSystem)
+# WebContentView.cpp (the in-process ViewImplementation) transitively includes LibGC's HeapRegion.h,
+# whose inline heap_region_base_copy registration emits a reference to
+# GC::HeapRegionBaseCopyRegistration (defined in LibGC). liblagom-webview does not re-export it, so
+# link LibGC directly to resolve it.
+target_link_libraries(ladybird PRIVATE LibGC)
+
+# ENVIRONMENT (not a code change): the locally-installed /usr/local libvips used as UltraCanvas's
+# raster image loader was built against the system libpng16 and references its APNG-write symbols
+# (png_write_frame_head/tail, png_set_acTL @PNG16_0). The vcpkg libpng16 pulled in via liblagom-gfx
+# lacks those symbols, so the final link fails with undefined references out of libvips. The system
+# libpng16 is a superset (it carries those symbols plus the base ones), so add it to the executable's
+# link closure to resolve the vips references. If the toolchain ever supplies a vips built against
+# vcpkg's APNG-less libpng, this can be dropped.
+if (UNIX AND NOT APPLE)
+    find_library(SYSTEM_LIBPNG16 NAMES png16 libpng16.so.16
+        PATHS /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu NO_DEFAULT_PATH)
+    if (SYSTEM_LIBPNG16)
+        target_link_libraries(ladybird PRIVATE ${SYSTEM_LIBPNG16})
+    endif()
+endif()
 
 target_compile_definitions(ladybird PRIVATE
     LADYBIRD_VERSION="${LADYBIRD_VERSION}"

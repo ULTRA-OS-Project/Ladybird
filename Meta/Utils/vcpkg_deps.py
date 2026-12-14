@@ -459,7 +459,15 @@ def run_node(arguments: argparse.Namespace):
 
     # This token is the node's own job; the make and ninja under vcpkg take any more from the pool as jobserver clients.
     own_token = os.read(fifo_fd, 1)
-    environment["MAKEFLAGS"] = f" --jobserver-auth=fifo:{token_fifo}"
+    # GNU Make only understands a fifo jobserver from 4.4 on; older make (e.g. 4.3 on Ubuntu 22.04) aborts with
+    # "invalid --jobserver-auth string 'fifo:...'" instead of ignoring it. When the make that ports will run is too old
+    # (and jobserver_make_directory found no newer one to shim onto PATH), leave MAKEFLAGS unset so those ports build
+    # outside the pool, capped by VCPKG_MAX_CONCURRENCY below, rather than failing outright.
+    node_make = shutil.which("make")
+    if node_make and make_takes_jobserver_fifo(node_make):
+        environment["MAKEFLAGS"] = f" --jobserver-auth=fifo:{token_fifo}"
+    else:
+        environment.pop("MAKEFLAGS", None)
     environment["VCPKG_MAX_CONCURRENCY"] = str(UNPOOLED_JOBS)
 
     log_path = node_dir / "build.log"

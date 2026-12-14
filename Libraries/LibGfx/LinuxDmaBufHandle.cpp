@@ -13,6 +13,11 @@
 
 #ifdef USE_VULKAN_DMABUF_IMAGES
 #    include <libdrm/drm_fourcc.h>
+// Older libdrm headers (e.g. Ubuntu 22.04's libdrm 2.4.113) lack this accessor macro; provide the
+// canonical definition so the dma-buf modifier helpers build without requiring a newer libdrm-dev.
+#    ifndef fourcc_mod_get_vendor
+#        define fourcc_mod_get_vendor(modifier) (((modifier) >> 56) & 0xff)
+#    endif
 #endif
 
 namespace AK {

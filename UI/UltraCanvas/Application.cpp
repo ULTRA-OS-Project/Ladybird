@@ -13,8 +13,8 @@
 #include <LibCore/Process.h>
 #include <LibCore/StandardPaths.h>
 #include <LibURL/URL.h>
-#include <LibWeb/Clipboard/SystemClipboard.h>
-#include <LibWeb/HTML/ActivateTab.h>
+#include <LibWebCommon/Clipboard/SystemClipboard.h>
+#include <LibWebCommon/HTML/ActivateTab.h>
 #include <LibWebView/FileDownloader.h>
 #include <LibWebView/ViewImplementation.h>
 
@@ -91,18 +91,19 @@ Core::EventLoop& Application::create_platform_event_loop()
     return event_loop;
 }
 
-Optional<ByteString> Application::ask_user_for_download_path(ByteString const& file) const
+NonnullRefPtr<Core::Promise<ByteString>> Application::ask_user_for_download_path(ByteString const& file) const
 {
     // "Download Linked File As…": prompt with a blocking native Save dialog, seeded with the
-    // downloads directory and the suggested filename. An empty result means the user cancelled,
-    // so return {} to cancel the download (path_for_downloaded_file maps that to ECANCELED).
+    // downloads directory and the suggested filename. The dialog is synchronous, so resolve the
+    // promise right away; an empty result means the user cancelled, which rejects with ECANCELED
+    // (the engine maps a rejected promise to a cancelled download).
     auto downloads_dir = Core::StandardPaths::downloads_directory();
     auto chosen = show_save_file_dialog("Save File",
         std::string { downloads_dir.characters(), downloads_dir.length() },
         std::string { file.characters(), file.length() });
     if (chosen.empty())
-        return {};
-    return ByteString { chosen.c_str(), chosen.length() };
+        return Core::Promise<ByteString>::rejected(Error::from_errno(ECANCELED));
+    return Core::Promise<ByteString>::resolved(ByteString { chosen.c_str(), chosen.length() });
 }
 
 void Application::display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const
@@ -120,55 +121,11 @@ void Application::display_error_dialog(StringView error_message) const
     show_alert_dialog(to_std(error_message), [] { });
 }
 
-void Application::open_download(WebView::FileDownloader::Download const& download) const
-{
-    open_with_default_app(download.destination.string());
-}
-
-void Application::show_download_in_folder(WebView::FileDownloader::Download const& download) const
-{
-    open_with_default_app(ByteString { download.destination.dirname() });
-}
-
 Optional<WebView::ViewImplementation&> Application::active_web_view() const
 {
     if (m_active_view)
         return *m_active_view;
     return {};
-}
-
-NonnullRefPtr<Application::AddBookmarkPromise> Application::display_add_bookmark_dialog(Optional<String const&> target_folder_id) const
-{
-    // Ctrl+D: prompt for the bookmark name (pre-filled with the page title), then resolve with
-    // the active page's URL + favicon. Rejecting on cancel leaves the page un-bookmarked.
-    auto promise = AddBookmarkPromise::construct();
-    auto view = active_web_view();
-    if (!view.has_value()) {
-        promise->reject(Error::from_string_literal("No active view to bookmark"));
-        return promise;
-    }
-
-    auto url = view->url();
-    auto favicon = view->favicon_base64_png();
-    auto default_title = view->title().to_utf8();
-    auto folder = target_folder_id.map([](auto& id) { return String { id }; });
-
-    show_prompt_dialog("Bookmark name:", to_std(default_title.bytes_as_string_view()),
-        [promise, url = move(url), favicon = move(favicon), folder = move(folder)](bool accepted, std::string const& text) mutable {
-            if (!accepted) {
-                promise->reject(Error::from_string_literal("Add bookmark cancelled"));
-                return;
-            }
-            AddBookmarkDialogResult result;
-            result.bookmark.url = move(url);
-            result.bookmark.favicon_base64_png = move(favicon);
-            if (!text.empty())
-                result.bookmark.title = MUST(String::from_utf8(StringView { text.data(), text.length() }));
-            result.target_folder_id = move(folder);
-            promise->resolve(move(result));
-        });
-
-    return promise;
 }
 
 Utf16String Application::clipboard_text(ClipboardType type) const
@@ -195,16 +152,20 @@ void Application::insert_clipboard_item(Web::Clipboard::SystemClipboardItem item
     // insert_clipboard_entry). Mirror any text/plain representation to the system clipboard so
     // it can be pasted into other applications, and keep the base's in-memory store so richer
     // representations (e.g. an image copy) still round-trip within the browser.
+    // Upstream renamed the representation's mime-type field (mime_type -> name) and changed its
+    // payload from a ByteString to a Variant<ByteString, SelectedFile>. Only the ByteString
+    // alternative (text/plain carries one) can be mirrored as system clipboard text.
     for (auto const& representation : item.system_clipboard_representations) {
-        if (representation.mime_type == "text/plain"sv) {
-            UltraCanvas::SetClipboardText(std::string { representation.data.characters(), representation.data.length() });
+        if (representation.name == "text/plain"sv && representation.data.has<ByteString>()) {
+            auto const& data = representation.data.get<ByteString>();
+            UltraCanvas::SetClipboardText(std::string { data.characters(), data.length() });
             break;
         }
     }
     WebView::Application::insert_clipboard_item(move(item));
 }
 
-void Application::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTab activate_tab) const
+void Application::open_url_in_new_tab(URL::URL const& url, Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const*) const
 {
     auto serialized = url.serialize();
     open_url_in_active_window(serialized.bytes_as_string_view(), activate_tab == Web::HTML::ActivateTab::Yes);
@@ -228,7 +189,7 @@ void Application::on_devtools_disabled() const
     notify_devtools_state_changed(false, 0);
 }
 
-Optional<WebView::ViewImplementation&> Application::open_blank_new_tab(Web::HTML::ActivateTab activate_tab) const
+Optional<WebView::ViewImplementation&> Application::open_blank_new_tab(Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const*) const
 {
     // Both callers (View Source, and the base open_url_in_new_tab) navigate the returned view
     // themselves right after, so create the tab WITHOUT loading anything — otherwise an

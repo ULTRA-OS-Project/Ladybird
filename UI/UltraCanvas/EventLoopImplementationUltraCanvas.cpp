@@ -6,6 +6,7 @@
 
 // AK / LibCore first, so their headers are fully parsed before the UltraCanvas
 // headers below pull in <X11/Xlib.h> (whose None/Bool/Status/... macros clash).
+#include <AK/Time.h>
 #include <AK/Vector.h>
 #include <LibCore/Event.h>
 #include <LibCore/EventReceiver.h>
@@ -98,14 +99,14 @@ NonnullOwnPtr<Core::EventLoopImplementation> EventLoopManagerUltraCanvas::make_i
     return EventLoopImplementationUltraCanvas::create(*this);
 }
 
-intptr_t EventLoopManagerUltraCanvas::register_timer(Core::EventReceiver& object, int milliseconds, bool should_reload)
+intptr_t EventLoopManagerUltraCanvas::register_timer(Core::EventReceiver& object, AK::Duration interval, bool should_reload)
 {
-    auto timer_id = m_app.StartTimer(static_cast<unsigned int>(milliseconds), should_reload,
-        [weak_object = object.make_weak_ptr()](UltraCanvas::TimerId) {
+    auto timer_id = m_app.StartTimer(static_cast<unsigned int>(interval.to_ceiled_milliseconds()), should_reload,
+        [weak_object = object.make_weak_ptr(), timer_generation = object.timer_generation()](UltraCanvas::TimerId) {
             auto object = weak_object.strong_ref();
             if (!object)
                 return;
-            Core::TimerEvent event;
+            Core::TimerEvent event { timer_generation };
             object->dispatch_event(event);
         });
     return static_cast<intptr_t>(timer_id);
@@ -131,7 +132,7 @@ void EventLoopManagerUltraCanvas::register_notifier(Core::Notifier& notifier)
         });
 
     m_notifier_watch_ids.set(&notifier, watch_id);
-    notifier.set_owner_thread(pthread_self());
+    notifier.set_owner_thread(AK::ThreadID::current());
 }
 
 void EventLoopManagerUltraCanvas::unregister_notifier(Core::Notifier& notifier)

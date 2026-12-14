@@ -10,8 +10,6 @@
 #include <UI/UltraCanvas/DevTools.h>
 
 #include <AK/String.h>
-#include <LibURL/InternalURLs.h>
-#include <LibWeb/HTML/ActivateTab.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/ViewImplementation.h>
 
@@ -53,7 +51,13 @@ void view_source_active_tab()
 
 void open_task_manager()
 {
-    WebView::Application::the().open_url_in_new_tab(URL::about_processes(), Web::HTML::ActivateTab::Yes);
+    // DROPPED/APPROXIMATED: upstream removed the `about:processes` internal page (it is no longer
+    // in LibURL's ENUMERATE_INTERNAL_URLS) and replaced it with a native process-manager window
+    // (see UI/Qt Application::show_process_manager / ProcessManagerWindow, driven from
+    // WebView::Application::process_manager()). Building that native window for the UltraCanvas
+    // frontend is out of scope for this port, so there is no task manager to open for now. The
+    // bridge symbol is kept (the chrome's Inspect menu still references it) as an intentional
+    // no-op until a native process-manager view is ported.
 }
 
 void set_on_devtools_state_changed(std::function<void(bool enabled, int port)> callback)

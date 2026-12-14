@@ -48,11 +48,21 @@ def main():
     compiler_parser.add_argument("--cxx", required=False, default=default_cxx)
     compiler_parser.add_argument("--jobs", "-j", required=False)
 
+    # Re-introduced by the UltraCanvas fork: upstream removed its pluggable GUI-framework
+    # selection, so this maps to -DLADYBIRD_GUI_FRAMEWORK and is honoured on a fresh configure.
+    gui_parser = argparse.ArgumentParser(add_help=False)
+    gui_parser.add_argument(
+        "--gui",
+        required=False,
+        default=os.environ.get("LADYBIRD_GUI_FRAMEWORK", "Qt"),
+        help="GUI frontend to build: Qt (default) or UltraCanvas",
+    )
+
     target_parser = argparse.ArgumentParser(add_help=False)
     target_parser.add_argument("target", nargs=argparse.OPTIONAL)
 
     build_parser = subparsers.add_parser(
-        "build", help="Compiles the target binaries", parents=[preset_parser, compiler_parser, target_parser]
+        "build", help="Compiles the target binaries", parents=[preset_parser, compiler_parser, gui_parser, target_parser]
     )
     build_parser.add_argument(
         "args", nargs=argparse.REMAINDER, help="Additional arguments passed through to the build system"
@@ -66,7 +76,7 @@ def main():
     )
 
     run_parser = subparsers.add_parser(
-        "run", help="Runs the application on the build host", parents=[preset_parser, compiler_parser, target_parser]
+        "run", help="Runs the application on the build host", parents=[preset_parser, compiler_parser, gui_parser, target_parser]
     )
     run_parser.add_argument(
         "--no-build", action="store_true", help="Run an existing binary without configuring or building"
@@ -78,7 +88,7 @@ def main():
     debug_parser = subparsers.add_parser(
         "debug",
         help="Launches the application on the build host in a gdb or lldb session",
-        parents=[preset_parser, compiler_parser, target_parser],
+        parents=[preset_parser, compiler_parser, gui_parser, target_parser],
     )
     debug_parser.add_argument("--debugger", required=False, default=platform.default_debugger())
     debug_parser.add_argument(
@@ -91,14 +101,14 @@ def main():
     profile_parser = subparsers.add_parser(
         "profile",
         help="Launches the application under callgrind for performance profiling",
-        parents=[preset_parser, compiler_parser, target_parser],
+        parents=[preset_parser, compiler_parser, gui_parser, target_parser],
     )
     profile_parser.add_argument(
         "args", nargs=argparse.REMAINDER, help="Additional arguments passed through to the application"
     )
 
     install_parser = subparsers.add_parser(
-        "install", help="Installs the target binary", parents=[preset_parser, compiler_parser, target_parser]
+        "install", help="Installs the target binary", parents=[preset_parser, compiler_parser, gui_parser, target_parser]
     )
 
     install_parser.add_argument(
@@ -123,7 +133,7 @@ def main():
     rebuild_parser = subparsers.add_parser(
         "rebuild",
         help="Cleans the build environment and compiles the target binaries",
-        parents=[preset_parser, compiler_parser, target_parser],
+        parents=[preset_parser, compiler_parser, gui_parser, target_parser],
     )
     rebuild_parser.add_argument(
         "args", nargs=argparse.REMAINDER, help="Additional arguments passed through to the build system"
@@ -132,7 +142,7 @@ def main():
     addr2line_parser = subparsers.add_parser(
         "addr2line",
         help="Resolves the addresses in the target binary to a file:line",
-        parents=[preset_parser, compiler_parser, target_parser],
+        parents=[preset_parser, compiler_parser, gui_parser, target_parser],
     )
     addr2line_parser.add_argument("--program", required=False, default=platform.default_symbolizer())
     addr2line_parser.add_argument("addresses", nargs=argparse.REMAINDER)
@@ -169,6 +179,9 @@ def main():
         args.target = targets_by_executable_name.get(args.target, args.target)
         if not args.target and args.command not in ("build", "rebuild"):
             args.target = "ladybird"
+
+    if getattr(args, "gui", None):
+        os.environ["LADYBIRD_GUI_FRAMEWORK"] = args.gui
 
     if args.command == "build":
         build_dir = configure_main(platform, args.preset, args.cc, args.cxx, args.jobs)
@@ -259,6 +272,7 @@ def configure_main(platform: Platform, preset: str, cc: str, cxx: str, jobs: Opt
         build_preset_dir,
         f"-DCMAKE_C_COMPILER={cc}",
         f"-DCMAKE_CXX_COMPILER={cxx}",
+        f"-DLADYBIRD_GUI_FRAMEWORK={os.environ.get('LADYBIRD_GUI_FRAMEWORK', 'Qt')}",
     ]
 
     if staged_deps:

@@ -193,7 +193,16 @@ function(create_ladybird_bundle target_name)
     copy_resources_to_build(${resource_base_dir} ${target_name})
 endfunction()
 
-add_subdirectory("Qt")
+# GUI frontend selection. Upstream builds Qt unconditionally; this fork re-introduces a
+# minimal switch (upstream removed its pluggable GUIFramework mechanism) so the UltraCanvas
+# frontend under UI/UltraCanvas can be chosen with -DLADYBIRD_GUI_FRAMEWORK=UltraCanvas
+# (or ./Meta/ladybird.py ... --gui UltraCanvas). Any other value builds the stock Qt frontend.
+set(LADYBIRD_GUI_FRAMEWORK "Qt" CACHE STRING "GUI frontend to build (Qt or UltraCanvas)")
+if (LADYBIRD_GUI_FRAMEWORK STREQUAL "UltraCanvas")
+    add_subdirectory("UltraCanvas")
+else()
+    add_subdirectory("Qt")
+endif()
 
 if (NOT TARGET ladybird)
     message(FATAL_ERROR "UI Framework selection must declare a ladybird target")

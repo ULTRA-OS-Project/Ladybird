@@ -34,6 +34,10 @@ struct BookmarkNode {
 // The current bookmark tree (root items) — a cheap snapshot to rebuild the bar/menu from.
 std::vector<BookmarkNode> get_bookmarks();
 
+// Toggle the bookmark for a page: remove it if the URL is already bookmarked, otherwise add it.
+// Replaces the removed WebView::Application::toggle_bookmark_for_view(). Persisted; observers fire.
+void toggle_bookmark_for_url(std::string const& url, std::string const& title);
+
 // Mutations (persisted; observers fire so the UI refreshes).
 void remove_bookmark(std::string const& id);
 void edit_bookmark(std::string const& id, std::string const& url, std::string const& title);
