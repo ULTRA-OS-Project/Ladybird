@@ -10,17 +10,18 @@
 # Usage:
 #   ./UI/UltraCanvas/package-linux.sh [package-name.zip]
 #   BUILD_DIR=Build/release ./UI/UltraCanvas/package-linux.sh
+#   STRIP_BINARIES=1 ./UI/UltraCanvas/package-linux.sh   # strip debug info from the packaged binaries
 #
 # Produced layout (matches how Ladybird locates things on Linux, see
 # Libraries/LibWebView/Utilities.cpp: resources at <exe>/../share/Lagom, helper services
 # at <exe>/../libexec/; and UltraCanvasConfig.cpp: UI fonts at <exe>/../share/media):
 #   Ladybird/
-#     Ladybird            launcher (sets LD_LIBRARY_PATH -> lib/, then exec bin/Ladybird)
-#     bin/Ladybird        main executable
+#     Ladybird            launcher (sets LD_LIBRARY_PATH -> lib/, then exec bin/ladybird)
+#     bin/ladybird        main executable
 #     libexec/            WebContent RequestServer ImageDecoder WebWorker Compositor
 #     lib/                liblagom-*.so* + every bundled dependency .so (except glibc + GPU/display)
 #     share/Lagom/        Ladybird resources (icons, fonts, themes, ladybird/, about-pages)
-#     share/media/        UltraCanvas UI fonts/icons
+#     share/media/        UltraCanvas UI fonts/icons, plus the port's app icon (media/appicon)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -50,8 +51,17 @@ is_excluded() {
     return 1
 }
 
-if [ ! -x "$BUILD_DIR/bin/Ladybird" ]; then
-    echo "Error: '$BUILD_DIR/bin/Ladybird' not found. Build first (ninja -C Build/release ladybird)," >&2
+# The executable is named `ladybird` since the upstream 2026.50 merge (UI/CMakeLists.txt sets its
+# OUTPUT_NAME so that pgrep finds it along with the helpers); older trees named it `Ladybird`.
+EXE_NAME=""
+for candidate in ladybird Ladybird; do
+    if [ -x "$BUILD_DIR/bin/$candidate" ]; then
+        EXE_NAME="$candidate"
+        break
+    fi
+done
+if [ -z "$EXE_NAME" ]; then
+    echo "Error: '$BUILD_DIR/bin/ladybird' not found. Build first (ninja -C Build/release ladybird)," >&2
     echo "       or set BUILD_DIR to your build directory." >&2
     exit 1
 fi
@@ -63,9 +73,9 @@ rm -rf "$DIST"
 mkdir -p "$DIST"/{bin,libexec,lib,share}
 
 # 1) Main executable. bin/ also holds build-only tools (cranelift-compiler, flapc,
-#    generate_*) that end users don't need, so copy just Ladybird.
+#    generate_*) that end users don't need, so copy just the browser.
 echo "Copying executable..."
-cp "$BUILD_DIR/bin/Ladybird" "$DIST/bin/"
+cp "$BUILD_DIR/bin/$EXE_NAME" "$DIST/bin/"
 
 # 2) Helper services (Ladybird spawns these from <prefix>/libexec/).
 echo "Copying helper services..."
@@ -124,6 +134,16 @@ cp -r "$LAGOM_SRC" "$DIST/share/Lagom"
 #    <exe>/../share/, so stage the toolkit's media tree there (fonts + default icons).
 echo "Copying UltraCanvas media (fonts/icons)..."
 cp -r "$REPO_ROOT/UI/UltraCanvas/UltraCanvasSources/media" "$DIST/share/media"
+# The splash / app icon (the build stages it at bin/share/media/appicon, see UI/UltraCanvas/CMakeLists.txt).
+cp -r "$REPO_ROOT/UI/UltraCanvas/res/appicon" "$DIST/share/media/appicon"
+
+# 6b) Optionally strip debug info and symbol tables the browser does not need at run time. Release
+#     builds still carry some (-g1 in RelWithDebInfo), and every bundled system library has its own.
+if [ "${STRIP_BINARIES:-0}" = "1" ]; then
+    echo "Stripping binaries..."
+    find "$DIST/bin" "$DIST/libexec" "$DIST/lib" -type f \( -name '*.so*' -o -perm -u+x \) -print0 \
+        | xargs -0 -r strip --strip-unneeded 2>/dev/null || true
+fi
 
 # 7) Launcher. Points the dynamic loader at bundled lib/ (child helper processes inherit
 #    LD_LIBRARY_PATH, so they resolve it too), then exec the real exe. Resources are found
@@ -132,8 +152,9 @@ cat > "$DIST/Ladybird" <<'EOF'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
 export LD_LIBRARY_PATH="$HERE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec "$HERE/bin/Ladybird" "$@"
+exec "$HERE/bin/__EXE_NAME__" "$@"
 EOF
+sed -i "s/__EXE_NAME__/$EXE_NAME/" "$DIST/Ladybird"
 chmod +x "$DIST/Ladybird"
 
 # 8) Zip it (store the top-level Ladybird/ folder). -y preserves the lib/ symlinks so the

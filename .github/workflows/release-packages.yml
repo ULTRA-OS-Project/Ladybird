@@ -1,0 +1,527 @@
+name: Release Packages
+
+# Builds Ladybird with this fork's UltraCanvas frontend for Linux (x86_64 and arm64), Windows (x86_64)
+# and macOS (Apple silicon), packs each into a self-contained archive, and on master publishes them as
+# a GitHub release named after the version on line 1 of UI/UltraCanvas/Docs/CHANGELOG.md.
+#
+# Modeled on the UltraCanvas project's .github/workflows/build.yml: one matrix row per platform,
+# the version from the changelog, caches carried across runs, artifacts on every run, and a release
+# job that creates the `v<version>` tag and uploads the packages to it.
+#
+# It replaces the upstream Ladybird workflows, which are disabled in this fork (they need
+# LadybirdBrowser's private Blacksmith runners and CI image), and it is self-contained on purpose:
+# it does not use the composite actions under .github/actions, which upstream changes whenever it
+# changes its own CI, so merging upstream cannot break it. It builds the same way upstream's CI does
+# (`cmake --preset Release`, with vcpkg installing the dependencies during the configure) and installs
+# the Linux toolchain with upstream's own Meta/Docker/ci/install-build-dependencies.sh, so it follows
+# upstream's compiler and dependency changes.
+#
+# Run time: a run with warm caches takes about 30-60 minutes per row. A run that starts cold (no
+# cache yet, or after vcpkg.json changes) first builds every vcpkg dependency from source, which on
+# the free runners can take several hours. The vcpkg binary cache is saved right after the configure
+# step, even if the build fails afterwards or the job runs out of time, so the next run starts from it.
+
+on:
+  # Exactly one build per commit: pushes to master produce the release; pull requests check a change
+  # before it lands.
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Publish the packages as a GitHub release (master only)"
+        type: boolean
+        default: false
+
+# Supersede in-flight runs for the same branch when newer commits arrive. Runs on master are never
+# cancelled: they produce the release.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+permissions:
+  contents: read
+
+env:
+  # Is this run producing release packages, or checking a change? Only master releases: a push to
+  # it, or a dispatch on it with `release` set.
+  RELEASE_BUILD: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || inputs.release == true) }}
+  # Pull requests restore the caches but never save them: a cache saved by a pull request is only
+  # visible to that pull request, and GitHub keeps 10 GB of caches per repository.
+  SAVE_CACHES: ${{ github.event_name != 'pull_request' }}
+
+jobs:
+  build:
+    name: ${{ matrix.os_name }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    # The most a job may run on a GitHub-hosted runner. Only a cold start comes near it.
+    timeout-minutes: 360
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 24.04 is the oldest system upstream Ladybird builds on; building there keeps the
+          # glibc floor of the Linux packages as low as the code allows.
+          - os_name: Linux
+            arch: x86_64
+            runner: ubuntu-24.04
+          - os_name: Linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - os_name: Windows
+            arch: x86_64
+            runner: windows-2025
+          # Named, never macos-latest, so a new runner image (and its Xcode and SDK) arrives by a
+          # change here. The Homebrew libraries the UltraCanvas toolkit links are built for the
+          # runner's macOS, which is therefore also the oldest macOS the package runs on.
+          - os_name: macOS
+            arch: arm64
+            runner: macos-15
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      # ccache, kept inside the workspace so one path works everywhere and actions/cache can name it.
+      # The size is a compromise: four rows of ccache plus their vcpkg caches have to share GitHub's
+      # 10 GB per repository.
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1500M
+      # The runner image reinstalls the compilers each run, so compare them by content, not mtime.
+      CCACHE_COMPILERCHECK: content
+      # Relative to the workspace, so that the same value works in Git-Bash on Windows.
+      VCPKG_CACHE_DIR: Build/caches/vcpkg-binary-cache
+      BUILD_DIR: Build/release
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+
+    steps:
+      # Shallow: nothing here walks the history. The UltraCanvas toolkit is a submodule; actions/checkout
+      # turns its git@github.com: URL into an HTTPS one.
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Extract version from changelog
+        run: |
+          VERSION=$(sed -nE '1s/^#### [0-9-]+ \*([0-9]+(\.[0-9]+)*)\*.*/\1/p' UI/UltraCanvas/Docs/CHANGELOG.md)
+          if [ -z "$VERSION" ]; then
+            echo "::error::could not parse the version from line 1 of UI/UltraCanvas/Docs/CHANGELOG.md (expected '#### YYYY-MM-DD *x.y.z*')"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Ladybird $VERSION"
+
+      # ===== Linux: room, toolchain and libraries =====
+      # The hosted image fills most of its disk with toolchains this build never uses; a cold build
+      # (vcpkg's build trees plus the Ladybird build) needs the room.
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /usr/local/share/powershell \
+            /usr/local/share/chromium /usr/local/julia* /opt/az /opt/microsoft /opt/google /opt/pipx
+          sudo docker image prune --all --force > /dev/null 2>&1 || true
+          df -h /
+
+      # Upstream's own installer, as its release builds use it on Ubuntu 24.04: Clang (the version
+      # Meta/Docker/ci/Dockerfile pins, from apt.llvm.org), GCC 14's libstdc++, CMake from Kitware,
+      # Rust (the toolchain rust-toolchain.toml pins) and the libraries Qt needs to build. It installs
+      # Rust into /opt as root, so hand that over to the runner's user for cargo's downloads.
+      - name: Install Ladybird's build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo --preserve-env=GITHUB_ENV,GITHUB_PATH ./Meta/Docker/ci/install-build-dependencies.sh
+          sudo chown -R "$(id -u):$(id -g)" /opt/rustup /opt/cargo
+          # vcpkg ships no prebuilt tools for arm64 Linux, and refuses to build ports there without this.
+          if [ "$(uname -m)" = aarch64 ]; then
+            echo "VCPKG_FORCE_SYSTEM_BINARIES=1" >> "$GITHUB_ENV"
+          fi
+
+      # The UltraCanvas toolkit's libraries (UltraCanvasSources/UltraCanvas/CMakeLists.txt): cairo,
+      # pango, glib, harfbuzz, fontconfig, freetype, tinyxml2, libvips, X11 and GTK 3.
+      - name: Install UltraCanvas dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            ccache libcairo2-dev libpango1.0-dev libharfbuzz-dev libglib2.0-dev libfreetype-dev \
+            libfontconfig-dev libtinyxml2-dev libvips-dev libfmt-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libgl-dev libgtk-3-dev
+          clang --version
+          cmake --version
+
+      # ===== macOS =====
+      - name: Free disk space (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          df -h /
+          sudo rm -rf "${ANDROID_HOME:-/nonexistent}" ~/Library/Android /Users/runner/.dotnet /usr/local/share/dotnet || true
+          df -h /
+
+      # Xcode 26 or newer is required (Documentation/BuildInstructionsLadybird.md).
+      - name: Select Xcode (macOS)
+        if: runner.os == 'macOS'
+        uses: maxim-lobanov/setup-xcode@v1.7.0
+        with:
+          xcode-version: latest-stable
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          # The runner image pre-taps aws/tap, whose tap-trust warning would print on every brew call.
+          brew untap aws/tap 2>/dev/null || true
+          # Ladybird's build tools (as upstream's .github/actions/setup installs them) ...
+          brew install autoconf autoconf-archive automake bash ccache coreutils libtool nasm ninja pkgconf unzip
+          # ... and the UltraCanvas toolkit's libraries.
+          brew install cairo pango harfbuzz glib freetype fontconfig tinyxml2 vips
+          # vcpkg builds its own OpenSSL; keep Homebrew's from being found in its place.
+          brew unlink openssl@3 || true
+          xcodebuild -version
+          clang --version
+
+      # ===== Windows =====
+      # A Visual Studio developer environment: the Windows SDK, rc.exe and Ninja for clang-cl.
+      - name: Set up the MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install dependencies (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          choco install -y --no-progress ccache
+          where clang-cl
+          clang-cl --version
+          cmake --version
+          ninja --version
+
+      # ===== Shared tooling =====
+      # Linux uses its system Python; ladybird.py and the build's generators need nothing outside the
+      # standard library.
+      - name: Set up Python (macOS, Windows)
+        if: runner.os != 'Linux'
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+
+      # Install the toolchain rust-toolchain.toml pins up front (on Linux the installer above did).
+      - name: Install the Rust toolchain (macOS, Windows)
+        if: runner.os != 'Linux'
+        run: |
+          rustup toolchain install
+          cargo --version
+          rustc --version
+
+      # ===== Caches =====
+      # vcpkg's binary cache: every dependency built once is restored from here instead of rebuilt.
+      # The key is unique per run; the restore takes the newest one saved for the same dependencies
+      # and platform, else for the platform. "Save the vcpkg binary cache" below saves a new one only
+      # when this run added to it.
+      - name: Restore the vcpkg binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: Build/caches/vcpkg-binary-cache
+          key: vcpkg-${{ matrix.os_name }}-${{ matrix.arch }}-${{ hashFiles('vcpkg.json', 'Meta/CMake/vcpkg/**') }}-${{ github.run_id }}
+          restore-keys: |
+            vcpkg-${{ matrix.os_name }}-${{ matrix.arch }}-${{ hashFiles('vcpkg.json', 'Meta/CMake/vcpkg/**') }}-
+            vcpkg-${{ matrix.os_name }}-${{ matrix.arch }}-
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.os_name }}-${{ matrix.arch }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ matrix.os_name }}-${{ matrix.arch }}-
+
+      - name: Record the vcpkg binary cache's contents
+        run: |
+          mkdir -p "$VCPKG_CACHE_DIR"
+          (cd "$VCPKG_CACHE_DIR" && find . -name '*.zip' | sort) > "$RUNNER_TEMP/vcpkg-cache-before.txt"
+          echo "$(wc -l < "$RUNNER_TEMP/vcpkg-cache-before.txt") packages in the restored vcpkg binary cache"
+          ccache -z > /dev/null
+          ccache -s
+
+      # ===== Configure =====
+      # The same as upstream's CI: bootstrap vcpkg with ladybird.py, then `cmake --preset Release`,
+      # during which vcpkg installs (and on a cold cache, builds) every dependency. On top of the
+      # preset:
+      #   LADYBIRD_GUI_FRAMEWORK=UltraCanvas  this fork's frontend (UI/UltraCanvas)
+      #   CMAKE_BUILD_TYPE=Release            no debug info (the preset's RelWithDebInfo adds -g1)
+      #   LADYBIRD_BASELINE_CPU_TARGET=ON     portable code: x86-64-v2 / armv8.2-a / apple-m1, never
+      #                                       -march=native (which would only run on CPUs like the runner's)
+      #   LADYBIRD_ENABLE_UPDATE_CHECK=OFF    the update check and Sparkle look for upstream Ladybird's
+      #   LADYBIRD_ENABLE_SPARKLE=OFF         releases, which are not this fork's
+      #   LADYBIRD_VERSION                    the version from the changelog, for the about page
+      #   LADYBIRD_BUILD_QT=ON (Linux)        the configure requires Qt 6.10 for every GUI build, and
+      #                                       Ubuntu 24.04 has only 6.4 - so vcpkg builds it, as
+      #                                       upstream does for its Ubuntu 24.04 packages
+      - name: Configure (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python3 Meta/ladybird.py vcpkg --preset Release
+          extra=()
+          if [ "${{ matrix.arch }}" = arm64 ]; then
+            extra+=("-DPKG_CONFIG_EXECUTABLE=$(command -v pkg-config)")
+          fi
+          cmake --preset Release -B "$BUILD_DIR" \
+            -DLADYBIRD_GUI_FRAMEWORK=UltraCanvas \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLADYBIRD_BASELINE_CPU_TARGET=ON \
+            -DLADYBIRD_ENABLE_UPDATE_CHECK=OFF \
+            -DLADYBIRD_ENABLE_SPARKLE=OFF \
+            -DLADYBIRD_BUILD_QT=ON \
+            -DENABLE_INSTALL_HEADERS=OFF \
+            "-DLADYBIRD_VERSION=$VERSION" \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            "${extra[@]}"
+
+      - name: Configure (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          python3 Meta/ladybird.py vcpkg --preset Release
+          # Three cores and 7 GB of memory: link one of the big libraries at a time.
+          cmake --preset Release -B "$BUILD_DIR" \
+            -DLADYBIRD_GUI_FRAMEWORK=UltraCanvas \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLADYBIRD_BASELINE_CPU_TARGET=ON \
+            -DLADYBIRD_ENABLE_UPDATE_CHECK=OFF \
+            -DLADYBIRD_ENABLE_SPARKLE=OFF \
+            -DENABLE_INSTALL_HEADERS=OFF \
+            -DLAGOM_LINK_POOL_SIZE=1 \
+            "-DLADYBIRD_VERSION=$VERSION" \
+            "-DCMAKE_C_COMPILER=$(xcrun --find clang)" \
+            "-DCMAKE_CXX_COMPILER=$(xcrun --find clang++)"
+
+      # pwsh, not Git-Bash: Git-Bash's /usr/bin/link would shadow the MSVC tools. The Windows preset
+      # selects clang-cl.
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python Meta/ladybird.py vcpkg --preset Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --preset Release -B "$env:BUILD_DIR" `
+            -DLADYBIRD_GUI_FRAMEWORK=UltraCanvas `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DLADYBIRD_BASELINE_CPU_TARGET=ON `
+            -DLADYBIRD_ENABLE_UPDATE_CHECK=OFF `
+            -DLADYBIRD_ENABLE_SPARKLE=OFF `
+            -DENABLE_INSTALL_HEADERS=OFF `
+            "-DLADYBIRD_VERSION=$env:VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Saved now rather than at the end, so that dependencies built on a cold start are kept even when
+      # the build below fails or the job runs out of time. Before saving, drop the packages this run
+      # did not install (the vcpkg status file lists each installed package's ABI hash, which is the
+      # name of its archive), so that the cache does not grow with every dependency update. A partial
+      # install (failed configure) prunes nothing.
+      - name: Save the vcpkg binary cache
+        if: ${{ always() && env.SAVE_CACHES == 'true' && steps.vcpkg-cache.outcome == 'success' }}
+        id: vcpkg-cache-changed
+        run: |
+          status="$BUILD_DIR/vcpkg_installed/vcpkg/status"
+          if [ -f "$status" ] && [ -f "$BUILD_DIR/build.ninja" ]; then
+            tr -d '\r' < "$status" | awk '/^Abi: / { print $2 }' | sort -u > "$RUNNER_TEMP/vcpkg-used.txt"
+            removed=0
+            while IFS= read -r archive; do
+              if ! grep -qx "$(basename "$archive" .zip)" "$RUNNER_TEMP/vcpkg-used.txt"; then
+                rm -f "$VCPKG_CACHE_DIR/$archive"
+                removed=$((removed + 1))
+              fi
+            done < <(cd "$VCPKG_CACHE_DIR" && find . -name '*.zip')
+            echo "Pruned $removed unused packages from the vcpkg binary cache"
+          fi
+          (cd "$VCPKG_CACHE_DIR" && find . -name '*.zip' | sort) > "$RUNNER_TEMP/vcpkg-cache-after.txt"
+          if cmp -s "$RUNNER_TEMP/vcpkg-cache-before.txt" "$RUNNER_TEMP/vcpkg-cache-after.txt"; then
+            echo "The vcpkg binary cache is unchanged; not saving it."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$(wc -l < "$RUNNER_TEMP/vcpkg-cache-after.txt") packages in the vcpkg binary cache"
+            du -sh "$VCPKG_CACHE_DIR"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload the vcpkg binary cache
+        if: ${{ always() && steps.vcpkg-cache-changed.outputs.changed == 'true' }}
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: Build/caches/vcpkg-binary-cache
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      # vcpkg's build trees are only needed to build the dependencies; give their room to the build.
+      - name: Remove vcpkg's build trees
+        run: |
+          rm -rf Build/vcpkg-release/buildtrees Build/vcpkg-release/packages
+          df -h . || true
+
+      # ===== Build =====
+      # `ladybird` pulls in the helper services (WebContent, RequestServer, ImageDecoder, ...). The
+      # macOS package is assembled by Ladybird's install rules, which also install WebDriver.
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: cmake --build "$BUILD_DIR" --target ladybird
+
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        run: cmake --build "$BUILD_DIR" --target ladybird WebDriver
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake --build "$env:BUILD_DIR" --target ladybird
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: ccache statistics
+        if: always()
+        run: ccache -s || true
+
+      # Also after a failed build or a timeout: the objects compiled so far are the next run's head start.
+      - name: Save ccache
+        if: ${{ always() && env.SAVE_CACHES == 'true' }}
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.os_name }}-${{ matrix.arch }}-${{ github.run_id }}
+
+      # ===== Package =====
+      # A portable folder - launcher, bin/, libexec/, lib/ with every library the browser loads except
+      # glibc and the GPU/display stack, and the resources - zipped.
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          STRIP_BINARIES=1 ./UI/UltraCanvas/package-linux.sh "$PWD/Ladybird-Linux-$VERSION-${{ matrix.arch }}.zip"
+
+      # Signs with a real code-signing certificate when the WINDOWS_SIGN_PFX (base64 of a .pfx) and
+      # WINDOWS_SIGN_PFX_PASSWORD secrets are set, and ships unsigned otherwise: package-win.sh's default,
+      # a self-signed certificate made on the machine that packages, is trusted nowhere else.
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        env:
+          WINDOWS_SIGN_PFX: ${{ secrets.WINDOWS_SIGN_PFX }}
+          WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+        run: |
+          if [ -n "$WINDOWS_SIGN_PFX" ]; then
+            echo "$WINDOWS_SIGN_PFX" | base64 --decode > "$RUNNER_TEMP/sign.pfx"
+            export SIGN_PFX="$RUNNER_TEMP/sign.pfx" SIGN_PFX_PASSWORD="$WINDOWS_SIGN_PFX_PASSWORD"
+          else
+            export SIGN=none
+          fi
+          BUILD_DIR=Build/release ./UI/UltraCanvas/package-win.sh "$PWD/Ladybird-Windows-$VERSION-${{ matrix.arch }}.zip"
+          rm -f "$RUNNER_TEMP/sign.pfx"
+
+      # Ladybird.app, with the Homebrew libraries the toolkit links bundled into it, signed ad hoc,
+      # in a disk image. Not notarized: the image's README says how to open it.
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          ./UI/UltraCanvas/package-macos.sh "$PWD/Ladybird-macOS-$VERSION-${{ matrix.arch }}.dmg"
+
+      - name: Package size
+        run: ls -la Ladybird-*-"$VERSION"-*.*
+
+      # The archives are compressed already, hence compression-level 0.
+      - name: Upload the package
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Ladybird-${{ matrix.os_name }}-${{ env.VERSION }}-${{ matrix.arch }}
+          path: |
+            Ladybird-${{ matrix.os_name }}-${{ env.VERSION }}-${{ matrix.arch }}.zip
+            Ladybird-${{ matrix.os_name }}-${{ env.VERSION }}-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  # ===== THE RELEASE =====
+  # On master only (a push, or a dispatch with `release`), and only when every row built: a release
+  # carries all the platforms or none. The tag is v<version>, from line 1 of the changelog.
+  #
+  # A version is released once. A later push that leaves the version unchanged still builds and
+  # uploads its artifacts, but does not touch the published release: add a new line at the top of
+  # UI/UltraCanvas/Docs/CHANGELOG.md to release again. Re-running the same commit's release (say,
+  # after a failed upload) replaces its assets.
+  release:
+    name: Publish the release
+    needs: build
+    if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || inputs.release == true) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      # The version the build rows used, read the same way, and that version's section of the
+      # changelog as the release notes.
+      - name: The version and its changelog section
+        id: version
+        run: |
+          set -eu
+          changelog=UI/UltraCanvas/Docs/CHANGELOG.md
+          VERSION=$(sed -nE '1s/^#### [0-9-]+ \*([0-9]+(\.[0-9]+)*)\*.*/\1/p' "$changelog")
+          [ -n "$VERSION" ] || { echo "::error::no version on the first line of $changelog"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          awk 'NR == 1 { next } /^#### / { exit } { print }' "$changelog" > section.md
+          {
+            echo "Ladybird $VERSION with the UltraCanvas user interface."
+            echo
+            echo "| Platform | Package |"
+            echo "|---|---|"
+            echo "| Linux x86_64 | \`Ladybird-Linux-$VERSION-x86_64.zip\` - unzip, then run \`Ladybird/Ladybird\` |"
+            echo "| Linux arm64 | \`Ladybird-Linux-$VERSION-arm64.zip\` - unzip, then run \`Ladybird/Ladybird\` |"
+            echo "| Windows x86_64 | \`Ladybird-Windows-$VERSION-x86_64.zip\` - extract, then start \`Ladybird\\\\Ladybird.bat\` |"
+            echo "| macOS (Apple silicon) | \`Ladybird-macOS-$VERSION-arm64.dmg\` - not notarized: see README.txt in the image |"
+            echo
+            echo "## Changes"
+            echo
+            if grep -q '[^[:space:]]' section.md; then
+              cat section.md
+            else
+              echo "See the commits up to ${GITHUB_SHA}: https://github.com/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}"
+            fi
+          } > release-notes.md
+          echo "::group::release-notes.md"; cat release-notes.md; echo "::endgroup::"
+
+      - name: Download the packages
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: Ladybird-*
+          path: packages
+          merge-multiple: true
+
+      - name: Create the release and attach the packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -eu
+          ls -la packages
+          tag="v$VERSION"
+          if tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha 2>/dev/null); then
+            # An annotated tag points at a tag object; resolve it to its commit.
+            if [ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.type)" = tag ]; then
+              tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" --jq .object.sha)
+            fi
+            if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+              echo "::notice::$tag already exists for $tag_sha, not this commit ($GITHUB_SHA). Add a new version at the top of UI/UltraCanvas/Docs/CHANGELOG.md to publish a new release; this run's packages are in its artifacts."
+              exit 0
+            fi
+          fi
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Ladybird $VERSION" --notes-file release-notes.md
+          fi
+          gh release upload "$tag" packages/* --repo "$GITHUB_REPOSITORY" --clobber
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag"

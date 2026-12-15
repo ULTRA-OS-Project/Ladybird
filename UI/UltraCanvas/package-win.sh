@@ -130,6 +130,11 @@ sign_binaries() {
         return 0
     fi
 
+    if [ ! -f "$REPO_ROOT/UI/UltraCanvas/sign-win.ps1" ]; then
+        echo "Warning: UI/UltraCanvas/sign-win.ps1 not found — skipping code signing (binaries will be unsigned)." >&2
+        return 0
+    fi
+
     local ps1 win_bindir
     ps1="$(cygpath -w "$REPO_ROOT/UI/UltraCanvas/sign-win.ps1")"
     win_bindir="$(cygpath -w "$DIST/bin")"
@@ -205,10 +210,18 @@ rem "start" launches detached so this launcher window closes immediately.
 start "" "%HERE%bin\Ladybird.exe" %*
 EOF
 
-# 7) Zip it (store the top-level Ladybird/ folder).
+# 7) Zip it (store the top-level Ladybird/ folder). Git-Bash (the GitHub Windows runners' bash) has
+#    no zip, so fall back to 7-Zip, then to PowerShell's Compress-Archive.
 echo "Creating $PACKAGE_ZIP..."
 rm -f "$PACKAGE_ZIP"
-( cd "$DIST_ROOT" && zip -q -r "$PACKAGE_ZIP" Ladybird )
+if command -v zip >/dev/null 2>&1; then
+    ( cd "$DIST_ROOT" && zip -q -r "$PACKAGE_ZIP" Ladybird )
+elif command -v 7z >/dev/null 2>&1; then
+    ( cd "$DIST_ROOT" && 7z a -tzip -mx=9 -bso0 -bsp0 "$(cygpath -w "$PACKAGE_ZIP")" Ladybird )
+else
+    ( cd "$DIST_ROOT" && powershell.exe -NoProfile -Command \
+        "Compress-Archive -Path 'Ladybird' -DestinationPath '$(cygpath -w "$PACKAGE_ZIP")' -CompressionLevel Optimal" )
+fi
 
 echo ""
 echo "=== Package complete ==="
