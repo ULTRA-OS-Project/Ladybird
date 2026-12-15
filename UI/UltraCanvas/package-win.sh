@@ -123,7 +123,8 @@ while IFS= read -r bin; do
         lower="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
         case "$lower" in
             api-ms-win-* | ext-ms-*) continue ;;
-            vcruntime* | msvcp* | concrt* | vcomp*) ;;
+            # The Visual C++ redistributable (msvcp140.dll, ...), not msvcp_win.dll, which is Windows'.
+            vcruntime[0-9]* | msvcp[0-9]* | concrt[0-9]* | vcomp[0-9]*) ;;
             *) [ -f "$win_system32/$name" ] && continue ;;
         esac
         missing+="  $(basename "$bin"): $name"$'\n'
