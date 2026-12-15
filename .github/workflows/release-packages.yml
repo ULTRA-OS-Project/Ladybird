@@ -339,12 +339,15 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             "${extra[@]}"
 
+      # Homebrew's pkg-config: the one vcpkg builds, which CMake would find first, knows no Homebrew
+      # directories, where the UltraCanvas toolkit's libraries are.
       - name: Configure (macOS)
         if: runner.os == 'macOS'
         run: |
           python3 Meta/ladybird.py vcpkg --preset Release
           # Three cores and 7 GB of memory: link one of the big libraries at a time.
           cmake --preset Release -B "$BUILD_DIR" \
+            "-DPKG_CONFIG_EXECUTABLE=$(brew --prefix)/bin/pkg-config" \
             -DLADYBIRD_GUI_FRAMEWORK=UltraCanvas \
             -DCMAKE_BUILD_TYPE=Release \
             -DLADYBIRD_BASELINE_CPU_TARGET=ON \

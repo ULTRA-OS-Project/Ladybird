@@ -61,6 +61,15 @@ foreach(_uc_plugin
     set(ULTRACANVAS_PLUGIN_${_uc_plugin} OFF CACHE BOOL "" FORCE)
 endforeach()
 
+# Outside Windows the toolkit links the system's (on macOS, Homebrew's) cairo/pango/glib stack, so resolve
+# its pkg-config modules there only. Through CMAKE_PREFIX_PATH, pkg-config would otherwise look in vcpkg's
+# installed tree first, where vcpkg's harfbuzz.pc (and others) shadow the system's - and the system pango,
+# which requires the exact harfbuzz version it was built with, is then reported missing. On Windows these
+# libraries do come from vcpkg (vcpkg.json).
+if (NOT WIN32)
+    set(PKG_CONFIG_USE_CMAKE_PREFIX_PATH OFF)
+endif()
+
 add_subdirectory(UltraCanvasSources/UltraCanvas)
 
 # --- Product version, from the first line of the port's own Docs/CHANGELOG.md ---
