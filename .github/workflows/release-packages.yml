@@ -223,33 +223,34 @@ jobs:
 
       # Visual Studio's C++ library names the oldest Clang it accepts (VS 18's: Clang 22), and the
       # image's C:\Program Files\LLVM is older. Prefer the clang-cl that ships with Visual Studio, which
-      # matches its library; if that is too old as well, update the standalone LLVM.
+      # matches its library; if that is too old as well, update the standalone LLVM. Either lives under
+      # "C:\Program Files", and vcpkg hands the full path of a clang-cl assembler to the autotools ports
+      # (libffi, which glib needs), whose libtool splits it at the space. So put the chosen LLVM on PATH
+      # as C:\llvm, a junction to it, for the build to find clang-cl there.
       #
       # The developer environment also points VCPKG_ROOT at Visual Studio's own vcpkg, which
       # Meta/CMake/environment.cmake would then use in place of the one ladybird.py bootstraps (pinned
-      # to vcpkg.json's baseline, whose ports build the dependencies with clang-cl). Point it back.
+      # to vcpkg.json's baseline). Point it back.
       - name: Install dependencies (Windows)
         if: runner.os == 'Windows'
         run: |
           echo "VCPKG_ROOT=$(cygpath -w "$PWD/Build/vcpkg-release")" >> "$GITHUB_ENV"
           choco install -y --no-progress ccache
-          clang_major() { clang-cl --version | sed -nE 's/.*clang version ([0-9]+).*/\1/p' | head -1; }
-          vs_llvm="$(cygpath -u "$VCINSTALLDIR")Tools/Llvm/x64/bin"
-          if [ -x "$vs_llvm/clang-cl.exe" ]; then
-            export PATH="$vs_llvm:$PATH"
-            cygpath -w "$vs_llvm" >> "$GITHUB_PATH"
-          fi
+          clang_major() { "$1/bin/clang-cl.exe" --version | sed -nE 's/.*clang version ([0-9]+).*/\1/p' | head -1; }
           min=$(sed -nE 's/.*expected Clang ([0-9]+) or newer.*/\1/p' "$(cygpath -u "$VCToolsInstallDir")include/yvals_core.h" | head -1)
-          echo "Visual Studio's STL needs Clang ${min:-?}; clang-cl on PATH is $(clang_major)"
-          if [ -n "$min" ] && [ "$(clang_major)" -lt "$min" ]; then
+          llvm="$(cygpath -u "$VCINSTALLDIR")Tools/Llvm/x64"
+          echo "Visual Studio's STL needs Clang ${min:-?}; Visual Studio's clang-cl is $(clang_major "$llvm" || echo none)"
+          if [ -n "$min" ] && [ "$(clang_major "$llvm" || echo 0)" -lt "$min" ]; then
             choco upgrade -y --no-progress llvm
-            export PATH="/c/Program Files/LLVM/bin:$PATH"
-            echo 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
-            if [ "$(clang_major)" -lt "$min" ]; then
+            llvm="/c/Program Files/LLVM"
+            if [ "$(clang_major "$llvm")" -lt "$min" ]; then
               echo "::error::no clang-cl $min or newer available"
               exit 1
             fi
           fi
+          powershell.exe -NoProfile -Command "New-Item -ItemType Junction -Path 'C:\llvm' -Target '$(cygpath -w "$llvm")' | Out-Null"
+          echo 'C:\llvm\bin' >> "$GITHUB_PATH"
+          export PATH="/c/llvm/bin:$PATH"
           where clang-cl
           clang-cl --version
           cmake --version
