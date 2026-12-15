@@ -136,10 +136,16 @@ void EventLoopManagerUltraCanvas::register_notifier(Core::Notifier& notifier)
 
     auto watch_id = m_app.AddFdWatch(notifier.fd(), type,
         [weak_notifier = notifier.make_weak_ptr()]() {
-            if (!weak_notifier)
+            // Hold a strong ref across dispatch: a handler may drop the last external ref to the
+            // notifier (e.g. SystemProbeClient::stop_reading clears its own m_notifier from inside
+            // its read callback), and destroying the notifier — hence its on_activation Function —
+            // while that Function is still on the stack trips AK::Function's re-entrancy VERIFY.
+            // The strong ref defers destruction until after dispatch_event() returns.
+            auto notifier = weak_notifier.strong_ref();
+            if (!notifier)
                 return;
             Core::NotifierActivationEvent event;
-            static_cast<Core::Notifier&>(*weak_notifier).dispatch_event(event);
+            notifier->dispatch_event(event);
         });
 
     m_notifier_watch_ids.set(&notifier, watch_id);
