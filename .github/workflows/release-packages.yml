@@ -135,19 +135,21 @@ jobs:
       # Upstream's own installer, as its release builds use it on Ubuntu 24.04: Clang (the version
       # Meta/Docker/ci/Dockerfile pins, from apt.llvm.org), GCC 14's libstdc++, CMake from Kitware,
       # Rust (the toolchain rust-toolchain.toml pins) and the libraries Qt needs to build. It installs
-      # Rust into /opt as root, so hand that over to the runner's user for cargo's downloads. The image's
-      # own Clang owns /usr/bin/clang (and friends) outright, which keeps the installer's
-      # update-alternatives from pointing them at the pinned Clang; remove those links first.
+      # Rust into /opt as root, so hand that over to the runner's user for cargo's downloads. The image
+      # registers its own Clang under update-alternatives (or owns /usr/bin/clang outright), which keeps
+      # the installer's update-alternatives from pointing `clang` at the pinned version; clear that first.
       - name: Install Ladybird's build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           for tool in clang clang++ ld.lld lld llvm-symbolizer; do
-            if [ -e "/usr/bin/$tool" ] && [ "$(readlink "/usr/bin/$tool")" != "/etc/alternatives/$tool" ]; then
+            sudo update-alternatives --remove-all "$tool" > /dev/null 2>&1 || true
+            if [ -e "/usr/bin/$tool" ] || [ -L "/usr/bin/$tool" ]; then
               sudo rm -f "/usr/bin/$tool"
             fi
           done
           sudo --preserve-env=GITHUB_ENV,GITHUB_PATH ./Meta/Docker/ci/install-build-dependencies.sh
           sudo chown -R "$(id -u):$(id -g)" /opt/rustup /opt/cargo
+          command -v clang clang++
           # vcpkg ships no prebuilt tools for arm64 Linux, and refuses to build ports there without this.
           if [ "$(uname -m)" = aarch64 ]; then
             echo "VCPKG_FORCE_SYSTEM_BINARIES=1" >> "$GITHUB_ENV"
