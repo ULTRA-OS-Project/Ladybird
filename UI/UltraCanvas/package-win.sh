@@ -90,7 +90,8 @@ done
 # 3) Transitive PE dependency closure, pulling any still-missing DLLs from vcpkg's bin. Repeats
 #    until a full pass adds nothing (objdump keeps every pass fast and hang-free).
 echo "Resolving DLL dependencies..."
-pe_deps() { "$OBJDUMP" -p "$1" 2>/dev/null | sed -n 's/.*DLL Name:[[:space:]]*//p'; }
+# (A native objdump ends its lines with CR LF.)
+pe_deps() { "$OBJDUMP" -p "$1" 2>/dev/null | tr -d '\r' | sed -n 's/.*DLL Name:[[:space:]]*//p'; }
 while : ; do
     before=$(find "$DIST/bin" -maxdepth 1 -name '*.dll' | wc -l)
     while IFS= read -r bin; do
@@ -107,6 +108,32 @@ while : ; do
     [ "$before" = "$after" ] && break
 done
 echo "  $(find "$DIST/bin" -maxdepth 1 -name '*.dll' | wc -l) DLLs bundled"
+
+# 3a) Check that every DLL a bundled program or DLL imports is bundled or part of Windows, so that a
+#     dependency the walk above could not find fails the package rather than the browser's start on
+#     another machine. The C++ runtime is in System32 on the build machine but not necessarily on
+#     the user's, so it has to be bundled. (Windows' file names are case-insensitive, as are these
+#     tests on it.)
+echo "Checking DLL imports..."
+missing=""
+while IFS= read -r bin; do
+    while IFS= read -r name; do
+        [ -z "$name" ] && continue
+        [ -f "$DIST/bin/$name" ] && continue
+        lower="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+        case "$lower" in
+            api-ms-win-* | ext-ms-*) continue ;;
+            vcruntime* | msvcp* | concrt* | vcomp*) ;;
+            *) [ -f "$win_system32/$name" ] && continue ;;
+        esac
+        missing+="  $(basename "$bin"): $name"$'\n'
+    done < <(pe_deps "$bin")
+done < <(find "$DIST/bin" -maxdepth 1 \( -name '*.exe' -o -name '*.dll' \))
+if [ -n "$missing" ]; then
+    echo "Error: these DLLs are imported but neither bundled nor part of Windows:" >&2
+    printf '%s' "$missing" >&2
+    exit 1
+fi
 
 # 3b) Authenticode code signing (via sign-win.ps1). Unsigned, zero-reputation helper exes
 #     (notably ImageDecoder.exe, which does IPC handle duplication into a peer process) get
