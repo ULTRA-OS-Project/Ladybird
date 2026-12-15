@@ -23,38 +23,72 @@ name: Release Packages
 
 on:
   # Exactly one build per commit: pushes to master produce the release; pull requests check a change
-  # before it lands.
+  # before it lands. Any branch can be built by hand (Actions > Release Packages > Run workflow), for
+  # every platform or just one.
   push:
-    branches: [master, claude/exciting-darwin-swcjjq]  # TEMPORARY: validation runs
+    branches: [master]
   pull_request:
     branches: [master]
   workflow_dispatch:
     inputs:
+      platforms:
+        description: "Platforms to build"
+        type: choice
+        options: [all, linux, windows, macos]
+        default: all
       release:
-        description: "Publish the packages as a GitHub release (master only)"
+        description: "Publish the packages as a GitHub release (master, all platforms only)"
         type: boolean
         default: false
 
 # Supersede in-flight runs for the same branch when newer commits arrive. Runs on master are never
-# cancelled: they produce the release.
+# cancelled: they produce the release. A run started by hand for some platforms only has a group of
+# its own, so it does not cancel the branch's full run, nor a run for other platforms.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}${{ inputs.platforms && format('-{0}', inputs.platforms) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 permissions:
   contents: read
 
 env:
-  # Is this run producing release packages, or checking a change? Only master releases: a push to
-  # it, or a dispatch on it with `release` set.
-  RELEASE_BUILD: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || inputs.release == true) }}
   # Pull requests restore the caches but never save them: a cache saved by a pull request is only
   # visible to that pull request, and GitHub keeps 10 GB of caches per repository.
   SAVE_CACHES: ${{ github.event_name != 'pull_request' }}
 
 jobs:
+  # The build matrix: every platform, or those picked when the run was started by hand.
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      # Ubuntu 24.04 is the oldest system upstream Ladybird builds on; building there keeps the glibc
+      # floor of the Linux packages as low as the code allows. macOS is named, never macos-latest, so a
+      # new runner image (and its Xcode and SDK) arrives by a change here: the Homebrew libraries the
+      # UltraCanvas toolkit links are built for the runner's macOS, which is therefore also the oldest
+      # macOS the package runs on.
+      - name: Platforms
+        id: matrix
+        env:
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
+        run: |
+          matrix=$(jq -c --arg p "$PLATFORMS" '[.[] | select($p == "all" or (.os_name | ascii_downcase) == $p)]' <<'EOF'
+          [
+            { "os_name": "Linux",   "arch": "x86_64", "runner": "ubuntu-24.04" },
+            { "os_name": "Linux",   "arch": "arm64",  "runner": "ubuntu-24.04-arm" },
+            { "os_name": "Windows", "arch": "x86_64", "runner": "windows-2025" },
+            { "os_name": "macOS",   "arch": "arm64",  "runner": "macos-15" }
+          ]
+          EOF
+          )
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "$matrix" | jq .
+
   build:
     name: ${{ matrix.os_name }} (${{ matrix.arch }})
+    needs: plan
     runs-on: ${{ matrix.runner }}
     # The most a job may run on a GitHub-hosted runner. Only a cold start comes near it.
     timeout-minutes: 360
@@ -62,24 +96,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Ubuntu 24.04 is the oldest system upstream Ladybird builds on; building there keeps the
-          # glibc floor of the Linux packages as low as the code allows.
-          - os_name: Linux
-            arch: x86_64
-            runner: ubuntu-24.04
-          - os_name: Linux
-            arch: arm64
-            runner: ubuntu-24.04-arm
-          - os_name: Windows
-            arch: x86_64
-            runner: windows-2025
-          # Named, never macos-latest, so a new runner image (and its Xcode and SDK) arrives by a
-          # change here. The Homebrew libraries the UltraCanvas toolkit links are built for the
-          # runner's macOS, which is therefore also the oldest macOS the package runs on.
-          - os_name: macOS
-            arch: arm64
-            runner: macos-15
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
 
     defaults:
       run:
@@ -207,9 +224,14 @@ jobs:
       # Visual Studio's C++ library names the oldest Clang it accepts (VS 18's: Clang 22), and the
       # image's C:\Program Files\LLVM is older. Prefer the clang-cl that ships with Visual Studio, which
       # matches its library; if that is too old as well, update the standalone LLVM.
+      #
+      # The developer environment also points VCPKG_ROOT at Visual Studio's own vcpkg, which
+      # Meta/CMake/environment.cmake would then use in place of the one ladybird.py bootstraps (pinned
+      # to vcpkg.json's baseline, whose ports build the dependencies with clang-cl). Point it back.
       - name: Install dependencies (Windows)
         if: runner.os == 'Windows'
         run: |
+          echo "VCPKG_ROOT=$(cygpath -w "$PWD/Build/vcpkg-release")" >> "$GITHUB_ENV"
           choco install -y --no-progress ccache
           clang_major() { clang-cl --version | sed -nE 's/.*clang version ([0-9]+).*/\1/p' | head -1; }
           vs_llvm="$(cygpath -u "$VCINSTALLDIR")Tools/Llvm/x64/bin"
@@ -474,8 +496,8 @@ jobs:
           retention-days: 14
 
   # ===== THE RELEASE =====
-  # On master only (a push, or a dispatch with `release`), and only when every row built: a release
-  # carries all the platforms or none. The tag is v<version>, from line 1 of the changelog.
+  # On master only (a push, or a dispatch for all platforms with `release`), and only when every row
+  # built: a release carries all the platforms or none. The tag is v<version>, from line 1 of the changelog.
   #
   # A version is released once. A later push that leaves the version unchanged still builds and
   # uploads its artifacts, but does not touch the published release: add a new line at the top of
@@ -484,7 +506,7 @@ jobs:
   release:
     name: Publish the release
     needs: build
-    if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || inputs.release == true) }}
+    if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || (inputs.release && inputs.platforms == 'all')) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
