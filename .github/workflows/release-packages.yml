@@ -25,7 +25,7 @@ on:
   # Exactly one build per commit: pushes to master produce the release; pull requests check a change
   # before it lands.
   push:
-    branches: [master]
+    branches: [master, claude/exciting-darwin-swcjjq]  # TEMPORARY: validation runs
   pull_request:
     branches: [master]
   workflow_dispatch:
