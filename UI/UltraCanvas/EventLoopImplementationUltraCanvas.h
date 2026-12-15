@@ -9,10 +9,16 @@
 #include <AK/Function.h>
 #include <AK/HashMap.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/OwnPtr.h>
+#include <AK/Platform.h>
 #include <AK/ThreadID.h>
 #include <AK/Types.h>
 #include <LibCore/EventLoopImplementation.h>
-#include <LibCore/EventLoopImplementationUnix.h>
+#if defined(AK_OS_WINDOWS)
+#    include <LibCore/EventLoopImplementationWindows.h>
+#else
+#    include <LibCore/EventLoopImplementationUnix.h>
+#endif
 
 // Forward-declared so this header stays free of the UltraCanvas headers (and the
 // <X11/Xlib.h> macros they drag in). The bridge only uses the cross-platform base
@@ -49,8 +55,12 @@ public:
 #if defined(AK_OS_WINDOWS)
     // Monitors a spawned child process (WebContent, etc.) for exit. Only used on Windows, exactly
     // like EventLoopManagerQt (on Unix the base class default is never reached for this backend).
-    virtual void register_process(pid_t, ESCAPING Function<void(pid_t)>) override;
+    virtual ErrorOr<void> register_process(Core::Process const&, ESCAPING Function<void(pid_t, Optional<int> exit_code)> exit_handler) override;
     virtual void unregister_process(pid_t) override;
+
+    // Services the UI thread's notifiers and processes, which LibCore's Windows event loop holds
+    // (see m_platform_loop), without waiting.
+    void pump_platform_loop();
 #endif
 
     UltraCanvas::UltraCanvasApplicationBase& app() { return m_app; }
@@ -65,12 +75,25 @@ private:
     // The single UltraCanvas/X11 app loop can only run on its own thread. Other threads that
     // spin a Core::EventLoop (e.g. LibWebView's FontServiceHost worker) must not drive m_app,
     // or they would service another thread's IPC connections and trip Connection's
-    // owner-thread VERIFY. Route those threads to a stock Unix manager so each loop services
-    // only its own thread's timers/notifiers (the Qt backend is likewise per-thread). Only the
-    // thread that constructed this manager (the UI thread) uses the UltraCanvas path.
-    Core::EventLoopManagerUnix m_fallback_manager;
+    // owner-thread VERIFY. Route those threads to LibCore's own manager for the platform so each
+    // loop services only its own thread's timers/notifiers (the Qt backend is likewise
+    // per-thread). Only the thread that constructed this manager (the UI thread) uses the
+    // UltraCanvas path.
+    Core::EventLoopManagerPlatform m_fallback_manager;
     AK::ThreadID m_main_thread_id { AK::ThreadID::current() };
     bool on_main_thread() const { return AK::ThreadID::current() == m_main_thread_id; }
+
+#if defined(AK_OS_WINDOWS)
+    // On Windows a notifier watches a socket, a pipe or a waitable object, and UltraCanvas can
+    // watch only sockets (its fd-watches are a Winsock select()). So the UI thread's notifiers and
+    // processes are registered with LibCore's Windows manager like a worker thread's, which queues
+    // their events on the thread's I/O completion port, and the UltraCanvas loop pumps a LibCore
+    // loop of the UI thread without waiting: from a repeating timer, as UltraCanvas polls its own
+    // fd-watches on Windows, and from each nested pump.
+    void start_platform_polling();
+    OwnPtr<Core::EventLoopImplementation> m_platform_loop;
+    bool m_platform_polling { false };
+#endif
 };
 
 class EventLoopImplementationUltraCanvas final : public Core::EventLoopImplementation {

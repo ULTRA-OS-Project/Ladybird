@@ -15,7 +15,9 @@ namespace Core {
 
 struct ThreadWaker;
 
-class EventLoopManagerWindows final : public EventLoopManager {
+// CORE_API: exported so a custom platform EventLoopManager (e.g. the UltraCanvas frontend's)
+// can hold one, as it does EventLoopManagerUnix on other platforms.
+class CORE_API EventLoopManagerWindows final : public EventLoopManager {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
