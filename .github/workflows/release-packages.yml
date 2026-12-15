@@ -135,10 +135,17 @@ jobs:
       # Upstream's own installer, as its release builds use it on Ubuntu 24.04: Clang (the version
       # Meta/Docker/ci/Dockerfile pins, from apt.llvm.org), GCC 14's libstdc++, CMake from Kitware,
       # Rust (the toolchain rust-toolchain.toml pins) and the libraries Qt needs to build. It installs
-      # Rust into /opt as root, so hand that over to the runner's user for cargo's downloads.
+      # Rust into /opt as root, so hand that over to the runner's user for cargo's downloads. The image's
+      # own Clang owns /usr/bin/clang (and friends) outright, which keeps the installer's
+      # update-alternatives from pointing them at the pinned Clang; remove those links first.
       - name: Install Ladybird's build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
+          for tool in clang clang++ ld.lld lld llvm-symbolizer; do
+            if [ -e "/usr/bin/$tool" ] && [ "$(readlink "/usr/bin/$tool")" != "/etc/alternatives/$tool" ]; then
+              sudo rm -f "/usr/bin/$tool"
+            fi
+          done
           sudo --preserve-env=GITHUB_ENV,GITHUB_PATH ./Meta/Docker/ci/install-build-dependencies.sh
           sudo chown -R "$(id -u):$(id -g)" /opt/rustup /opt/cargo
           # vcpkg ships no prebuilt tools for arm64 Linux, and refuses to build ports there without this.
@@ -195,10 +202,30 @@ jobs:
         with:
           arch: x64
 
+      # Visual Studio's C++ library names the oldest Clang it accepts (VS 18's: Clang 22), and the
+      # image's C:\Program Files\LLVM is older. Prefer the clang-cl that ships with Visual Studio, which
+      # matches its library; if that is too old as well, update the standalone LLVM.
       - name: Install dependencies (Windows)
         if: runner.os == 'Windows'
         run: |
           choco install -y --no-progress ccache
+          clang_major() { clang-cl --version | sed -nE 's/.*clang version ([0-9]+).*/\1/p' | head -1; }
+          vs_llvm="$(cygpath -u "$VCINSTALLDIR")Tools/Llvm/x64/bin"
+          if [ -x "$vs_llvm/clang-cl.exe" ]; then
+            export PATH="$vs_llvm:$PATH"
+            cygpath -w "$vs_llvm" >> "$GITHUB_PATH"
+          fi
+          min=$(sed -nE 's/.*expected Clang ([0-9]+) or newer.*/\1/p' "$(cygpath -u "$VCToolsInstallDir")include/yvals_core.h" | head -1)
+          echo "Visual Studio's STL needs Clang ${min:-?}; clang-cl on PATH is $(clang_major)"
+          if [ -n "$min" ] && [ "$(clang_major)" -lt "$min" ]; then
+            choco upgrade -y --no-progress llvm
+            export PATH="/c/Program Files/LLVM/bin:$PATH"
+            echo 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
+            if [ "$(clang_major)" -lt "$min" ]; then
+              echo "::error::no clang-cl $min or newer available"
+              exit 1
+            fi
+          fi
           where clang-cl
           clang-cl --version
           cmake --version
