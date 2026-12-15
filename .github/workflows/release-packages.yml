@@ -463,19 +463,21 @@ jobs:
       # ===== Build =====
       # `ladybird` pulls in the helper services (WebContent, RequestServer, ImageDecoder, ...). The
       # macOS package is assembled by Ladybird's install rules, which also install WebDriver.
+      # `-k 0` has Ninja go on past a failure, so that a failed run reports every error, and the
+      # compiler cache gets everything that does compile.
       - name: Build (Linux)
         if: runner.os == 'Linux'
-        run: cmake --build "$BUILD_DIR" --target ladybird
+        run: cmake --build "$BUILD_DIR" --target ladybird -- -k 0
 
       - name: Build (macOS)
         if: runner.os == 'macOS'
-        run: cmake --build "$BUILD_DIR" --target ladybird WebDriver
+        run: cmake --build "$BUILD_DIR" --target ladybird WebDriver -- -k 0
 
       - name: Build (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cmake --build "$env:BUILD_DIR" --target ladybird
+          cmake --build "$env:BUILD_DIR" --target ladybird -- -k 0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # On Windows, also stop the sccache server, so that it has written everything and holds no file
