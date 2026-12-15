@@ -18,8 +18,14 @@
 #   Ladybird/
 #     Ladybird            launcher (sets LD_LIBRARY_PATH -> lib/, then exec bin/ladybird)
 #     bin/ladybird        main executable
-#     libexec/            WebContent RequestServer ImageDecoder WebWorker Compositor
-#     lib/                liblagom-*.so* + every bundled dependency .so (except glibc + GPU/display)
+#     libexec/            the helper services (ladybird-net, ladybird-render, ladybird-image, ...)
+#     lib/                liblagom-*.so* + every bundled dependency .so (except glibc + GPU/display),
+#                         and the bundled FFmpeg that LibMediaCodecs loads at run time
+#
+# Every binary finds lib/ through a RUNPATH relative to itself ($ORIGIN/../lib in bin/ and libexec/,
+# $ORIGIN in lib/, as Ladybird's own install rules set them), not through the launcher's
+# LD_LIBRARY_PATH: Ladybird starts its helpers with an allow-listed environment that leaves it out
+# (Libraries/LibWebView/Process.cpp). Needs patchelf.
 #     share/Lagom/        Ladybird resources (icons, fonts, themes, ladybird/, about-pages)
 #     share/media/        UltraCanvas UI fonts/icons, plus the port's app icon (media/appicon)
 set -euo pipefail
@@ -60,6 +66,10 @@ for candidate in ladybird Ladybird; do
         break
     fi
 done
+if ! command -v patchelf >/dev/null 2>&1; then
+    echo "Error: patchelf is required (apt install patchelf)." >&2
+    exit 1
+fi
 if [ -z "$EXE_NAME" ]; then
     echo "Error: '$BUILD_DIR/bin/ladybird' not found. Build first (ninja -C Build/release ladybird)," >&2
     echo "       or set BUILD_DIR to your build directory." >&2
@@ -92,6 +102,23 @@ done
 #    chains (.so -> .so.0 -> .so.0.1.0); the *.a static libs are excluded by the glob.
 cp -a "$BUILD_DIR"/lib/*.so* "$DIST/lib/"
 
+# 3b) Libraries that Ladybird loads at run time instead of linking them, which the walk below cannot
+#     find through ldd: the bundled FFmpeg (LibMediaCodecs dlopens libavcodec-ladybird and
+#     libswresample-ladybird by soname, see Meta/CMake/check_for_dependencies.cmake). Their own
+#     dependencies (libavutil-ladybird, ...) are then found by the walk.
+echo "Copying run-time loaded libraries..."
+found_ffmpeg=0
+while IFS= read -r -d '' lib; do
+    cp -a "$lib" "$DIST/lib/"
+    echo "  $(basename "$lib")"
+    found_ffmpeg=1
+done < <(find "$BUILD_DIR/vcpkg_installed" -path '*/debug' -prune -o \
+    \( -name 'libavcodec-ladybird.so*' -o -name 'libswresample-ladybird.so*' \) -print0 2>/dev/null)
+if [ "$found_ffmpeg" -eq 0 ]; then
+    echo "Error: the bundled FFmpeg (libavcodec-ladybird.so*) is not under $BUILD_DIR/vcpkg_installed." >&2
+    exit 1
+fi
+
 # 4) Transitive dependency closure. Walk ldd over every exe/.so in the staging tree and
 #    pull in each resolved, non-excluded .so; repeat until a full pass adds nothing.
 echo "Resolving shared-library dependencies..."
@@ -121,6 +148,29 @@ if [ "${#SKIPPED[@]}" -gt 0 ]; then
 fi
 echo "  $(find "$DIST/lib" -maxdepth 1 -name '*.so*' | wc -l) libraries bundled"
 
+# 4b) Point every binary at lib/ relative to itself, in place of the build tree's absolute RUNPATHs.
+#     Then check that each one resolves its libraries the way a helper process does, with an empty
+#     environment: from lib/ or from the host's own (excluded) libraries.
+echo "Setting relative RUNPATHs..."
+for f in "$DIST"/bin/* "$DIST"/libexec/*; do
+    [ -L "$f" ] || patchelf --set-rpath '$ORIGIN/../lib' "$f"
+done
+while IFS= read -r -d '' f; do
+    patchelf --set-rpath '$ORIGIN' "$f"
+done < <(find "$DIST/lib" -maxdepth 1 -type f -name '*.so*' -print0)
+unresolved=""
+while IFS= read -r -d '' f; do
+    missing="$(env -i PATH=/usr/bin:/bin ldd "$f" 2>/dev/null | awk '/not found/ { print $1 }')"
+    if [ -n "$missing" ]; then
+        unresolved+="  ${f#"$DIST"/}: $(echo $missing)"$'\n'
+    fi
+done < <(find "$DIST/bin" "$DIST/libexec" "$DIST/lib" -type f \( -name '*.so*' -o -perm -u+x \) -print0)
+if [ -n "$unresolved" ]; then
+    echo "Error: without LD_LIBRARY_PATH, these binaries do not find some of their libraries:" >&2
+    printf '%s' "$unresolved" >&2
+    exit 1
+fi
+
 # 5) Resources. Ladybird resolves these as <exe>/../share/Lagom on Linux.
 echo "Copying resources (share/Lagom)..."
 LAGOM_SRC="$(find "$BUILD_DIR" -type d -name Lagom -path '*/share/*' 2>/dev/null | head -1)"
@@ -145,9 +195,9 @@ if [ "${STRIP_BINARIES:-0}" = "1" ]; then
         | xargs -0 -r strip --strip-unneeded 2>/dev/null || true
 fi
 
-# 7) Launcher. Points the dynamic loader at bundled lib/ (child helper processes inherit
-#    LD_LIBRARY_PATH, so they resolve it too), then exec the real exe. Resources are found
-#    automatically (bin/../share/Lagom, bin/../libexec).
+# 7) Launcher. Also points the dynamic loader at bundled lib/ (for the main process only: the
+#    helpers do not inherit LD_LIBRARY_PATH, and rely on their RUNPATH), then exec the real exe.
+#    Resources are found automatically (bin/../share/Lagom, bin/../libexec).
 cat > "$DIST/Ladybird" <<'EOF'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
