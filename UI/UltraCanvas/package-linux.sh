@@ -105,13 +105,28 @@ cp -a "$BUILD_DIR"/lib/*.so* "$DIST/lib/"
 # 3b) Libraries that Ladybird loads at run time instead of linking them, which the walk below cannot
 #     find through ldd: the bundled FFmpeg (LibMediaCodecs dlopens libavcodec-ladybird and
 #     libswresample-ladybird by soname, see Meta/CMake/check_for_dependencies.cmake). Their own
-#     dependencies (libavutil-ladybird, ...) are then found by the walk.
+#     dependencies from the vcpkg tree (libavutil-ladybird, libvpx, libva-ladybird, ...) are
+#     copied with them: the copies would look for those beside themselves, where the walk below
+#     cannot find them yet. Their host dependencies are left to the walk.
 echo "Copying run-time loaded libraries..."
 found_ffmpeg=0
 while IFS= read -r -d '' lib; do
     cp -a "$lib" "$DIST/lib/"
     echo "  $(basename "$lib")"
     found_ffmpeg=1
+    [ -L "$lib" ] && continue
+    vcpkg_lib_dir="$(cd "$(dirname "$lib")" && pwd -P)"
+    while read -r base _arrow resolved _addr; do
+        [ "$_arrow" = "=>" ] && [ -f "$resolved" ] || continue
+        case "$(realpath "$resolved")" in
+            "$vcpkg_lib_dir"/*) ;;
+            *) continue ;;
+        esac
+        is_excluded "$base" && continue
+        [ -e "$DIST/lib/$base" ] && continue
+        cp -L "$resolved" "$DIST/lib/$base"
+        echo "  + $base"
+    done < <(LD_LIBRARY_PATH="$vcpkg_lib_dir" ldd "$lib" 2>/dev/null)
 done < <(find "$BUILD_DIR/vcpkg_installed" -path '*/debug' -prune -o \
     \( -name 'libavcodec-ladybird.so*' -o -name 'libswresample-ladybird.so*' \) -print0 2>/dev/null)
 if [ "$found_ffmpeg" -eq 0 ]; then
