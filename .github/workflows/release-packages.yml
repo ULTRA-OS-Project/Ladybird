@@ -374,13 +374,15 @@ jobs:
           # per-user hook (git-ignored).
           $lib = (Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\lib.exe') -replace '\\', '/'
           Add-Content Meta/CMake/vcpkg/user-variables.cmake "list(APPEND VCPKG_CMAKE_CONFIGURE_OPTIONS `"-DCMAKE_AR=$lib`")"
-          # gettext's tools (glib and pango run msgfmt) do not build with clang-cl: included through their
-          # gnulib wrappers, clang's own intrinsics headers lose their vector attributes and fail to
-          # compile. The tools only run on this machine, so build that port with MSVC's cl.exe, which has
-          # the same ABI. The release options come after the general ones (where Ladybird sets
-          # clang-cl), so they win.
+          # Some of the UltraCanvas toolkit's dependencies build with MSVC's cl.exe (as vcpkg's own CI
+          # builds them) but not with clang-cl, so build those ports with cl.exe, which has the same ABI:
+          #   gettext  its tools (glib and pango run msgfmt): included through gettext's gnulib wrappers,
+          #            clang's own intrinsics headers lose their vector attributes and fail to compile
+          #   libvips  calls POSIX functions it never declares on Windows (close() in connection.c),
+          #            which cl.exe only warns about and clang rejects
+          # The release options come after the general ones (where Ladybird sets clang-cl), so they win.
           Add-Content Meta/CMake/vcpkg/user-variables.cmake @'
-          if (PORT STREQUAL "gettext")
+          if (PORT STREQUAL "gettext" OR PORT STREQUAL "libvips")
               cmake_path(SET ladybird_msvc_cl_path NORMALIZE "$ENV{VCToolsInstallDir}/bin/Hostx64/x64/cl.exe")
               list(APPEND VCPKG_CMAKE_CONFIGURE_OPTIONS_RELEASE
                   "-DCMAKE_C_COMPILER=${ladybird_msvc_cl_path}" "-DCMAKE_CXX_COMPILER=${ladybird_msvc_cl_path}")
