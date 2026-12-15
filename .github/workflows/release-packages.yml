@@ -1,8 +1,9 @@
 name: Release Packages
 
 # Builds Ladybird with this fork's UltraCanvas frontend for Linux (x86_64 and arm64), Windows (x86_64)
-# and macOS (Apple silicon), packs each into a self-contained archive, and on master publishes them as
-# a GitHub release named after the version on line 1 of UI/UltraCanvas/Docs/CHANGELOG.md.
+# and macOS (Apple silicon and Intel), packs each into a self-contained archive, and on master
+# publishes them as a GitHub release named after the version on line 1 of
+# UI/UltraCanvas/Docs/CHANGELOG.md.
 #
 # Modeled on the UltraCanvas project's .github/workflows/build.yml: one matrix row per platform,
 # the version from the changelog, caches carried across runs, artifacts on every run, and a release
@@ -79,7 +80,8 @@ jobs:
             { "os_name": "Linux",   "arch": "x86_64", "runner": "ubuntu-24.04" },
             { "os_name": "Linux",   "arch": "arm64",  "runner": "ubuntu-24.04-arm" },
             { "os_name": "Windows", "arch": "x86_64", "runner": "windows-2025" },
-            { "os_name": "macOS",   "arch": "arm64",  "runner": "macos-15" }
+            { "os_name": "macOS",   "arch": "arm64",  "runner": "macos-15" },
+            { "os_name": "macOS",   "arch": "x86_64", "runner": "macos-15-intel" }
           ]
           EOF
           )
@@ -105,7 +107,7 @@ jobs:
     env:
       # ccache, kept inside the workspace so one path works everywhere and actions/cache can name it.
       # The size is a compromise: four rows of ccache plus their vcpkg caches have to share GitHub's
-      # 10 GB per repository.
+      # 10 GB per repository. Windows uses sccache in the same directory (see its dependencies step).
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 1500M
       # The runner image reinstalls the compilers each run, so compare them by content, not mtime.
@@ -232,11 +234,20 @@ jobs:
       # The developer environment also points VCPKG_ROOT at Visual Studio's own vcpkg, which
       # Meta/CMake/environment.cmake would then use in place of the one ladybird.py bootstraps (pinned
       # to vcpkg.json's baseline). Point it back.
+      #
+      # ccache counts every clang-cl compile of the build as uncacheable, so Windows caches its
+      # compiles with sccache, as upstream's Windows CI does, in the directory the cache steps save.
+      # Ladybird's build also hands sccache to cargo as its RUSTC_WRAPPER (Meta/CMake/rust_crate.cmake).
       - name: Install dependencies (Windows)
         if: runner.os == 'Windows'
         run: |
           echo "VCPKG_ROOT=$(cygpath -w "$PWD/Build/vcpkg-release")" >> "$GITHUB_ENV"
-          choco install -y --no-progress ccache
+          choco install -y --no-progress sccache
+          {
+            echo "SCCACHE_DIR=$CCACHE_DIR"
+            echo "SCCACHE_CACHE_SIZE=$CCACHE_MAXSIZE"
+            echo "SCCACHE_IDLE_TIMEOUT=0"
+          } >> "$GITHUB_ENV"
           clang_major() { "$1/bin/clang-cl.exe" --version | sed -nE 's/.*clang version ([0-9]+).*/\1/p' | head -1; }
           min=$(sed -nE 's/.*expected Clang ([0-9]+) or newer.*/\1/p' "$(cygpath -u "$VCToolsInstallDir")include/yvals_core.h" | head -1)
           llvm="$(cygpath -u "$VCINSTALLDIR")Tools/Llvm/x64"
@@ -302,8 +313,10 @@ jobs:
           mkdir -p "$VCPKG_CACHE_DIR"
           (cd "$VCPKG_CACHE_DIR" && find . -name '*.zip' | sort) > "$RUNNER_TEMP/vcpkg-cache-before.txt"
           echo "$(wc -l < "$RUNNER_TEMP/vcpkg-cache-before.txt") packages in the restored vcpkg binary cache"
-          ccache -z > /dev/null
-          ccache -s
+          if [ "$RUNNER_OS" != Windows ]; then
+            ccache -z > /dev/null
+            ccache -s
+          fi
 
       # ===== Configure =====
       # The same as upstream's CI: bootstrap vcpkg with ladybird.py, then `cmake --preset Release`,
@@ -346,7 +359,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           python3 Meta/ladybird.py vcpkg --preset Release
-          # Three cores and 7 GB of memory: link one of the big libraries at a time.
+          # Three or four cores and 7 or 14 GB of memory: link one of the big libraries at a time.
           cmake --preset Release -B "$BUILD_DIR" \
             "-DPKG_CONFIG_EXECUTABLE=$(brew --prefix)/bin/pkg-config" \
             -DLADYBIRD_GUI_FRAMEWORK=UltraCanvas \
@@ -397,6 +410,9 @@ jobs:
             -DLADYBIRD_ENABLE_UPDATE_CHECK=OFF `
             -DLADYBIRD_ENABLE_SPARKLE=OFF `
             -DENABLE_INSTALL_HEADERS=OFF `
+            -DLADYBIRD_ENABLE_CCACHE=OFF `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
             "-DLADYBIRD_VERSION=$env:VERSION"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -462,9 +478,17 @@ jobs:
           cmake --build "$env:BUILD_DIR" --target ladybird
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: ccache statistics
+      # On Windows, also stop the sccache server, so that it has written everything and holds no file
+      # of the cache open when the next step saves it.
+      - name: Compiler cache statistics
         if: always()
-        run: ccache -s || true
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            sccache --show-stats || true
+            sccache --stop-server > /dev/null || true
+          else
+            ccache -s || true
+          fi
 
       # Also after a failed build or a timeout: the objects compiled so far are the next run's head start.
       - name: Save ccache
@@ -561,6 +585,7 @@ jobs:
             echo "| Linux arm64 | \`Ladybird-Linux-$VERSION-arm64.zip\` - unzip, then run \`Ladybird/Ladybird\` |"
             echo "| Windows x86_64 | \`Ladybird-Windows-$VERSION-x86_64.zip\` - extract, then start \`Ladybird\\\\Ladybird.bat\` |"
             echo "| macOS (Apple silicon) | \`Ladybird-macOS-$VERSION-arm64.dmg\` - not notarized: see README.txt in the image |"
+            echo "| macOS (Intel) | \`Ladybird-macOS-$VERSION-x86_64.dmg\` - not notarized: see README.txt in the image |"
             echo
             echo "## Changes"
             echo
