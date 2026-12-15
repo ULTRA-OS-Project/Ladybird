@@ -1,9 +1,8 @@
 name: Release Packages
 
 # Builds Ladybird with this fork's UltraCanvas frontend for Linux (x86_64 and arm64), Windows (x86_64)
-# and macOS (Apple silicon and Intel), packs each into a self-contained archive, and on master
-# publishes them as a GitHub release named after the version on line 1 of
-# UI/UltraCanvas/Docs/CHANGELOG.md.
+# and macOS (Apple silicon), packs each into a self-contained archive, and on master publishes them as
+# a GitHub release named after the version on line 1 of UI/UltraCanvas/Docs/CHANGELOG.md.
 #
 # Modeled on the UltraCanvas project's .github/workflows/build.yml: one matrix row per platform,
 # the version from the changelog, caches carried across runs, artifacts on every run, and a release
@@ -69,7 +68,9 @@ jobs:
       # floor of the Linux packages as low as the code allows. macOS is named, never macos-latest, so a
       # new runner image (and its Xcode and SDK) arrives by a change here: the Homebrew libraries the
       # UltraCanvas toolkit links are built for the runner's macOS, which is therefore also the oldest
-      # macOS the package runs on.
+      # macOS the package runs on. There is no Intel row: Homebrew no longer publishes Intel bottles,
+      # so macos-15-intel would build cairo, pango, glib, libvips and their dependencies from source on
+      # every run.
       - name: Platforms
         id: matrix
         env:
@@ -80,8 +81,7 @@ jobs:
             { "os_name": "Linux",   "arch": "x86_64", "runner": "ubuntu-24.04" },
             { "os_name": "Linux",   "arch": "arm64",  "runner": "ubuntu-24.04-arm" },
             { "os_name": "Windows", "arch": "x86_64", "runner": "windows-2025" },
-            { "os_name": "macOS",   "arch": "arm64",  "runner": "macos-15" },
-            { "os_name": "macOS",   "arch": "x86_64", "runner": "macos-15-intel" }
+            { "os_name": "macOS",   "arch": "arm64",  "runner": "macos-15" }
           ]
           EOF
           )
@@ -359,7 +359,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           python3 Meta/ladybird.py vcpkg --preset Release
-          # Three or four cores and 7 or 14 GB of memory: link one of the big libraries at a time.
+          # Three cores and 7 GB of memory: link one of the big libraries at a time.
           cmake --preset Release -B "$BUILD_DIR" \
             "-DPKG_CONFIG_EXECUTABLE=$(brew --prefix)/bin/pkg-config" \
             -DLADYBIRD_GUI_FRAMEWORK=UltraCanvas \
@@ -587,7 +587,6 @@ jobs:
             echo "| Linux arm64 | \`Ladybird-Linux-$VERSION-arm64.zip\` - unzip, then run \`Ladybird/Ladybird\` |"
             echo "| Windows x86_64 | \`Ladybird-Windows-$VERSION-x86_64.zip\` - extract, then start \`Ladybird\\\\Ladybird.bat\` |"
             echo "| macOS (Apple silicon) | \`Ladybird-macOS-$VERSION-arm64.dmg\` - not notarized: see README.txt in the image |"
-            echo "| macOS (Intel) | \`Ladybird-macOS-$VERSION-x86_64.dmg\` - not notarized: see README.txt in the image |"
             echo
             echo "## Changes"
             echo
