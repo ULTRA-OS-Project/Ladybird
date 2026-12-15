@@ -109,12 +109,20 @@ cp -a "$BUILD_DIR"/lib/*.so* "$DIST/lib/"
 #     copied with them: the copies would look for those beside themselves, where the walk below
 #     cannot find them yet. Their host dependencies are left to the walk.
 echo "Copying run-time loaded libraries..."
-found_ffmpeg=0
+# All of them first, symlinks included, and only then their dependencies: one of them can be another's
+# dependency, and copying it through a symlink copied before its target fails.
+ffmpeg_libs=()
 while IFS= read -r -d '' lib; do
     cp -a "$lib" "$DIST/lib/"
     echo "  $(basename "$lib")"
-    found_ffmpeg=1
-    [ -L "$lib" ] && continue
+    [ -L "$lib" ] || ffmpeg_libs+=("$lib")
+done < <(find "$BUILD_DIR/vcpkg_installed" -path '*/debug' -prune -o \
+    \( -name 'libavcodec-ladybird.so*' -o -name 'libswresample-ladybird.so*' \) -print0 2>/dev/null)
+if [ "${#ffmpeg_libs[@]}" -eq 0 ]; then
+    echo "Error: the bundled FFmpeg (libavcodec-ladybird.so*) is not under $BUILD_DIR/vcpkg_installed." >&2
+    exit 1
+fi
+for lib in "${ffmpeg_libs[@]}"; do
     vcpkg_lib_dir="$(cd "$(dirname "$lib")" && pwd -P)"
     while read -r base _arrow resolved _addr; do
         [ "$_arrow" = "=>" ] && [ -f "$resolved" ] || continue
@@ -123,16 +131,13 @@ while IFS= read -r -d '' lib; do
             *) continue ;;
         esac
         is_excluded "$base" && continue
-        [ -e "$DIST/lib/$base" ] && continue
+        if [ -e "$DIST/lib/$base" ] || [ -L "$DIST/lib/$base" ]; then
+            continue
+        fi
         cp -L "$resolved" "$DIST/lib/$base"
         echo "  + $base"
     done < <(LD_LIBRARY_PATH="$vcpkg_lib_dir" ldd "$lib" 2>/dev/null)
-done < <(find "$BUILD_DIR/vcpkg_installed" -path '*/debug' -prune -o \
-    \( -name 'libavcodec-ladybird.so*' -o -name 'libswresample-ladybird.so*' \) -print0 2>/dev/null)
-if [ "$found_ffmpeg" -eq 0 ]; then
-    echo "Error: the bundled FFmpeg (libavcodec-ladybird.so*) is not under $BUILD_DIR/vcpkg_installed." >&2
-    exit 1
-fi
+done
 
 # 4) Transitive dependency closure. Walk ldd over every exe/.so in the staging tree and
 #    pull in each resolved, non-excluded .so; repeat until a full pass adds nothing.
