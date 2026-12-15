@@ -364,6 +364,14 @@ jobs:
         run: |
           python Meta/ladybird.py vcpkg --preset Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # vcpkg builds its autotools ports (gettext-libintl, which glib needs) through libtool, which
+          # unpacks convenience libraries with the archiver's /EXTRACT, and llvm-lib - the archiver CMake
+          # picks next to clang-cl - has none. Have the ports use MSVC's lib.exe, as they use MSVC's
+          # link.exe (Meta/CMake/vcpkg/generate_vcpkg_toolchain_variables.cmake), through the triplets'
+          # per-user hook (git-ignored).
+          $lib = (Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\lib.exe') -replace '\\', '/'
+          Add-Content Meta/CMake/vcpkg/user-variables.cmake "list(APPEND VCPKG_CMAKE_CONFIGURE_OPTIONS `"-DCMAKE_AR=$lib`")"
+          Get-Content Meta/CMake/vcpkg/user-variables.cmake
           cmake --preset Release -B "$env:BUILD_DIR" `
             -DLADYBIRD_GUI_FRAMEWORK=UltraCanvas `
             -DCMAKE_BUILD_TYPE=Release `
