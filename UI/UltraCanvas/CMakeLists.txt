@@ -113,8 +113,15 @@ target_link_libraries(ladybird PRIVATE LibGC)
 # link closure to resolve the vips references. If the toolchain ever supplies a vips built against
 # vcpkg's APNG-less libpng, this can be dropped.
 if (UNIX AND NOT APPLE)
+    # The target's multiarch directory (x86_64-linux-gnu, aarch64-linux-gnu, ...) on Debian-style
+    # systems, then the x86_64 one.
+    set(_system_libpng16_dirs /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu)
+    if (CMAKE_LIBRARY_ARCHITECTURE)
+        list(PREPEND _system_libpng16_dirs
+            /lib/${CMAKE_LIBRARY_ARCHITECTURE} /usr/lib/${CMAKE_LIBRARY_ARCHITECTURE})
+    endif()
     find_library(SYSTEM_LIBPNG16 NAMES png16 libpng16.so.16
-        PATHS /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu NO_DEFAULT_PATH)
+        PATHS ${_system_libpng16_dirs} NO_DEFAULT_PATH)
     if (SYSTEM_LIBPNG16)
         target_link_libraries(ladybird PRIVATE ${SYSTEM_LIBPNG16})
     endif()
