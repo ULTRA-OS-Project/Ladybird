@@ -12,14 +12,15 @@
 # Environment:
 #   BUILD_DIR      build directory (default Build/release)
 #   DIST_ROOT      staging directory (default dist-macos)
-#   SIGN_IDENTITY  codesign identity; "-" (the default) signs ad hoc, which runs on the machine that
-#                  downloaded it only after the quarantine flag is cleared (see the README in the image).
 #
 # The bundle is laid out by Ladybird's own install rules (UI/cmake/InstallRules.cmake):
 #   Ladybird.app/Contents/MacOS/      ladybird + the helper services
 #   Ladybird.app/Contents/lib/        liblagom-*.dylib and the vcpkg dylibs they link
 #   Ladybird.app/Contents/Resources/  Ladybird's resources
-# and this script adds what the UltraCanvas frontend needs on top:
+# and upstream's Meta/package-macos-test-bundle.py makes it run on other Macs: bundle-relative rpaths
+# in place of the build tree's absolute ones, the libraries it links copied in, and every binary
+# signed again (ad hoc, which runs on the machine that downloaded it only after the quarantine flag is
+# cleared: see the README in the image). This script adds what the UltraCanvas frontend needs on top:
 #   Ladybird.app/Contents/Resources/media/  UltraCanvas UI fonts, icons and images (GetResourcesDir()
 #                                           is Contents/Resources/ on macOS, see UltraCanvasConfig.cpp)
 #   Ladybird.app/Contents/lib/brew/         the Homebrew libraries the UltraCanvas toolkit links
@@ -32,7 +33,6 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/Build/release}"
 DIST_ROOT="${DIST_ROOT:-$REPO_ROOT/dist-macos}"
 PACKAGE_DMG="${1:-$REPO_ROOT/Ladybird-macOS-$(uname -m)-$(date +%y%m%d).dmg}"
-SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
 case "$PACKAGE_DMG" in
     /*) ;;
@@ -48,15 +48,13 @@ echo "Build dir : $BUILD_DIR"
 echo "Output    : $PACKAGE_DMG"
 
 STAGE="$DIST_ROOT/install"
-APP="$DIST_ROOT/Ladybird.app"
+APP="$STAGE/bundle/Ladybird.app"
 rm -rf "$DIST_ROOT"
 mkdir -p "$DIST_ROOT"
 
 # 1) Ladybird's own install rules put the bundle together, with the vcpkg dylibs in Contents/lib.
 echo "Installing the bundle..."
-cmake --install "$BUILD_DIR" --prefix "$STAGE" --component ladybird_Runtime
-mv "$STAGE/bundle/Ladybird.app" "$APP"
-rm -rf "$STAGE"
+cmake --install "$BUILD_DIR" --prefix "$STAGE" --component ladybird_Runtime --strip
 
 CONTENTS="$APP/Contents"
 BREW_LIB="$CONTENTS/lib/brew"
@@ -122,15 +120,14 @@ if [ -n "$leftovers" ]; then
     exit 1
 fi
 
-# 4) Sign. install_name_tool invalidates the signatures, and arm64 macOS refuses to load unsigned code,
-#    so sign every library and executable, then the bundle.
-echo "Signing (identity: $SIGN_IDENTITY)..."
-while IFS= read -r -d '' file; do
-    is_macho "$file" || continue
-    codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$file"
-done < <(find "$CONTENTS/lib" "$CONTENTS/MacOS" -type f -print0)
-codesign --force --sign "$SIGN_IDENTITY" --timestamp=none \
-    --entitlements "$REPO_ROOT/Meta/Entitlements.plist" "$APP"
+# 4) Upstream's relocation pass: rpaths, the vcpkg and lagom libraries the bundle links but the install
+#    left out, Qt's platform plugin, and the signatures (install_name_tool invalidated them, and arm64
+#    macOS refuses to load unsigned code). It ends by checking that nothing points outside the bundle,
+#    then writes a tarball, which is not needed here.
+echo "Relocating and signing the bundle..."
+python3 "$REPO_ROOT/Meta/package-macos-test-bundle.py" --build-dir "$BUILD_DIR" --install-dir "$STAGE" \
+    --output "$DIST_ROOT/Ladybird.tar.gz"
+rm -f "$DIST_ROOT/Ladybird.tar.gz"
 codesign --verify --strict --verbose=1 "$APP"
 
 # 5) The disk image: the app, a link to /Applications to drag it onto, and a note on opening it.
@@ -139,8 +136,7 @@ IMAGE_DIR="$DIST_ROOT/image"
 mkdir -p "$IMAGE_DIR"
 mv "$APP" "$IMAGE_DIR/"
 ln -s /Applications "$IMAGE_DIR/Applications"
-if [ "$SIGN_IDENTITY" = "-" ]; then
-    cat > "$IMAGE_DIR/README.txt" <<'EOF'
+cat > "$IMAGE_DIR/README.txt" <<'EOF'
 Ladybird (UltraCanvas UI) for macOS
 
 This build is not notarized by Apple. After copying Ladybird.app to Applications, clear the
@@ -150,7 +146,6 @@ quarantine flag once from Terminal before the first start:
 
 or right-click Ladybird.app in Finder, choose Open, and confirm.
 EOF
-fi
 rm -f "$PACKAGE_DMG"
 hdiutil create -volname "Ladybird" -srcfolder "$IMAGE_DIR" -ov -format UDZO "$PACKAGE_DMG"
 
