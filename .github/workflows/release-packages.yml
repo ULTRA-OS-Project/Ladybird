@@ -177,8 +177,7 @@ jobs:
       - name: Install Ladybird's build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
-          . /etc/os-release
-          if [ "$VERSION_ID" = 22.04 ]; then
+          if [ "$(. /etc/os-release && echo "$VERSION_ID")" = 22.04 ]; then
             sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
           fi
           for tool in clang clang++ ld.lld lld llvm-symbolizer; do
@@ -529,8 +528,8 @@ jobs:
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
-          . /etc/os-release
-          if [ "$VERSION_ID" = 22.04 ]; then
+          # In a subshell: /etc/os-release sets VERSION too, to the release's name.
+          if [ "$(. /etc/os-release && echo "$VERSION_ID")" = 22.04 ]; then
             export STRIP="llvm-strip-$(clang -dumpversion | cut -d . -f 1)"
           fi
           STRIP_BINARIES=1 ./UI/UltraCanvas/package-linux.sh "$PWD/Ladybird-Linux-$VERSION-${{ matrix.arch }}$VARIANT.zip"
