@@ -190,6 +190,11 @@ if [ -n "$unresolved" ]; then
     printf '%s' "$unresolved" >&2
     exit 1
 fi
+# The oldest glibc the package runs on: the newest GLIBC_ symbol version any of its binaries needs.
+# That is normally the glibc of the system it was built on, so build on the oldest system to support.
+glibc_floor="$(find "$DIST/bin" "$DIST/libexec" "$DIST/lib" -type f \( -name '*.so*' -o -perm -u+x \) \
+    -exec objdump -T {} + 2>/dev/null | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)" || true
+echo "  runs on glibc ${glibc_floor:-(unknown)} or newer (this system has $(ldd --version | head -n 1 | awk '{ print $NF }'))"
 
 # 5) Resources. Ladybird resolves these as <exe>/../share/Lagom on Linux.
 echo "Copying resources (share/Lagom)..."
