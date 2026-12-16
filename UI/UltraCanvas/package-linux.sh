@@ -168,6 +168,28 @@ if [ "${#SKIPPED[@]}" -gt 0 ]; then
 fi
 echo "  $(find "$DIST/lib" -maxdepth 1 -name '*.so*' | wc -l) libraries bundled"
 
+# 4a) One copy of a library per process. The system libraries that the UltraCanvas toolkit links can
+#     bring an older build of a library that Ladybird links from vcpkg, under another soname. Both
+#     export the same unversioned symbols, so a process that loads both binds every caller to
+#     whichever loaded first. On Ubuntu 22.04, libvips links libopenslide, which brings SQLite 3.37
+#     (libsqlite3.so.0); it loads before vcpkg's SQLite (libsqlite3.so), takes over Ladybird's calls
+#     into it, and fails them ("SQL logic error"), so the browser does not start. Where the newer
+#     library serves the older one's users, point the older soname at it, so that it loads once
+#     (the loader recognizes a file it has already loaded):
+#       libsqlite3.so.0   -> libsqlite3.so      SQLite keeps its C interface compatible.
+#       libunistring.so.2 -> libunistring.so.5  1.0 changed only u*_uctomb and the line breaking
+#                                               functions; GnuTLS, its user here, calls neither.
+#     (Ubuntu 22.04's libheif also brings dav1d 0.9, libdav1d.so.5, whose interface differs from
+#     vcpkg's libdav1d.so.7; they never meet, as only the media helpers decode AV1 and they load .7.)
+for redirect in 'libsqlite3.so.0 libsqlite3.so' 'libunistring.so.2 libunistring.so.5'; do
+    read -r older newer <<< "$redirect"
+    if [ -f "$DIST/lib/$older" ] && [ -e "$DIST/lib/$newer" ]; then
+        rm -f "$DIST/lib/$older"
+        ln -s "$newer" "$DIST/lib/$older"
+        echo "  $older -> $newer"
+    fi
+done
+
 # 4b) Point every binary at lib/ relative to itself, in place of the build tree's absolute RUNPATHs.
 #     A library that needs no other library (ICU's data library) is left as it is: rewriting its
 #     RUNPATH gains nothing, and old patchelf releases (Ubuntu 22.04 ships 0.14) can leave it with a
