@@ -197,7 +197,10 @@ jobs:
 
       # The UltraCanvas toolkit's libraries (UltraCanvasSources/UltraCanvas/CMakeLists.txt): cairo,
       # pango, glib, harfbuzz, fontconfig, freetype, tinyxml2, libvips, X11 and GTK 3. patchelf is for
-      # package-linux.sh.
+      # package-linux.sh. Ubuntu 22.04's patchelf (0.14) rewrote ICU's data library into one that
+      # glibc refuses to load ("ELF load command address/offset not page-aligned"), so that row takes
+      # the release Ubuntu 24.04 has, 0.18.0, from patchelf's GitHub release (an x86_64 build, as the
+      # row is), checked against the archive's SHA-256.
       - name: Install UltraCanvas dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -205,6 +208,15 @@ jobs:
             ccache patchelf libcairo2-dev libpango1.0-dev libharfbuzz-dev libglib2.0-dev libfreetype-dev \
             libfontconfig-dev libtinyxml2-dev libvips-dev libfmt-dev libx11-dev libxcursor-dev \
             libxrandr-dev libgl-dev libgtk-3-dev
+          . /etc/os-release
+          if [ "$VERSION_ID" = 22.04 ]; then
+            archive="$RUNNER_TEMP/patchelf-0.18.0-x86_64.tar.gz"
+            curl -fsSL --retry 5 --retry-all-errors -o "$archive" \
+              https://github.com/NixOS/patchelf/releases/download/0.18.0/patchelf-0.18.0-x86_64.tar.gz
+            echo "ce84f2447fb7a8679e58bc54a20dc2b01b37b5802e12c57eece772a6f14bf3f0  $archive" | sha256sum --check --quiet
+            sudo tar -xzf "$archive" -C /usr/local ./bin/patchelf
+          fi
+          patchelf --version
           clang --version
           cmake --version
 

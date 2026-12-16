@@ -169,32 +169,16 @@ fi
 echo "  $(find "$DIST/lib" -maxdepth 1 -name '*.so*' | wc -l) libraries bundled"
 
 # 4b) Point every binary at lib/ relative to itself, in place of the build tree's absolute RUNPATHs.
-#     Then check that each one resolves its libraries the way a helper process does, with an empty
-#     environment: from lib/ or from the host's own (excluded) libraries.
+#     A library that needs no other library (ICU's data library) is left as it is: rewriting its
+#     RUNPATH gains nothing, and old patchelf releases (Ubuntu 22.04 ships 0.14) can leave it with a
+#     segment the loader refuses. Step 6c checks the result.
 echo "Setting relative RUNPATHs..."
 for f in "$DIST"/bin/* "$DIST"/libexec/*; do
     [ -L "$f" ] || patchelf --set-rpath '$ORIGIN/../lib' "$f"
 done
 while IFS= read -r -d '' f; do
-    patchelf --set-rpath '$ORIGIN' "$f"
+    [ -z "$(patchelf --print-needed "$f")" ] || patchelf --set-rpath '$ORIGIN' "$f"
 done < <(find "$DIST/lib" -maxdepth 1 -type f -name '*.so*' -print0)
-unresolved=""
-while IFS= read -r -d '' f; do
-    missing="$(env -i PATH=/usr/bin:/bin ldd "$f" 2>/dev/null | awk '/not found/ { print $1 }')"
-    if [ -n "$missing" ]; then
-        unresolved+="  ${f#"$DIST"/}: $(echo $missing)"$'\n'
-    fi
-done < <(find "$DIST/bin" "$DIST/libexec" "$DIST/lib" -type f \( -name '*.so*' -o -perm -u+x \) -print0)
-if [ -n "$unresolved" ]; then
-    echo "Error: without LD_LIBRARY_PATH, these binaries do not find some of their libraries:" >&2
-    printf '%s' "$unresolved" >&2
-    exit 1
-fi
-# The oldest glibc the package runs on: the newest GLIBC_ symbol version any of its binaries needs.
-# That is normally the glibc of the system it was built on, so build on the oldest system to support.
-glibc_floor="$(find "$DIST/bin" "$DIST/libexec" "$DIST/lib" -type f \( -name '*.so*' -o -perm -u+x \) \
-    -exec objdump -T {} + 2>/dev/null | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)" || true
-echo "  runs on glibc ${glibc_floor:-(unknown)} or newer (this system has $(ldd --version | head -n 1 | awk '{ print $NF }'))"
 
 # 5) Resources. Ladybird resolves these as <exe>/../share/Lagom on Linux.
 echo "Copying resources (share/Lagom)..."
@@ -219,6 +203,31 @@ if [ "${STRIP_BINARIES:-0}" = "1" ]; then
     find "$DIST/bin" "$DIST/libexec" "$DIST/lib" -type f \( -name '*.so*' -o -perm -u+x \) -print0 \
         | xargs -0 -r strip --strip-unneeded 2>/dev/null || true
 fi
+
+# 6c) Check that every binary loads the way a helper process does, with an empty environment: each
+#     library it needs found in lib/ or among the host's own (excluded) libraries, and accepted by
+#     the loader. A file that patchelf or strip left with a layout the loader refuses ("ELF load
+#     command address/offset not page-aligned") shows up only in ldd's errors, so read those too.
+echo "Checking that every binary loads..."
+unloadable=""
+while IFS= read -r -d '' f; do
+    problems="$(env -i PATH=/usr/bin:/bin ldd "$f" 2>&1 | awk '
+        /not found/ { print $1 }
+        /error while loading shared libraries: / { sub(/.*error while loading shared libraries: /, ""); print }')" || true
+    if [ -n "$problems" ]; then
+        unloadable+="  ${f#"$DIST"/}: $(echo $problems)"$'\n'
+    fi
+done < <(find "$DIST/bin" "$DIST/libexec" "$DIST/lib" -type f \( -name '*.so*' -o -perm -u+x \) -print0)
+if [ -n "$unloadable" ]; then
+    echo "Error: without LD_LIBRARY_PATH, these binaries do not load:" >&2
+    printf '%s' "$unloadable" >&2
+    exit 1
+fi
+# The oldest glibc the package runs on: the newest GLIBC_ symbol version any of its binaries needs.
+# That is normally the glibc of the system it was built on, so build on the oldest system to support.
+glibc_floor="$(find "$DIST/bin" "$DIST/libexec" "$DIST/lib" -type f \( -name '*.so*' -o -perm -u+x \) \
+    -exec objdump -T {} + 2>/dev/null | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)" || true
+echo "  runs on glibc ${glibc_floor:-(unknown)} or newer (this system has $(getconf GNU_LIBC_VERSION | awk '{ print $2 }'))"
 
 # 7) Launcher. Also points the dynamic loader at bundled lib/ (for the main process only: the
 #    helpers do not inherit LD_LIBRARY_PATH, and rely on their RUNPATH), then exec the real exe.
