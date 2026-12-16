@@ -71,6 +71,10 @@ jobs:
       # macOS the package runs on. There is no Intel row: Homebrew no longer publishes Intel bottles,
       # so macos-15-intel would build cairo, pango, glib, libvips and their dependencies from source on
       # every run.
+      #
+      # "optional": the release goes out without that row's package when the row does not build.
+      # macOS is optional because GitHub's Apple silicon runners are often all busy: it cancels a job
+      # it found no runner for after about an hour, and a release should not wait on that.
       - name: Platforms
         id: matrix
         env:
@@ -81,7 +85,7 @@ jobs:
             { "os_name": "Linux",   "arch": "x86_64", "runner": "ubuntu-24.04" },
             { "os_name": "Linux",   "arch": "arm64",  "runner": "ubuntu-24.04-arm" },
             { "os_name": "Windows", "arch": "x86_64", "runner": "windows-2025" },
-            { "os_name": "macOS",   "arch": "arm64",  "runner": "macos-15" }
+            { "os_name": "macOS",   "arch": "arm64",  "runner": "macos-15", "optional": true }
           ]
           EOF
           )
@@ -549,17 +553,22 @@ jobs:
           retention-days: 14
 
   # ===== THE RELEASE =====
-  # On master only (a push, or a dispatch for all platforms with `release`), and only when every row
-  # built: a release carries all the platforms or none. The tag is v<version>, from line 1 of the changelog.
+  # Runs once every row has finished, whichever way, on every full run (pushes, pull requests, and
+  # dispatches for all platforms): it gathers the packages and checks that each row the release needs
+  # built. Each row is needed unless the plan marks it "optional" (macOS); an optional row that did not
+  # build is left out of the release, with a warning on the run and a line in the release notes.
+  # Re-running the run's failed jobs builds the missing row and re-runs this job, which then adds its
+  # package to the same release and rewrites the notes.
   #
-  # A version is released once. A later push that leaves the version unchanged still builds and
-  # uploads its artifacts, but does not touch the published release: add a new line at the top of
-  # UI/UltraCanvas/Docs/CHANGELOG.md to release again. Re-running the same commit's release (say,
-  # after a failed upload) replaces its assets.
+  # It publishes on master only (a push, or a dispatch with `release`). The tag is v<version>, from
+  # line 1 of the changelog. A version is released once: a later push that leaves the version
+  # unchanged still builds and uploads its artifacts, but does not touch the published release. Add a
+  # new line at the top of UI/UltraCanvas/Docs/CHANGELOG.md to release again. Re-running the same
+  # commit's release (say, after a failed upload) replaces its assets.
   release:
-    name: Publish the release
-    needs: build
-    if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || (inputs.release && inputs.platforms == 'all')) }}
+    name: Release
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.build.result != 'skipped' && (inputs.platforms || 'all') == 'all' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -567,26 +576,61 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
 
-      # The version the build rows used, read the same way, and that version's section of the
-      # changelog as the release notes.
-      - name: The version and its changelog section
+      - name: Download the packages
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: Ladybird-*
+          path: packages
+          merge-multiple: true
+
+      # The version the build rows used, read the same way; which packages built; and the release
+      # notes: a table of the packages, then that version's section of the changelog.
+      - name: Check the packages and write the release notes
         id: version
+        env:
+          MATRIX: ${{ needs.plan.outputs.matrix }}
         run: |
           set -eu
           changelog=UI/UltraCanvas/Docs/CHANGELOG.md
           VERSION=$(sed -nE '1s/^#### [0-9-]+ \*([0-9]+(\.[0-9]+)*)\*.*/\1/p' "$changelog")
           [ -n "$VERSION" ] || { echo "::error::no version on the first line of $changelog"; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          mkdir -p packages
+          ls -la packages
+
+          table="" missing="" failed=0
+          while IFS=$'\t' read -r os arch optional; do
+            case "$os" in
+              Linux)   file="Ladybird-Linux-$VERSION-$arch.zip";   how='unzip, then run `Ladybird/Ladybird`' ;;
+              Windows) file="Ladybird-Windows-$VERSION-$arch.zip"; how='extract, then start `Ladybird\Ladybird.bat`' ;;
+              macOS)   file="Ladybird-macOS-$VERSION-$arch.dmg";   how='not notarized: see README.txt in the image' ;;
+              *) echo "::error::no package name for the $os row"; exit 1 ;;
+            esac
+            platform="$os $arch"
+            [ "$os $arch" != "macOS arm64" ] || platform="macOS (Apple silicon)"
+            if [ -f "packages/$file" ]; then
+              table+="| $platform | \`$file\` - $how |"$'\n'
+            elif [ "$optional" = true ]; then
+              echo "::warning::$file did not build, so the release goes out without it. Re-running this run's failed jobs builds it and adds it to the release."
+              missing+="${missing:+, }$platform"
+            else
+              echo "::error::$file did not build, and the release needs it"
+              failed=1
+            fi
+          done < <(jq -r '.[] | [.os_name, .arch, (.optional // false | tostring)] | @tsv' <<< "$MATRIX")
+          [ "$failed" = 0 ] || exit 1
+
           awk 'NR == 1 { next } /^#### / { exit } { print }' "$changelog" > section.md
           {
             echo "Ladybird $VERSION with the UltraCanvas user interface."
             echo
             echo "| Platform | Package |"
             echo "|---|---|"
-            echo "| Linux x86_64 | \`Ladybird-Linux-$VERSION-x86_64.zip\` - unzip, then run \`Ladybird/Ladybird\` |"
-            echo "| Linux arm64 | \`Ladybird-Linux-$VERSION-arm64.zip\` - unzip, then run \`Ladybird/Ladybird\` |"
-            echo "| Windows x86_64 | \`Ladybird-Windows-$VERSION-x86_64.zip\` - extract, then start \`Ladybird\\\\Ladybird.bat\` |"
-            echo "| macOS (Apple silicon) | \`Ladybird-macOS-$VERSION-arm64.dmg\` - not notarized: see README.txt in the image |"
+            printf '%s' "$table"
+            if [ -n "$missing" ]; then
+              echo
+              echo "No package for $missing in this release yet: its build did not finish."
+            fi
             echo
             echo "## Changes"
             echo
@@ -598,20 +642,13 @@ jobs:
           } > release-notes.md
           echo "::group::release-notes.md"; cat release-notes.md; echo "::endgroup::"
 
-      - name: Download the packages
-        uses: actions/download-artifact@v8.0.2
-        with:
-          pattern: Ladybird-*
-          path: packages
-          merge-multiple: true
-
-      - name: Create the release and attach the packages
+      - name: Publish the release
+        if: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || inputs.release) }}
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -eu
-          ls -la packages
           tag="v$VERSION"
           if tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha 2>/dev/null); then
             # An annotated tag points at a tag object; resolve it to its commit.
@@ -623,7 +660,11 @@ jobs:
               exit 0
             fi
           fi
-          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # This commit's release, published by an earlier attempt of this run: the notes now list
+            # the packages this attempt has.
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+          else
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
               --title "Ladybird $VERSION" --notes-file release-notes.md
           fi
