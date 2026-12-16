@@ -11,6 +11,7 @@
 #   ./UI/UltraCanvas/package-linux.sh [package-name.zip]
 #   BUILD_DIR=Build/release ./UI/UltraCanvas/package-linux.sh
 #   STRIP_BINARIES=1 ./UI/UltraCanvas/package-linux.sh   # strip debug info from the packaged binaries
+#   STRIP=llvm-strip-22 STRIP_BINARIES=1 ./UI/UltraCanvas/package-linux.sh   # ... with another strip
 #
 # Produced layout (matches how Ladybird locates things on Linux, see
 # Libraries/LibWebView/Utilities.cpp: resources at <exe>/../share/Lagom, helper services
@@ -191,15 +192,13 @@ for redirect in 'libsqlite3.so.0 libsqlite3.so' 'libunistring.so.2 libunistring.
 done
 
 # 4b) Point every binary at lib/ relative to itself, in place of the build tree's absolute RUNPATHs.
-#     A library that needs no other library (ICU's data library) is left as it is: rewriting its
-#     RUNPATH gains nothing, and old patchelf releases (Ubuntu 22.04 ships 0.14) can leave it with a
-#     segment the loader refuses. Step 6c checks the result.
+#     Step 6c checks the result.
 echo "Setting relative RUNPATHs..."
 for f in "$DIST"/bin/* "$DIST"/libexec/*; do
     [ -L "$f" ] || patchelf --set-rpath '$ORIGIN/../lib' "$f"
 done
 while IFS= read -r -d '' f; do
-    [ -z "$(patchelf --print-needed "$f")" ] || patchelf --set-rpath '$ORIGIN' "$f"
+    patchelf --set-rpath '$ORIGIN' "$f"
 done < <(find "$DIST/lib" -maxdepth 1 -type f -name '*.so*' -print0)
 
 # 5) Resources. Ladybird resolves these as <exe>/../share/Lagom on Linux.
@@ -220,10 +219,18 @@ cp -r "$REPO_ROOT/UI/UltraCanvas/res/appicon" "$DIST/share/media/appicon"
 
 # 6b) Optionally strip debug info and symbol tables the browser does not need at run time. Release
 #     builds still carry some (-g1 in RelWithDebInfo), and every bundled system library has its own.
+#     STRIP picks the program. Older GNU strip breaks some of the libraries patchelf has rewritten:
+#     when patchelf moves a library's .dynamic out of its last segment, that segment keeps no
+#     section, and binutils 2.38's strip (Ubuntu 22.04) then moves it in the file but not in memory.
+#     glibc refuses the result ("ELF load command address/offset not page-aligned"); ICU's data
+#     library hits this, and vcpkg rewrites it with patchelf when it builds ICU. binutils 2.42's
+#     strip (Ubuntu 24.04) drops the empty segment, and llvm-strip keeps every segment where it is.
 if [ "${STRIP_BINARIES:-0}" = "1" ]; then
-    echo "Stripping binaries..."
+    STRIP="${STRIP:-strip}"
+    command -v "$STRIP" > /dev/null || { echo "Error: $STRIP not found" >&2; exit 1; }
+    echo "Stripping binaries with $STRIP..."
     find "$DIST/bin" "$DIST/libexec" "$DIST/lib" -type f \( -name '*.so*' -o -perm -u+x \) -print0 \
-        | xargs -0 -r strip --strip-unneeded 2>/dev/null || true
+        | xargs -0 -r "$STRIP" --strip-unneeded 2>/dev/null || true
 fi
 
 # 6c) Check that every binary loads the way a helper process does, with an empty environment: each
