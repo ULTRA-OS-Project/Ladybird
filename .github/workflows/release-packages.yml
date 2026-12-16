@@ -1,7 +1,7 @@
 name: Release Packages
 
-# Builds Ladybird with this fork's UltraCanvas frontend for Linux (x86_64 and arm64), Windows (x86_64)
-# and macOS (Apple silicon), packs each into a self-contained archive, and on master publishes them as
+# Builds Ladybird with this fork's UltraCanvas frontend for Linux (x86_64 and arm64, plus an x86_64
+# build for Ubuntu 22.04), Windows (x86_64) and macOS (Apple silicon), packs each into a self-contained archive, and on master publishes them as
 # a GitHub release named after the version on line 1 of UI/UltraCanvas/Docs/CHANGELOG.md.
 #
 # Modeled on the UltraCanvas project's .github/workflows/build.yml: one matrix row per platform,
@@ -34,7 +34,7 @@ on:
       platforms:
         description: "Platforms to build"
         type: choice
-        options: [all, linux, windows, macos]
+        options: [all, linux, ubuntu22.04, windows, macos]
         default: all
       release:
         description: "Publish the packages as a GitHub release (master, all platforms only)"
@@ -64,13 +64,18 @@ jobs:
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
-      # Ubuntu 24.04 is the oldest system upstream Ladybird builds on; building there keeps the glibc
-      # floor of the Linux packages as low as the code allows. macOS is named, never macos-latest, so a
+      # The Linux rows build on Ubuntu 24.04, the oldest system upstream Ladybird's own release builds
+      # use, except the Ubuntu 22.04 variant below. macOS is named, never macos-latest, so a
       # new runner image (and its Xcode and SDK) arrives by a change here: the Homebrew libraries the
       # UltraCanvas toolkit links are built for the runner's macOS, which is therefore also the oldest
       # macOS the package runs on. There is no Intel row: Homebrew no longer publishes Intel bottles,
       # so macos-15-intel would build cairo, pango, glib, libvips and their dependencies from source on
       # every run.
+      #
+      # "variant": a row built on an older distribution than the default, for systems the default
+      # package does not run on. A Linux package runs on the glibc it was built against or newer, and
+      # Ubuntu 24.04's (2.39) is newer than Ubuntu 22.04's (2.35), so 22.04 needs a package built there.
+      # The variant goes into the row's name, package name and cache keys; "linux" builds it too.
       #
       # "optional": the release goes out without that row's package when the row does not build.
       # macOS is optional because GitHub's Apple silicon runners are often all busy: it cancels a job
@@ -80,10 +85,11 @@ jobs:
         env:
           PLATFORMS: ${{ inputs.platforms || 'all' }}
         run: |
-          matrix=$(jq -c --arg p "$PLATFORMS" '[.[] | select($p == "all" or (.os_name | ascii_downcase) == $p)]' <<'EOF'
+          matrix=$(jq -c --arg p "$PLATFORMS" '[.[] | select($p == "all" or (.os_name | ascii_downcase) == $p or .variant == $p)]' <<'EOF'
           [
             { "os_name": "Linux",   "arch": "x86_64", "runner": "ubuntu-24.04" },
             { "os_name": "Linux",   "arch": "arm64",  "runner": "ubuntu-24.04-arm" },
+            { "os_name": "Linux",   "arch": "x86_64", "runner": "ubuntu-22.04", "variant": "ubuntu22.04", "variant_name": "Ubuntu 22.04" },
             { "os_name": "Windows", "arch": "x86_64", "runner": "windows-2025" },
             { "os_name": "macOS",   "arch": "arm64",  "runner": "macos-15", "optional": true }
           ]
@@ -93,7 +99,7 @@ jobs:
           echo "$matrix" | jq .
 
   build:
-    name: ${{ matrix.os_name }} (${{ matrix.arch }})
+    name: ${{ matrix.os_name }} (${{ matrix.arch }}${{ matrix.variant_name && format(', {0}', matrix.variant_name) || '' }})
     needs: plan
     runs-on: ${{ matrix.runner }}
     # The most a job may run on a GitHub-hosted runner. Only a cold start comes near it.
@@ -109,8 +115,12 @@ jobs:
         shell: bash
 
     env:
+      # "-ubuntu22.04" for a variant row, empty otherwise. It ends the row's package name, and comes
+      # before the architecture in its cache keys, which restore by prefix: ccache-Linux-x86_64- must
+      # not match the variant's caches.
+      VARIANT: ${{ matrix.variant && format('-{0}', matrix.variant) || '' }}
       # ccache, kept inside the workspace so one path works everywhere and actions/cache can name it.
-      # The size is a compromise: four rows of ccache plus their vcpkg caches have to share GitHub's
+      # The size is a compromise: five rows of ccache plus their vcpkg caches have to share GitHub's
       # 10 GB per repository. Windows uses sccache in the same directory (see its dependencies step).
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 1500M
@@ -161,9 +171,15 @@ jobs:
       # Rust into /opt as root, so hand that over to the runner's user for cargo's downloads. The image
       # registers its own Clang under update-alternatives (or owns /usr/bin/clang outright), which keeps
       # the installer's update-alternatives from pointing `clang` at the pinned version; clear that first.
+      # Ubuntu 22.04 has GCC 12 at most, so its row takes GCC 14's libstdc++ from Ubuntu's toolchain
+      # PPA. The package carries that libstdc++ (package-linux.sh bundles libstdc++ and libgcc_s), so it
+      # does not need it on the user's system.
       - name: Install Ladybird's build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
+          if [ "$(. /etc/os-release && echo "$VERSION_ID")" = 22.04 ]; then
+            sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          fi
           for tool in clang clang++ ld.lld lld llvm-symbolizer; do
             sudo update-alternatives --remove-all "$tool" > /dev/null 2>&1 || true
             if [ -e "/usr/bin/$tool" ] || [ -L "/usr/bin/$tool" ]; then
@@ -299,18 +315,18 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: Build/caches/vcpkg-binary-cache
-          key: vcpkg-${{ matrix.os_name }}-${{ matrix.arch }}-${{ hashFiles('vcpkg.json', 'Meta/CMake/vcpkg/**') }}-${{ github.run_id }}
+          key: vcpkg-${{ matrix.os_name }}${{ env.VARIANT }}-${{ matrix.arch }}-${{ hashFiles('vcpkg.json', 'Meta/CMake/vcpkg/**') }}-${{ github.run_id }}
           restore-keys: |
-            vcpkg-${{ matrix.os_name }}-${{ matrix.arch }}-${{ hashFiles('vcpkg.json', 'Meta/CMake/vcpkg/**') }}-
-            vcpkg-${{ matrix.os_name }}-${{ matrix.arch }}-
+            vcpkg-${{ matrix.os_name }}${{ env.VARIANT }}-${{ matrix.arch }}-${{ hashFiles('vcpkg.json', 'Meta/CMake/vcpkg/**') }}-
+            vcpkg-${{ matrix.os_name }}${{ env.VARIANT }}-${{ matrix.arch }}-
 
       - name: Restore ccache
         uses: actions/cache/restore@v6.1.0
         with:
           path: .ccache
-          key: ccache-${{ matrix.os_name }}-${{ matrix.arch }}-${{ github.run_id }}
+          key: ccache-${{ matrix.os_name }}${{ env.VARIANT }}-${{ matrix.arch }}-${{ github.run_id }}
           restore-keys: |
-            ccache-${{ matrix.os_name }}-${{ matrix.arch }}-
+            ccache-${{ matrix.os_name }}${{ env.VARIANT }}-${{ matrix.arch }}-
 
       - name: Record the vcpkg binary cache's contents
         run: |
@@ -502,15 +518,21 @@ jobs:
         uses: actions/cache/save@v6.1.0
         with:
           path: .ccache
-          key: ccache-${{ matrix.os_name }}-${{ matrix.arch }}-${{ github.run_id }}
+          key: ccache-${{ matrix.os_name }}${{ env.VARIANT }}-${{ matrix.arch }}-${{ github.run_id }}
 
       # ===== Package =====
       # A portable folder - launcher, bin/, libexec/, lib/ with every library the browser loads except
       # glibc and the GPU/display stack, and the resources - zipped.
+      # On Ubuntu 22.04, with the compiler's llvm-strip: that release's GNU strip leaves ICU's data
+      # library unloadable (see step 6b of package-linux.sh).
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
-          STRIP_BINARIES=1 ./UI/UltraCanvas/package-linux.sh "$PWD/Ladybird-Linux-$VERSION-${{ matrix.arch }}.zip"
+          # In a subshell: /etc/os-release sets VERSION too, to the release's name.
+          if [ "$(. /etc/os-release && echo "$VERSION_ID")" = 22.04 ]; then
+            export STRIP="llvm-strip-$(clang -dumpversion | cut -d . -f 1)"
+          fi
+          STRIP_BINARIES=1 ./UI/UltraCanvas/package-linux.sh "$PWD/Ladybird-Linux-$VERSION-${{ matrix.arch }}$VARIANT.zip"
 
       # Signs with a real code-signing certificate when the WINDOWS_SIGN_PFX (base64 of a .pfx) and
       # WINDOWS_SIGN_PFX_PASSWORD secrets are set, and ships unsigned otherwise: package-win.sh's default,
@@ -544,10 +566,10 @@ jobs:
       - name: Upload the package
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: Ladybird-${{ matrix.os_name }}-${{ env.VERSION }}-${{ matrix.arch }}
+          name: Ladybird-${{ matrix.os_name }}-${{ env.VERSION }}-${{ matrix.arch }}${{ env.VARIANT }}
           path: |
-            Ladybird-${{ matrix.os_name }}-${{ env.VERSION }}-${{ matrix.arch }}.zip
-            Ladybird-${{ matrix.os_name }}-${{ env.VERSION }}-${{ matrix.arch }}.dmg
+            Ladybird-${{ matrix.os_name }}-${{ env.VERSION }}-${{ matrix.arch }}${{ env.VARIANT }}.zip
+            Ladybird-${{ matrix.os_name }}-${{ env.VERSION }}-${{ matrix.arch }}${{ env.VARIANT }}.dmg
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
@@ -598,16 +620,18 @@ jobs:
           mkdir -p packages
           ls -la packages
 
-          table="" missing="" failed=0
-          while IFS=$'\t' read -r os arch optional; do
+          table="" missing="" variants="" failed=0
+          while IFS=$'\t' read -r os arch optional variant variant_name; do
+            suffix="${variant:+-$variant}"
             case "$os" in
-              Linux)   file="Ladybird-Linux-$VERSION-$arch.zip";   how='unzip, then run `Ladybird/Ladybird`' ;;
-              Windows) file="Ladybird-Windows-$VERSION-$arch.zip"; how='extract, then start `Ladybird\Ladybird.bat`' ;;
-              macOS)   file="Ladybird-macOS-$VERSION-$arch.dmg";   how='not notarized: see README.txt in the image' ;;
+              Linux)   file="Ladybird-Linux-$VERSION-$arch$suffix.zip"; how='unzip, then run `Ladybird/Ladybird`' ;;
+              Windows) file="Ladybird-Windows-$VERSION-$arch.zip";      how='extract, then start `Ladybird\Ladybird.bat`' ;;
+              macOS)   file="Ladybird-macOS-$VERSION-$arch.dmg";        how='not notarized: see README.txt in the image' ;;
               *) echo "::error::no package name for the $os row"; exit 1 ;;
             esac
-            platform="$os $arch"
+            platform="$os $arch${variant_name:+ ($variant_name)}"
             [ "$os $arch" != "macOS arm64" ] || platform="macOS (Apple silicon)"
+            [ -z "$variant" ] || variants+="${variants:+, }$variant_name"
             if [ -f "packages/$file" ]; then
               table+="| $platform | \`$file\` - $how |"$'\n'
             elif [ "$optional" = true ]; then
@@ -617,7 +641,7 @@ jobs:
               echo "::error::$file did not build, and the release needs it"
               failed=1
             fi
-          done < <(jq -r '.[] | [.os_name, .arch, (.optional // false | tostring)] | @tsv' <<< "$MATRIX")
+          done < <(jq -r '.[] | [.os_name, .arch, (.optional // false | tostring), .variant // "", .variant_name // ""] | @tsv' <<< "$MATRIX")
           [ "$failed" = 0 ] || exit 1
 
           awk 'NR == 1 { next } /^#### / { exit } { print }' "$changelog" > section.md
@@ -627,6 +651,10 @@ jobs:
             echo "| Platform | Package |"
             echo "|---|---|"
             printf '%s' "$table"
+            if [ -n "$variants" ]; then
+              echo
+              echo "The other Linux packages need glibc 2.39 or newer (Ubuntu 24.04 and later). On $variants, use the $variants package."
+            fi
             if [ -n "$missing" ]; then
               echo
               echo "No package for $missing in this release yet: its build did not finish."

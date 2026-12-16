@@ -11,6 +11,7 @@
 #   ./UI/UltraCanvas/package-linux.sh [package-name.zip]
 #   BUILD_DIR=Build/release ./UI/UltraCanvas/package-linux.sh
 #   STRIP_BINARIES=1 ./UI/UltraCanvas/package-linux.sh   # strip debug info from the packaged binaries
+#   STRIP=llvm-strip-22 STRIP_BINARIES=1 ./UI/UltraCanvas/package-linux.sh   # ... with another strip
 #
 # Produced layout (matches how Ladybird locates things on Linux, see
 # Libraries/LibWebView/Utilities.cpp: resources at <exe>/../share/Lagom, helper services
@@ -168,9 +169,30 @@ if [ "${#SKIPPED[@]}" -gt 0 ]; then
 fi
 echo "  $(find "$DIST/lib" -maxdepth 1 -name '*.so*' | wc -l) libraries bundled"
 
+# 4a) One copy of a library per process. The system libraries that the UltraCanvas toolkit links can
+#     bring an older build of a library that Ladybird links from vcpkg, under another soname. Both
+#     export the same unversioned symbols, so a process that loads both binds every caller to
+#     whichever loaded first. On Ubuntu 22.04, libvips links libopenslide, which brings SQLite 3.37
+#     (libsqlite3.so.0); it loads before vcpkg's SQLite (libsqlite3.so), takes over Ladybird's calls
+#     into it, and fails them ("SQL logic error"), so the browser does not start. Where the newer
+#     library serves the older one's users, point the older soname at it, so that it loads once
+#     (the loader recognizes a file it has already loaded):
+#       libsqlite3.so.0   -> libsqlite3.so      SQLite keeps its C interface compatible.
+#       libunistring.so.2 -> libunistring.so.5  1.0 changed only u*_uctomb and the line breaking
+#                                               functions; GnuTLS, its user here, calls neither.
+#     (Ubuntu 22.04's libheif also brings dav1d 0.9, libdav1d.so.5, whose interface differs from
+#     vcpkg's libdav1d.so.7; they never meet, as only the media helpers decode AV1 and they load .7.)
+for redirect in 'libsqlite3.so.0 libsqlite3.so' 'libunistring.so.2 libunistring.so.5'; do
+    read -r older newer <<< "$redirect"
+    if [ -f "$DIST/lib/$older" ] && [ -e "$DIST/lib/$newer" ]; then
+        rm -f "$DIST/lib/$older"
+        ln -s "$newer" "$DIST/lib/$older"
+        echo "  $older -> $newer"
+    fi
+done
+
 # 4b) Point every binary at lib/ relative to itself, in place of the build tree's absolute RUNPATHs.
-#     Then check that each one resolves its libraries the way a helper process does, with an empty
-#     environment: from lib/ or from the host's own (excluded) libraries.
+#     Step 6c checks the result.
 echo "Setting relative RUNPATHs..."
 for f in "$DIST"/bin/* "$DIST"/libexec/*; do
     [ -L "$f" ] || patchelf --set-rpath '$ORIGIN/../lib' "$f"
@@ -178,18 +200,6 @@ done
 while IFS= read -r -d '' f; do
     patchelf --set-rpath '$ORIGIN' "$f"
 done < <(find "$DIST/lib" -maxdepth 1 -type f -name '*.so*' -print0)
-unresolved=""
-while IFS= read -r -d '' f; do
-    missing="$(env -i PATH=/usr/bin:/bin ldd "$f" 2>/dev/null | awk '/not found/ { print $1 }')"
-    if [ -n "$missing" ]; then
-        unresolved+="  ${f#"$DIST"/}: $(echo $missing)"$'\n'
-    fi
-done < <(find "$DIST/bin" "$DIST/libexec" "$DIST/lib" -type f \( -name '*.so*' -o -perm -u+x \) -print0)
-if [ -n "$unresolved" ]; then
-    echo "Error: without LD_LIBRARY_PATH, these binaries do not find some of their libraries:" >&2
-    printf '%s' "$unresolved" >&2
-    exit 1
-fi
 
 # 5) Resources. Ladybird resolves these as <exe>/../share/Lagom on Linux.
 echo "Copying resources (share/Lagom)..."
@@ -209,11 +219,44 @@ cp -r "$REPO_ROOT/UI/UltraCanvas/res/appicon" "$DIST/share/media/appicon"
 
 # 6b) Optionally strip debug info and symbol tables the browser does not need at run time. Release
 #     builds still carry some (-g1 in RelWithDebInfo), and every bundled system library has its own.
+#     STRIP picks the program. Older GNU strip breaks some of the libraries patchelf has rewritten:
+#     when patchelf moves a library's .dynamic out of its last segment, that segment keeps no
+#     section, and binutils 2.38's strip (Ubuntu 22.04) then moves it in the file but not in memory.
+#     glibc refuses the result ("ELF load command address/offset not page-aligned"); ICU's data
+#     library hits this, and vcpkg rewrites it with patchelf when it builds ICU. binutils 2.42's
+#     strip (Ubuntu 24.04) drops the empty segment, and llvm-strip keeps every segment where it is.
 if [ "${STRIP_BINARIES:-0}" = "1" ]; then
-    echo "Stripping binaries..."
+    STRIP="${STRIP:-strip}"
+    command -v "$STRIP" > /dev/null || { echo "Error: $STRIP not found" >&2; exit 1; }
+    echo "Stripping binaries with $STRIP..."
     find "$DIST/bin" "$DIST/libexec" "$DIST/lib" -type f \( -name '*.so*' -o -perm -u+x \) -print0 \
-        | xargs -0 -r strip --strip-unneeded 2>/dev/null || true
+        | xargs -0 -r "$STRIP" --strip-unneeded 2>/dev/null || true
 fi
+
+# 6c) Check that every binary loads the way a helper process does, with an empty environment: each
+#     library it needs found in lib/ or among the host's own (excluded) libraries, and accepted by
+#     the loader. A file that patchelf or strip left with a layout the loader refuses ("ELF load
+#     command address/offset not page-aligned") shows up only in ldd's errors, so read those too.
+echo "Checking that every binary loads..."
+unloadable=""
+while IFS= read -r -d '' f; do
+    problems="$(env -i PATH=/usr/bin:/bin ldd "$f" 2>&1 | awk '
+        /not found/ { print $1 }
+        /error while loading shared libraries: / { sub(/.*error while loading shared libraries: /, ""); print }')" || true
+    if [ -n "$problems" ]; then
+        unloadable+="  ${f#"$DIST"/}: $(echo $problems)"$'\n'
+    fi
+done < <(find "$DIST/bin" "$DIST/libexec" "$DIST/lib" -type f \( -name '*.so*' -o -perm -u+x \) -print0)
+if [ -n "$unloadable" ]; then
+    echo "Error: without LD_LIBRARY_PATH, these binaries do not load:" >&2
+    printf '%s' "$unloadable" >&2
+    exit 1
+fi
+# The oldest glibc the package runs on: the newest GLIBC_ symbol version any of its binaries needs.
+# That is normally the glibc of the system it was built on, so build on the oldest system to support.
+glibc_floor="$(find "$DIST/bin" "$DIST/libexec" "$DIST/lib" -type f \( -name '*.so*' -o -perm -u+x \) \
+    -exec objdump -T {} + 2>/dev/null | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)" || true
+echo "  runs on glibc ${glibc_floor:-(unknown)} or newer (this system has $(getconf GNU_LIBC_VERSION | awk '{ print $2 }'))"
 
 # 7) Launcher. Also points the dynamic loader at bundled lib/ (for the main process only: the
 #    helpers do not inherit LD_LIBRARY_PATH, and rely on their RUNPATH), then exec the real exe.
