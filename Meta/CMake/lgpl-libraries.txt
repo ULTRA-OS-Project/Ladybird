@@ -9,3 +9,13 @@ qtbase
 qtpositioning
 qtserialport
 qtsvg
+# The UltraCanvas toolkit's libraries, which vcpkg builds for the Windows UltraCanvas UI (vcpkg.json). Other platforms
+# take them from the system.
+cairo
+fribidi
+gdk-pixbuf
+glib
+libiconv
+librsvg
+libvips
+pango

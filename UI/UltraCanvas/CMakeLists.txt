@@ -61,6 +61,15 @@ foreach(_uc_plugin
     set(ULTRACANVAS_PLUGIN_${_uc_plugin} OFF CACHE BOOL "" FORCE)
 endforeach()
 
+# Outside Windows the toolkit links the system's (on macOS, Homebrew's) cairo/pango/glib stack, so resolve
+# its pkg-config modules there only. Through CMAKE_PREFIX_PATH, pkg-config would otherwise look in vcpkg's
+# installed tree first, where vcpkg's harfbuzz.pc (and others) shadow the system's - and the system pango,
+# which requires the exact harfbuzz version it was built with, is then reported missing. On Windows these
+# libraries do come from vcpkg (vcpkg.json).
+if (NOT WIN32)
+    set(PKG_CONFIG_USE_CMAKE_PREFIX_PATH OFF)
+endif()
+
 add_subdirectory(UltraCanvasSources/UltraCanvas)
 
 # --- Product version, from the first line of the port's own Docs/CHANGELOG.md ---
@@ -113,8 +122,15 @@ target_link_libraries(ladybird PRIVATE LibGC)
 # link closure to resolve the vips references. If the toolchain ever supplies a vips built against
 # vcpkg's APNG-less libpng, this can be dropped.
 if (UNIX AND NOT APPLE)
+    # The target's multiarch directory (x86_64-linux-gnu, aarch64-linux-gnu, ...) on Debian-style
+    # systems, then the x86_64 one.
+    set(_system_libpng16_dirs /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu)
+    if (CMAKE_LIBRARY_ARCHITECTURE)
+        list(PREPEND _system_libpng16_dirs
+            /lib/${CMAKE_LIBRARY_ARCHITECTURE} /usr/lib/${CMAKE_LIBRARY_ARCHITECTURE})
+    endif()
     find_library(SYSTEM_LIBPNG16 NAMES png16 libpng16.so.16
-        PATHS /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu NO_DEFAULT_PATH)
+        PATHS ${_system_libpng16_dirs} NO_DEFAULT_PATH)
     if (SYSTEM_LIBPNG16)
         target_link_libraries(ladybird PRIVATE ${SYSTEM_LIBPNG16})
     endif()

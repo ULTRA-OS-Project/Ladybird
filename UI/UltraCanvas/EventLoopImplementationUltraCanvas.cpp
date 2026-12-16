@@ -22,12 +22,6 @@
 #    include <fcntl.h>
 #    include <unistd.h>
 #endif
-#ifdef AK_OS_WINDOWS
-#    include <atomic>
-#    include <memory>
-#    include <mutex>
-#    include <thread>
-#endif
 
 // UltraCanvas headers last (they include X11).
 #include <UltraCanvasApplication.h>
@@ -130,6 +124,11 @@ void EventLoopManagerUltraCanvas::register_notifier(Core::Notifier& notifier)
         m_fallback_manager.register_notifier(notifier);
         return;
     }
+#ifdef AK_OS_WINDOWS
+    m_fallback_manager.register_notifier(notifier);
+    notifier.set_owner_thread(AK::ThreadID::current());
+    start_platform_polling();
+#else
     auto type = notifier.type() == Core::Notifier::Type::Write
         ? UltraCanvas::FdWatchType::Write
         : UltraCanvas::FdWatchType::Read;
@@ -150,16 +149,21 @@ void EventLoopManagerUltraCanvas::register_notifier(Core::Notifier& notifier)
 
     m_notifier_watch_ids.set(&notifier, watch_id);
     notifier.set_owner_thread(AK::ThreadID::current());
+#endif
 }
 
 void EventLoopManagerUltraCanvas::unregister_notifier(Core::Notifier& notifier)
 {
+#ifdef AK_OS_WINDOWS
+    m_fallback_manager.unregister_notifier(notifier);
+#else
     if (!on_main_thread()) {
         m_fallback_manager.unregister_notifier(notifier);
         return;
     }
     if (auto watch_id = m_notifier_watch_ids.take(&notifier); watch_id.has_value())
         m_app.RemoveFdWatch(*watch_id);
+#endif
 }
 
 void EventLoopManagerUltraCanvas::did_post_event()
@@ -262,77 +266,45 @@ void EventLoopManagerUltraCanvas::unregister_signal(int handler_id)
 #endif
 
 #ifdef AK_OS_WINDOWS
-// Ladybird monitors each spawned child (WebContent, RequestServer, ...) for exit via
-// register_process. UltraCanvas has no HANDLE notifier, so we wait on the process HANDLE on a
-// background thread and marshal the exit handler onto the UI thread (mirrors the Qt backend's
-// QWinEventNotifier-based implementation). A shared control block owns the cancel event so
-// unregister_process can wake the waiter without racing the thread that owns the HANDLE.
-namespace {
-
-struct WinProcessMonitor {
-    HANDLE cancel_event { nullptr };
-    std::atomic<bool> cancelled { false };
-    ~WinProcessMonitor()
-    {
-        if (cancel_event)
-            CloseHandle(cancel_event);
-    }
-};
-
-std::mutex s_process_mutex;
-HashMap<pid_t, std::shared_ptr<WinProcessMonitor>> s_process_monitors;
-
-}
-
-void EventLoopManagerUltraCanvas::register_process(pid_t pid, ESCAPING Function<void(pid_t)> exit_handler)
+// Ladybird monitors each spawned child (WebContent, RequestServer, ...) for exit with
+// register_process. LibCore's Windows manager waits for it on the calling thread's I/O completion
+// port, which pump_platform_loop() services on the UI thread.
+ErrorOr<void> EventLoopManagerUltraCanvas::register_process(Core::Process const& process, ESCAPING Function<void(pid_t, Optional<int> exit_code)> exit_handler)
 {
-    HANDLE process_handle = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
-    if (!process_handle)
-        return; // Can't monitor this pid; exit detection simply won't fire for it.
-
-    auto monitor = std::make_shared<WinProcessMonitor>();
-    monitor->cancel_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-
-    {
-        std::lock_guard<std::mutex> lock(s_process_mutex);
-        if (s_process_monitors.contains(pid)) {
-            CloseHandle(process_handle);
-            return;
-        }
-        s_process_monitors.set(pid, monitor);
-    }
-
-    // Function<> is move-only; wrap it so the (copyable) PostToUIThread task can carry it.
-    auto handler = std::make_shared<Function<void(pid_t)>>(move(exit_handler));
-    std::thread([this, pid, process_handle, monitor, handler]() {
-        HANDLE waits[2] = { process_handle, monitor->cancel_event };
-        DWORD result = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-        CloseHandle(process_handle);
-
-        {
-            std::lock_guard<std::mutex> lock(s_process_mutex);
-            s_process_monitors.remove(pid);
-        }
-
-        // WAIT_OBJECT_0 = the child exited; WAIT_OBJECT_0 + 1 = unregister_process cancelled us.
-        if (result == WAIT_OBJECT_0 && !monitor->cancelled.load())
-            m_app.PostToUIThread([pid, handler]() { (*handler)(pid); });
-    }).detach();
+    TRY(m_fallback_manager.register_process(process, move(exit_handler)));
+    if (on_main_thread())
+        start_platform_polling();
+    return {};
 }
 
 void EventLoopManagerUltraCanvas::unregister_process(pid_t pid)
 {
-    std::shared_ptr<WinProcessMonitor> monitor;
-    {
-        std::lock_guard<std::mutex> lock(s_process_mutex);
-        if (auto existing = s_process_monitors.get(pid); existing.has_value())
-            monitor = existing.value();
-    }
-    if (monitor) {
-        // We hold a ref, so cancel_event stays valid for this call even if the waiter races us.
-        monitor->cancelled.store(true);
-        SetEvent(monitor->cancel_event);
-    }
+    m_fallback_manager.unregister_process(pid);
+}
+
+// How often the UltraCanvas loop services the UI thread's notifiers and processes. UltraCanvas
+// polls its own fd-watches on Windows every 10 ms.
+static constexpr unsigned int platform_poll_interval_ms = 5;
+
+void EventLoopManagerUltraCanvas::start_platform_polling()
+{
+    VERIFY(on_main_thread());
+    if (m_platform_polling)
+        return;
+    m_platform_polling = true;
+    m_app.StartTimer(platform_poll_interval_ms, true, [this](UltraCanvas::TimerId) {
+        pump_platform_loop();
+    });
+}
+
+void EventLoopManagerUltraCanvas::pump_platform_loop()
+{
+    if (!on_main_thread() || !m_platform_polling)
+        return;
+    // A LibCore loop of the UI thread, made on it: its events are those of the thread.
+    if (!m_platform_loop)
+        m_platform_loop = m_fallback_manager.make_implementation();
+    m_platform_loop->pump(Core::EventLoopImplementation::PumpMode::DontWaitForEvents);
 }
 #endif
 
@@ -361,6 +333,11 @@ int EventLoopImplementationUltraCanvas::exec()
 
 size_t EventLoopImplementationUltraCanvas::pump(PumpMode)
 {
+#ifdef AK_OS_WINDOWS
+    // A nested loop (a synchronous IPC wait) waits for a reply that a notifier of LibCore's
+    // Windows loop reports, so service those first rather than on the next timer only.
+    m_manager.pump_platform_loop();
+#endif
     auto processed = Core::ThreadEventQueue::current().process();
     m_manager.app().RunOnce();
     processed += Core::ThreadEventQueue::current().process();
