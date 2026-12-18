@@ -60,17 +60,18 @@ done
 # 2) DLLs already staged next to the exe (vcpkg z-applocal + Ladybird's own lagom-*.dll).
 cp "$BUILD_DIR"/bin/*.dll "$DIST/bin/" 2>/dev/null || true
 
-# 2b) Runtime-loaded DLLs the import-table walk cannot see. ANGLE's GLES/EGL and the D3D shader
-#     compiler are LoadLibrary'd at runtime by Skia/WebContent (so they are NOT in any import table),
-#     and the MSVC C++ runtime is a redistributable that is present on a dev box but not necessarily
-#     on a clean target. Search vcpkg's bin, System32 and the VS redist for each; warn if not found.
-#     Done before the closure below so those DLLs' own dependencies get pulled in too.
+# 2b) Runtime-loaded DLLs the import-table walk cannot see. ANGLE's GLES/EGL are LoadLibrary'd at
+#     runtime by Skia/WebContent (so they are NOT in any import table), and the MSVC C++ runtime is a
+#     redistributable that is present on a dev box but not necessarily on a clean target. Search
+#     vcpkg's bin, System32 and the VS redist for each; warn if not found. (The D3D shader compiler
+#     must not come from System32: see 2c.) Done before the closure below so those DLLs' own
+#     dependencies get pulled in too.
 echo "Bundling runtime-loaded DLLs..."
 win_system32="$(cygpath -u "${SYSTEMROOT:-C:\\Windows}" 2>/dev/null)/System32"
 vs_crt_dir="$(ls -d "/c/Program Files"*"/Microsoft Visual Studio/"*"/"*"/VC/Redist/MSVC/"*"/x64/Microsoft.VC"*".CRT" 2>/dev/null | sort | tail -1)"
 extra_search_dirs=( "$VCPKG_BIN" "$win_system32" "/c/Windows/System32" "$vs_crt_dir" )
 extra_dlls=(
-    libEGL.dll libGLESv2.dll d3dcompiler_47.dll
+    libEGL.dll libGLESv2.dll
     vcruntime140.dll vcruntime140_1.dll msvcp140.dll msvcp140_1.dll msvcp140_2.dll concrt140.dll
 )
 for name in "${extra_dlls[@]}"; do
@@ -86,6 +87,26 @@ for name in "${extra_dlls[@]}"; do
     done
     [ -z "$found" ] && echo "  (not found: $name — if the app needs it, install the VC++ Redistributable on the target or copy it manually)"
 done
+
+# 2c) The D3D shader compiler (imported by lagom-gfx.dll, LoadLibrary'd by ANGLE) is bundled only as
+#     the Windows SDK's redistributable copy (Redist\D3D\x64), which needs nothing but KERNEL32,
+#     ADVAPI32 and RPCRT4. The copy in System32 is part of the build machine's Windows: it imports
+#     that Windows build's own C++ runtime (msvcp_win.dll), so one taken from a newer Windows fails to
+#     start on an older one — a package built on Windows Server 2025 stopped on Windows 10 with
+#     "entry point __std_parallel_algorithms_hw_threads not found in d3dcompiler_47.dll". Without
+#     the SDK's copy, bundle none: Windows 10 and 11 have their own matching one in System32.
+rm -f "$DIST/bin/d3dcompiler_47.dll"
+sdk_dirs=( "/c/Program Files (x86)/Windows Kits/10" "/c/Program Files/Windows Kits/10" )
+[ -n "$WindowsSdkDir" ] && sdk_dirs=( "$(cygpath -u "$WindowsSdkDir")" "${sdk_dirs[@]}" )
+for d in "${sdk_dirs[@]}"; do
+    if [ -f "$d/Redist/D3D/x64/d3dcompiler_47.dll" ]; then
+        cp "$d/Redist/D3D/x64/d3dcompiler_47.dll" "$DIST/bin/"
+        echo "  runtime: d3dcompiler_47.dll (Windows SDK redistributable, $d)"
+        break
+    fi
+done
+[ -f "$DIST/bin/d3dcompiler_47.dll" ] || \
+    echo "  (not bundling d3dcompiler_47.dll: no Windows SDK Redist\\D3D\\x64 copy; the target's System32 one is used)"
 
 # 3) Transitive PE dependency closure, pulling any still-missing DLLs from vcpkg's bin. Repeats
 #    until a full pass adds nothing (objdump keeps every pass fast and hang-free).
@@ -116,12 +137,20 @@ echo "  $(find "$DIST/bin" -maxdepth 1 -name '*.dll' | wc -l) DLLs bundled"
 #     tests on it.)
 echo "Checking DLL imports..."
 missing=""
+os_bound=""
 while IFS= read -r bin; do
     while IFS= read -r name; do
         [ -z "$name" ] && continue
         [ -f "$DIST/bin/$name" ] && continue
         lower="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
         case "$lower" in
+            # Windows' own C++ runtime and the CRT's private API set: only Windows' own components
+            # import these, and what they export changes from one Windows build to the next, so a
+            # bundled DLL that imports them was copied out of the build machine's Windows and will not
+            # start on an older Windows (see 2c).
+            msvcp_win.dll | api-ms-win-crt-private-*)
+                os_bound+="  $(basename "$bin"): $name"$'\n'
+                continue ;;
             api-ms-win-* | ext-ms-*) continue ;;
             # The Visual C++ redistributable (msvcp140.dll, ...), not msvcp_win.dll, which is Windows'.
             vcruntime[0-9]* | msvcp[0-9]* | concrt[0-9]* | vcomp[0-9]*) ;;
@@ -133,6 +162,13 @@ done < <(find "$DIST/bin" -maxdepth 1 \( -name '*.exe' -o -name '*.dll' \))
 if [ -n "$missing" ]; then
     echo "Error: these DLLs are imported but neither bundled nor part of Windows:" >&2
     printf '%s' "$missing" >&2
+fi
+if [ -n "$os_bound" ]; then
+    echo "Error: these bundled DLLs are Windows components copied from the build machine and are tied to" >&2
+    echo "       its Windows version (they would not start on an older Windows). Do not bundle them:" >&2
+    printf '%s' "$os_bound" >&2
+fi
+if [ -n "$missing$os_bound" ]; then
     exit 1
 fi
 
