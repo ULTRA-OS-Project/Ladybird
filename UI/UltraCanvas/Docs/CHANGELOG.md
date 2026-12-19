@@ -1,3 +1,13 @@
+#### 2026-12-19 *2026.50.2.1*
+- **The Windows package starts on Windows 10.** The 2026.50.2 package
+  carried the build machine's own `d3dcompiler_47.dll`, copied from the
+  `System32` of the Windows Server 2025 runner. That copy is part of Windows and
+  needs functions from `msvcp_win.dll` that Windows 10 does not have, so the
+  browser stopped at once with "entry point `__std_parallel_algorithms_hw_threads`
+  not found in `d3dcompiler_47.dll`". `package-win.sh` now bundles the Windows
+  SDK's redistributable copy, which runs on any Windows 10 or 11, and fails the
+  package if any bundled DLL depends on `msvcp_win.dll`.
+
 #### 2026-12-14 *2026.50.2*
 - Update to Ladybird sources to 2026.50.2
 
